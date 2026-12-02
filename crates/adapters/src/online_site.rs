@@ -1458,10 +1458,13 @@ fn is_entry_confirmation(url: &str, text: &str) -> bool {
 
 fn is_next_label(text: &str) -> bool {
     let text = text.trim();
-    matches!(
-        text,
-        "下一页" | "下页" | "下一頁" | "next" | "Next" | "NEXT" | "»" | "›" | ">>" | ">" | "»»"
-    ) || text.eq_ignore_ascii_case("next")
+    let lower = text.to_lowercase();
+    lower == "next"
+        || lower.starts_with("next ")
+        || text.starts_with("下一页")
+        || text.starts_with("下页")
+        || text.starts_with("下一頁")
+        || matches!(text, "»" | "›" | ">>" | ">" | "»»")
 }
 
 fn explicit_page(url: &str) -> Option<u32> {
@@ -1644,9 +1647,30 @@ fn extract_title(inner: &str) -> Option<String> {
             }
         }
     }
-    attr_value(inner, "alt")
-        .map(|alt| decode_entities(alt.trim()))
-        .filter(|alt| !alt.is_empty())
+    if let Some(alt) = attr_value(inner, "alt") {
+        let alt = decode_entities(alt.trim());
+        if !alt.is_empty() {
+            return Some(alt);
+        }
+    }
+    // 有的目录把标题放在 h3，而不是带 title 的 class。
+    for tag in ["<h1", "<h2", "<h3"] {
+        let Some(at) = find_ci(inner, tag) else {
+            continue;
+        };
+        let Some(gt) = inner[at..].find('>') else {
+            continue;
+        };
+        let start = at + gt + 1;
+        let Some(lt) = inner[start..].find('<') else {
+            continue;
+        };
+        let text = decode_entities(inner[start..start + lt].trim());
+        if !text.is_empty() {
+            return Some(text);
+        }
+    }
+    None
 }
 
 /// 取标签属性值，兼容 `name="v"` / `name='v'` / `name=v` 三种写法。
@@ -2825,10 +2849,10 @@ mod tests {
 
     const CATALOG_HTML: &str = r#"
       <div class="grid">
-        <a class="card" href="/watch/1"><img src="/p/1.jpg"><div class="home-rows-videos-title">甲</div></a>
-        <a class="card" href="/watch/2"><img src="/p/2.jpg"><div class="home-rows-videos-title">乙</div></a>
+        <a class="card" href="/watch/1"><span class="thumb"><img src="/p/1.jpg" alt=""></span><span class="b"><h3>甲</h3></span></a>
+        <a class="card" href="/watch/2"><span class="thumb"><img src="/p/2.jpg" alt=""></span><span class="b"><h3>乙</h3></span></a>
       </div>
-      <a href="/?page=2&amp;q=&amp;sort=">下一页</a>
+      <a class="pill" href="/?page=2&amp;q=&amp;sort=">下一页 →</a>
     "#;
 
     const CATALOG_PAGE2_HTML: &str = r#"
@@ -2883,6 +2907,7 @@ mod tests {
             .expect("确认后的目录页应可复用");
         assert_eq!(stat.discovered, 2);
         assert_eq!(sink.items()[0].url.as_deref(), Some("https://site.test/watch/1"));
+        assert_eq!(sink.items()[0].title_hint.as_deref(), Some("甲"));
     }
 
     #[test]
