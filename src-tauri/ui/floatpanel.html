@@ -74,6 +74,8 @@
       .check { gap: 8px; cursor: pointer; user-select: none; }
       .check input { accent-color: #4a90d9; }
       .actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 10px; }
+      .menu { display: flex; flex-direction: column; gap: 8px; }
+      .menu .btn { width: 100%; height: 36px; }
       .note { margin-top: 8px; font-size: 11px; line-height: 1.5; color: #8a94a6; }
       .btn {
         height: 32px;
@@ -145,6 +147,17 @@
     </style>
   </head>
   <body>
+    <div id="more" class="sheet hidden">
+      <div class="head">
+        <span class="title">更多</span>
+        <button class="close" type="button" data-close title="收起">×</button>
+      </div>
+      <div class="menu">
+        <button id="more-settings" class="btn" type="button">设置</button>
+        <button id="more-multi" class="btn" type="button">加入多屏</button>
+      </div>
+    </div>
+
     <div id="settings" class="sheet hidden">
       <div class="head">
         <span class="title">播放器设置</span>
@@ -234,8 +247,9 @@
       const { invoke } = window.__TAURI__.core;
       const { listen, emit } = window.__TAURI__.event;
 
-      const WIDTH = { settings: 340, subtitle: 380, privacy: 440, failure: 440, external: 420 };
+      const WIDTH = { more: 220, settings: 340, subtitle: 380, privacy: 440, failure: 440, external: 420 };
       const sheets = {
+        more: document.getElementById('more'),
         settings: document.getElementById('settings'),
         subtitle: document.getElementById('subtitle'),
         privacy: document.getElementById('privacy'),
@@ -411,6 +425,8 @@
         });
       }
 
+      document.getElementById('more-settings').addEventListener('click', () => send('more-settings'));
+      document.getElementById('more-multi').addEventListener('click', () => send('more-multi'));
       document.getElementById('save').addEventListener('click', saveSettings);
       for (const id of ['forward', 'delay']) {
         document.getElementById(id).addEventListener('keydown', (event) => {

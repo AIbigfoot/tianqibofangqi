@@ -104,11 +104,9 @@
       </button>
       <input id="seek" class="seek" type="range" min="0" max="1000" step="1" value="0" />
       <div class="time" id="time">00:00 / 00:00</div>
-      <button class="btn" id="settings" type="button" title="播放器设置">设置</button>
-      <button class="btn" id="rate" type="button" title="播放倍速（0.5×–8×）">1×</button>
-      <button class="btn" id="subtitle" type="button" title="字幕菜单">字幕</button>
-      <button class="btn hidden" id="sublive" type="button" title="本片尚无字幕，可在线搜索字幕">在线字幕</button>
-      <button class="btn" id="add-multi" type="button" title="把当前影片加入多屏播放">加入多屏</button>
+      <button class="btn" id="subtitle" type="button" title="字幕">字幕</button>
+      <button class="btn" id="rate" type="button" title="倍速，当前 1×">倍速</button>
+      <button class="btn" id="more" type="button" title="更多">更多</button>
       <button class="btn" id="close" type="button" title="返回海报墙">返回</button>
     </div>
     <script>
@@ -124,11 +122,9 @@
         toggle: document.getElementById('toggle'),
         seek: document.getElementById('seek'),
         time: document.getElementById('time'),
-        settings: document.getElementById('settings'),
         rate: document.getElementById('rate'),
         subtitle: document.getElementById('subtitle'),
-        sublive: document.getElementById('sublive'),
-        addMulti: document.getElementById('add-multi'),
+        more: document.getElementById('more'),
         close: document.getElementById('close'),
       };
 
@@ -139,7 +135,8 @@
         durationMs: 0,
         rate: '1×',
         rateOpen: false,
-        sublive: false,
+        subtitleOpen: false,
+        moreOpen: false,
       };
       let dragging = false;
 
@@ -159,11 +156,11 @@
         }
         els.toggle.innerHTML = state.paused ? ICON_PLAY : ICON_PAUSE;
         els.toggle.title = state.paused ? '播放' : '暂停';
-        els.rate.textContent = state.rate || '1×';
+        els.rate.textContent = '倍速';
+        els.rate.title = `倍速，当前 ${state.rate || '1×'}`;
         els.rate.classList.toggle('on', !!state.rateOpen);
-        els.settings.classList.toggle('on', !!state.settingsOpen);
         els.subtitle.classList.toggle('on', !!state.subtitleOpen);
-        els.sublive.classList.toggle('hidden', !state.sublive);
+        els.more.classList.toggle('on', !!state.moreOpen);
         if (!dragging) {
           const duration = state.durationMs || 0;
           els.seek.value = duration > 0 ? String(Math.round((state.positionMs / duration) * 1000)) : '0';
@@ -183,11 +180,9 @@
       });
 
       els.toggle.addEventListener('click', () => send('toggle'));
-      els.settings.addEventListener('click', () => send('settings'));
-      els.rate.addEventListener('click', () => send('rate'));
       els.subtitle.addEventListener('click', () => send('subtitle'));
-      els.sublive.addEventListener('click', () => send('sublive'));
-      els.addMulti.addEventListener('click', () => send('add-multi'));
+      els.rate.addEventListener('click', () => send('rate'));
+      els.more.addEventListener('click', () => send('more'));
       els.close.addEventListener('click', () => send('close'));
 
       els.seek.addEventListener('input', () => {
