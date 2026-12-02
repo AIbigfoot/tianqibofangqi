@@ -1,10 +1,10 @@
 //! P-01 实现：在线站点源（联网导入）。
 //!
 //! **本文件是什么**：`OnlineSiteProvider` 是 [`SourceKind::OnlineSite`] 的 L3 实现。
-//! 用户粘贴一个站点的**列表页 / 搜索页 URL**，本提供者联网枚举出该页上的条目
-//! （标题、详情页地址），把封面按需缓存到本地海报目录；播放时把影片**边下边播**到
-//! 本地缓存文件（见下）。它是「发现」与「解析」分离端口契约的又一个实现——只加实现，
-//! 不改 L2 端口与 L1 流程。
+//! 用户粘贴一个**网站地址**（首页或站内任意一页）。本提供者自己找到影片列表、
+//! 顺着分页把标题和详情页地址收齐，封面按需缓存到本地海报目录。播放时如果没有
+//! 可直接交给播放内核的地址，才把影片写入临时缓冲（不是「下载保存」）。
+//! 它是「发现」与「解析」分离端口契约的又一个实现——只加实现，不改 L2 端口与 L1 流程。
 //!
 //! **与既有 `DirectUrlProvider` 的关系**：两者都是「在线」源、都产出可直接交给播放
 //! 内核的引用，但职责不同。`DirectUrlProvider` 只处理**单个视频直链**（源本身即为
@@ -42,7 +42,7 @@
 //! `--impersonate chrome`（其自带的 curl_cffi 指纹伪装）才能取到页面。
 //! 该参数对本文件的每次真实调用都必须携带，否则站点侧 403。
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::collections::VecDeque;
 use std::fs::File;
 use std::io::{BufRead, Read};
@@ -436,6 +436,9 @@ pub struct OnlineSiteProvider {
     downloads: Arc<DownloadRegistry>,
     /// 进程运行器（真实实现或单测替身）。
     runner: Arc<dyn ProcessRunner>,
+    /// 本次提供者生命周期内已经抓到的页面。添加源会先走一遍列表再交给 `discover`，
+    /// 同一页不重复联网。
+    pages: Mutex<HashMap<String, String>>,
 }
 
 /// 详情页抓取结果（只含站点字段，文件落盘由组合根负责）。
@@ -493,7 +496,102 @@ impl OnlineSiteProvider {
             streams,
             downloads,
             runner,
+            pages: Mutex::new(HashMap::new()),
         }
+    }
+
+    fn cached_page(&self, url: &str) -> Option<String> {
+        self.pages
+            .lock()
+            .ok()
+            .and_then(|pages| pages.get(&normalize_url(url)).cloned())
+    }
+
+    fn remember_page(&self, url: &str, html: &str) {
+        if let Ok(mut pages) = self.pages.lock() {
+            pages.insert(normalize_url(url), html.to_owned());
+        }
+    }
+
+    /// 从用户粘贴的任意站内地址出发，找出要导入的列表页。
+    ///
+    /// 粘贴的页面上已经有影片卡片时，就从这一页开始顺着「下一页」走。
+    /// 页面上没有卡片（典型是网站首页）时，先在同站链接里找更像目录的地址，
+    /// 再从那一页开始翻页。不会下载影片。页数有上限，翻到没有新标题就停。
+    pub fn listing_pages(&self, pasted: &str) -> Result<Vec<String>> {
+        let pasted = pasted.trim();
+        if pasted.is_empty() {
+            return Err(PortError::NotFound("网站地址为空".into()));
+        }
+        // yt-dlp 能把整份播放清单一次枚举出来时，不必再按 HTML 翻页。
+        if let Ok(cards) = self.flat_playlist_cards(pasted) {
+            if cards.len() >= 2 {
+                return Ok(vec![pasted.to_owned()]);
+            }
+        }
+
+        let html = self.fetch_page_html(pasted)?;
+        let (mut current, mut html) = if !parse_cards(&html, pasted).is_empty() {
+            (pasted.to_owned(), html)
+        } else {
+            let mut found: Option<(String, String, usize)> = None;
+            for candidate in catalog_candidates(&html, pasted).into_iter().take(5) {
+                let page = match self.fetch_page_html(&candidate) {
+                    Ok(page) => page,
+                    Err(_) => continue,
+                };
+                let count = parse_cards(&page, &candidate).len();
+                if count > found.as_ref().map(|(_, _, n)| *n).unwrap_or(0) {
+                    found = Some((candidate, page, count));
+                }
+                if count >= 8 {
+                    break;
+                }
+            }
+            match found {
+                Some((url, page, count)) if count > 0 => (url, page),
+                _ => {
+                    return Err(PortError::Backend(
+                        "未能从这个网站找到影片列表。可以改贴站内的影片页面再试，这一步不会下载视频".into(),
+                    ));
+                }
+            }
+        };
+
+        let mut pages = vec![current.clone()];
+        let mut seen_pages = HashSet::new();
+        seen_pages.insert(normalize_url(&current));
+        let mut seen_cards = HashSet::new();
+        for card in parse_cards(&html, &current) {
+            seen_cards.insert(normalize_url(&card.detail));
+        }
+        while pages.len() < AUTO_LISTING_PAGE_CAP {
+            let Some(next) = next_listing_url(&html, &current) else {
+                break;
+            };
+            if url_host(&next) != url_host(&current) || !seen_pages.insert(normalize_url(&next)) {
+                break;
+            }
+            let next_html = match self.fetch_page_html(&next) {
+                Ok(page) => page,
+                Err(_) => break,
+            };
+            let cards = parse_cards(&next_html, &next);
+            if cards.is_empty() {
+                break;
+            }
+            let fresh = cards
+                .iter()
+                .filter(|card| seen_cards.insert(normalize_url(&card.detail)))
+                .count();
+            if fresh == 0 {
+                break;
+            }
+            pages.push(next.clone());
+            html = next_html;
+            current = next;
+        }
+        Ok(pages)
     }
 
     /// 抓一遍列表页，把该页**每张卡片**的封面图下载到海报目录（已存在的跳过），
@@ -782,6 +880,9 @@ impl OnlineSiteProvider {
     ///
     /// 列表页与详情页共用：目标站点的页面都只能经 yt-dlp（带指纹伪装）拿到。
     fn fetch_page_html(&self, url: &str) -> Result<String> {
+        if let Some(html) = self.cached_page(url) {
+            return Ok(html);
+        }
         let dir = unique_temp_dir("cinema-page");
         std::fs::create_dir_all(&dir)
             .map_err(|e| PortError::Backend(format!("建页面临时目录失败：{e}")))?;
@@ -802,7 +903,10 @@ impl OnlineSiteProvider {
         let _ = std::fs::remove_dir_all(&dir);
 
         match html {
-            Some(html) => Ok(html),
+            Some(html) => {
+                self.remember_page(url, &html);
+                Ok(html)
+            }
             // 连页面都没拿到：此时子进程的错误才是真正的原因（缺 yt-dlp、网络不可达等）
             None => Err(outcome.err().unwrap_or_else(|| {
                 PortError::Backend(format!("未能获取页面内容：{url}"))
@@ -892,6 +996,14 @@ impl MediaSourceProvider for OnlineSiteProvider {
             return Err(PortError::NotFound("在线站点列表页地址为空".into()));
         }
 
+        // 添加源刚刚抓过这些列表页：直接用缓存，避免每一页再跑一遍 yt-dlp。
+        if let Some(html) = self.cached_page(location) {
+            let cards = parse_cards(&html, location);
+            if !cards.is_empty() {
+                return emit_cards(src, sink, cards);
+            }
+        }
+
         // 先试结构化枚举；站点没有 extractor 时它会失败，此时回落到页面解析
         let (mut cards, mut first_error) = match self.flat_playlist_cards(location) {
             Ok(cards) => (cards, None),
@@ -906,27 +1018,7 @@ impl MediaSourceProvider for OnlineSiteProvider {
             }));
         }
 
-        let mut stat = DiscoverStat::default();
-        for card in cards {
-            if sink.is_cancelled() {
-                // 取消后已提交条目保留
-                stat.cancelled = true;
-                break;
-            }
-            let candidate = DiscoveredItem {
-                // 稳定键必须含源 id：不同源配置同一页面时不得互相合并
-                stable_key: format!("{}|{}", src.id, normalize_url(&card.detail)),
-                rel_path: None,
-                url: Some(card.detail.clone()),
-                title_hint: card.title,
-                // `poster_ref` 在此阶段只是「登记文件名」，真正的封面文件按需落盘
-                poster_ref: Some(cover_file_name(&card.detail)),
-            };
-            if sink.submit(candidate).is_ok() {
-                stat.discovered += 1;
-            }
-        }
-        Ok(stat)
+        emit_cards(src, sink, cards)
     }
 
     /// 为播放准备一个可交给 mpv 的地址，并立刻返回。
@@ -994,6 +1086,30 @@ impl MediaSourceProvider for OnlineSiteProvider {
 // ---------------------------------------------------------------------------
 // 列表页卡片解析（纯字符串处理，不引入 HTML 解析依赖）
 // ---------------------------------------------------------------------------
+
+/// 一次自动翻页最多跟随的列表页数，避免站点的「下一页」永远指向自己时不停抓。
+const AUTO_LISTING_PAGE_CAP: usize = 40;
+
+fn emit_cards(src: &MediaSource, sink: &dyn DiscoverSink, cards: Vec<ListingCard>) -> Result<DiscoverStat> {
+    let mut stat = DiscoverStat::default();
+    for card in cards {
+        if sink.is_cancelled() {
+            stat.cancelled = true;
+            break;
+        }
+        let candidate = DiscoveredItem {
+            stable_key: format!("{}|{}", src.id, normalize_url(&card.detail)),
+            rel_path: None,
+            url: Some(card.detail.clone()),
+            title_hint: card.title,
+            poster_ref: Some(cover_file_name(&card.detail)),
+        };
+        if sink.submit(candidate).is_ok() {
+            stat.discovered += 1;
+        }
+    }
+    Ok(stat)
+}
 
 /// 列表页上解析出的一条卡片。
 struct ListingCard {
@@ -1072,6 +1188,305 @@ fn parse_cards(html: &str, listing_url: &str) -> Vec<ListingCard> {
         });
     }
     cards
+}
+
+struct PageLink {
+    href: String,
+    text: String,
+    rel_next: bool,
+}
+
+/// 页面上的链接（含没有封面图的导航），供找目录和找「下一页」使用。
+fn page_links(html: &str) -> Vec<PageLink> {
+    let mut links = Vec::new();
+    let mut cursor = 0usize;
+    while let Some(open) = find_from(html, cursor, "<a") {
+        let is_anchor = html[open + 2..]
+            .chars()
+            .next()
+            .map(|c| c.is_whitespace() || c == '>')
+            .unwrap_or(false);
+        if !is_anchor {
+            cursor = open + 2;
+            continue;
+        }
+        let Some(tag_len) = html[open..].find('>') else {
+            break;
+        };
+        let tag_end = open + tag_len;
+        let tag = &html[open..=tag_end.min(html.len() - 1)];
+        let Some(close_len) = html[tag_end..].find("</a>") else {
+            break;
+        };
+        let inner = &html[tag_end + 1..tag_end + close_len];
+        cursor = tag_end + close_len + "</a>".len();
+        let Some(href) = attr_value(tag, "href") else {
+            continue;
+        };
+        let rel = attr_value(tag, "rel").unwrap_or_default();
+        links.push(PageLink {
+            href,
+            text: anchor_text(inner),
+            rel_next: rel.split_whitespace().any(|part| part.eq_ignore_ascii_case("next")),
+        });
+    }
+    links
+}
+
+fn anchor_text(inner: &str) -> String {
+    let mut out = String::new();
+    let mut in_tag = false;
+    for ch in inner.chars() {
+        if ch == '<' {
+            in_tag = true;
+            continue;
+        }
+        if ch == '>' {
+            in_tag = false;
+            continue;
+        }
+        if !in_tag {
+            out.push(ch);
+        }
+    }
+    decode_entities(out.trim())
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// 列表页的下一页。只认同站链接：`rel=next`、明确的「下一页」文字，或页码加一。
+fn next_listing_url(html: &str, page_url: &str) -> Option<String> {
+    let host = url_host(page_url);
+    let here = normalize_url(page_url);
+    let links = page_links(html);
+    let resolved = |href: &str| {
+        let url = resolve_page_href(href, page_url)?;
+        if !host.is_empty() && url_host(&url) != host {
+            return None;
+        }
+        if normalize_url(&url) == here {
+            return None;
+        }
+        Some(url)
+    };
+    if let Some(url) = rel_next_href(html).and_then(|href| resolved(&href)) {
+        return Some(url);
+    }
+    for link in &links {
+        if !link.rel_next {
+            continue;
+        }
+        if let Some(url) = resolved(&link.href) {
+            return Some(url);
+        }
+    }
+    for link in &links {
+        if !is_next_label(&link.text) {
+            continue;
+        }
+        if let Some(url) = resolved(&link.href) {
+            return Some(url);
+        }
+    }
+    let current = explicit_page(page_url).unwrap_or(1);
+    let want = current.checked_add(1)?;
+    for link in &links {
+        let Some(url) = resolved(&link.href) else {
+            continue;
+        };
+        if explicit_page(&url) == Some(want) {
+            return Some(url);
+        }
+    }
+    None
+}
+
+fn rel_next_href(html: &str) -> Option<String> {
+    let lower = html.to_ascii_lowercase();
+    let mut from = 0usize;
+    while let Some(rel) = lower[from..]
+        .find("rel=\"next\"")
+        .or_else(|| lower[from..].find("rel='next'"))
+    {
+        let at = from + rel;
+        let start = html[..at].rfind('<').unwrap_or(at);
+        let end = html[at..].find('>').map(|i| at + i).unwrap_or(html.len().saturating_sub(1));
+        let tag = &html[start..=end.min(html.len() - 1)];
+        if let Some(href) = attr_value(tag, "href") {
+            return Some(href);
+        }
+        from = at + 8;
+    }
+    None
+}
+
+fn is_next_label(text: &str) -> bool {
+    let text = text.trim();
+    matches!(
+        text,
+        "下一页" | "下页" | "下一頁" | "next" | "Next" | "NEXT" | "»" | "›" | ">>" | ">" | "»»"
+    ) || text.eq_ignore_ascii_case("next")
+}
+
+fn explicit_page(url: &str) -> Option<u32> {
+    let bare = url.split('#').next().unwrap_or(url);
+    if let Some(query) = bare.split_once('?').map(|(_, q)| q) {
+        for part in query.split('&') {
+            let value = if let Some(value) = part.strip_prefix("page=") {
+                value
+            } else if let Some(value) = part.strip_prefix("p=") {
+                value
+            } else {
+                continue;
+            };
+            if let Ok(n) = value.parse::<u32>() {
+                if (1..100_000).contains(&n) {
+                    return Some(n);
+                }
+            }
+        }
+    }
+    let path = bare.split('?').next().unwrap_or(bare).trim_end_matches('/');
+    let mut segs = path.split('/').rev();
+    let last = segs.next()?;
+    let prev = segs.next().unwrap_or("");
+    if prev.eq_ignore_ascii_case("page") || prev.eq_ignore_ascii_case("p") {
+        let n = last.parse::<u32>().ok()?;
+        if (1..100_000).contains(&n) {
+            return Some(n);
+        }
+    }
+    None
+}
+
+/// 首页上更像「影片目录」的同站链接，按像不像目录排序。
+fn catalog_candidates(html: &str, page_url: &str) -> Vec<String> {
+    let host = url_host(page_url);
+    let here = normalize_url(page_url);
+    let mut scored: Vec<(i32, String)> = Vec::new();
+    let mut seen = HashSet::new();
+    for link in page_links(html) {
+        let Some(url) = resolve_page_href(&link.href, page_url) else {
+            continue;
+        };
+        if !host.is_empty() && url_host(&url) != host {
+            continue;
+        }
+        let key = normalize_url(&url);
+        if key == here || !seen.insert(key) {
+            continue;
+        }
+        let path = url_path(&url).to_ascii_lowercase();
+        if is_utility_path(&path) {
+            continue;
+        }
+        let mut score = 0;
+        for hint in [
+            "search", "videos", "video", "latest", "newest", "catalog", "category", "categories",
+            "genre", "browse", "list", "anime", "movie", "rank", "hot",
+        ] {
+            if path.contains(hint) {
+                score += 4;
+                break;
+            }
+        }
+        for hint in ["最新", "全部", "分类", "影片", "视频", "目录", "番", "热门"] {
+            if link.text.contains(hint) {
+                score += 3;
+                break;
+            }
+        }
+        if explicit_page(&url).unwrap_or(1) > 1 {
+            score -= 3;
+        }
+        if score <= 0 {
+            continue;
+        }
+        scored.push((score, url));
+    }
+    scored.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.len().cmp(&b.1.len())));
+    scored.into_iter().map(|(_, url)| url).collect()
+}
+
+fn is_utility_path(path: &str) -> bool {
+    [
+        "login", "signin", "signup", "register", "account", "user", "about", "contact", "privacy",
+        "terms", "dmca", "faq", "help", "rss", "feed", "wp-admin", "cdn-cgi",
+    ]
+    .iter()
+    .any(|hint| path.contains(hint))
+}
+
+fn resolve_page_href(href: &str, page_url: &str) -> Option<String> {
+    let href = decode_entities(href.trim());
+    if href.is_empty() || href.starts_with('#') {
+        return None;
+    }
+    let lower = href.to_ascii_lowercase();
+    if lower.starts_with("javascript:") || lower.starts_with("mailto:") {
+        return None;
+    }
+    if let Some(abs) = resolve_href(&href, &url_origin(page_url)) {
+        return Some(abs);
+    }
+    if href.starts_with('?') {
+        let bare = page_url.split('#').next().unwrap_or(page_url);
+        let path = bare.split('?').next().unwrap_or(bare);
+        return Some(format!("{path}{href}"));
+    }
+    if href.contains("://") {
+        return None;
+    }
+    let origin = url_origin(page_url);
+    if origin.is_empty() {
+        return None;
+    }
+    let base = url_path(page_url);
+    let dir = match base.rfind('/') {
+        Some(i) => &base[..=i],
+        None => "/",
+    };
+    let joined = format!("{dir}{href}");
+    let (path_part, query) = match joined.split_once('?') {
+        Some((path, query)) => (path.to_owned(), Some(query)),
+        None => (joined, None),
+    };
+    let path = normalize_dot_segments(&path_part);
+    match query {
+        Some(query) => Some(format!("{origin}{path}?{query}")),
+        None => Some(format!("{origin}{path}")),
+    }
+}
+
+fn url_path(url: &str) -> String {
+    let rest = url.split("://").nth(1).unwrap_or("");
+    let path = rest
+        .find('/')
+        .map(|i| &rest[i..])
+        .unwrap_or("/")
+        .split('?')
+        .next()
+        .unwrap_or("/")
+        .split('#')
+        .next()
+        .unwrap_or("/");
+    if path.is_empty() { "/".to_owned() } else { path.to_owned() }
+}
+
+fn normalize_dot_segments(path: &str) -> String {
+    let mut out = Vec::new();
+    for seg in path.split('/') {
+        if seg.is_empty() || seg == "." {
+            continue;
+        }
+        if seg == ".." {
+            out.pop();
+            continue;
+        }
+        out.push(seg);
+    }
+    format!("/{}", out.join("/"))
 }
 
 /// 取锚点内第一张 `<img>` 的 `src`（卡片封面图地址）。
@@ -2195,6 +2610,49 @@ mod tests {
             ],
             "外站广告与无封面图的翻页链接都不得进入候选"
         );
+    }
+
+    #[test]
+    fn next_page_follows_query_page_without_asking_for_a_range() {
+        let next = next_listing_url(LISTING_HTML, "https://site.test/search?genre=x")
+            .expect("列表页上的 page=2 应被当成下一页");
+        assert_eq!(next, "https://site.test/search?genre=x&page=2");
+    }
+
+    #[test]
+    fn listing_pages_finds_catalog_then_follows_pagination() {
+        let home = r#"<a href="/login">登录</a><a href="/videos">最新影片</a>"#;
+        let page1 = r#"
+            <a href="/videos?page=2">下一页</a>
+            <a href="https://site.test/watch?v=1"><img src="https://cdn.test/1.jpg"><div class="home-rows-videos-title">甲</div></a>
+        "#;
+        let page2 = r#"
+            <a href="https://site.test/watch?v=2"><img src="https://cdn.test/2.jpg"><div class="home-rows-videos-title">乙</div></a>
+        "#;
+        let runner = Arc::new(FakeRunner::new(vec![
+            FakeOut::Text("Unsupported URL".into()),
+            FakeOut::Dump(home.into()),
+            FakeOut::Dump(page1.into()),
+            FakeOut::Dump(page2.into()),
+        ]));
+        let provider = provider(runner.clone(), unique_dir("crawl"));
+        let pages = provider
+            .listing_pages("https://site.test/")
+            .expect("首页应自动找到目录并翻页");
+        assert_eq!(
+            pages,
+            vec![
+                "https://site.test/videos".to_owned(),
+                "https://site.test/videos?page=2".to_owned(),
+            ]
+        );
+
+        let sink = CollectSink::new();
+        let stat = provider
+            .discover(&online_source("https://site.test/videos"), &sink)
+            .expect("已抓过的列表页不应再联网");
+        assert_eq!(stat.discovered, 1);
+        assert_eq!(runner.calls().len(), 4, "结构化枚举 1 次 + 首页 + 两页列表；发现阶段命中缓存");
     }
 
     #[test]

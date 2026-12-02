@@ -15,7 +15,7 @@
           添加目录
         </button>
         <button id="data-btn" class="btn" title="导出 / 导入库（迁移到其它机器）">数据迁移</button>
-        <button id="online-btn" class="btn" title="粘贴列表页地址，把网站加入片库。只保存标题和封面，不下载视频">添加源</button>
+        <button id="online-btn" class="btn" title="粘贴网站地址，自动解析目录和封面。不会下载完整视频">添加源</button>
         <button id="manage-btn" class="btn" title="管理媒体源：扫描、合并目录、添加视频与清除（不删除硬盘文件）">库管理</button>
         <button id="storage-btn" class="btn" title="配置库信息（元数据）与视频下载的存储位置">存储</button>
         <button id="meta-btn" class="btn" title="配置元数据数据源（站点地址与 Cookie），并按需补齐元数据">元数据</button>
@@ -263,47 +263,23 @@
       </div>
     </div>
 
-    <!-- 添加源：粘贴视频列表页 / 搜索页 URL，同步标题、封面与详情，不下载完整视频。 -->
+    <!-- 添加源：粘贴一个网站地址，自动找目录并翻页。不下载完整视频。 -->
     <div id="online-modal" class="modal hidden">
       <div class="modal-card">
         <h3>添加源</h3>
         <p class="muted">
-          粘贴网站的列表页或搜索页地址（每行一个）。标题、封面、详情和截图会进片库，
-          方便像本地影片一样点开在线播放。这一步不会下载完整视频；想留下文件时，再单独点「下载保存」。
+          粘贴一个网站地址，首页或站内任意一页都可以。程序会自己找到影片目录并顺着分页往下读，
+          把标题、封面、详情和截图放进片库，之后可以像本地影片一样点开在线播放。
+          这一步不会下载完整视频；想留下文件时，再单独点「下载保存」。
           需要把 yt-dlp.exe 放在主程序同目录（或加入系统 PATH）。
         </p>
-        <textarea
+        <input
           id="online-url"
-          class="online-url"
+          class="online-url online-site-url"
+          type="text"
           spellcheck="false"
-          rows="4"
-          placeholder="https://hanime1.me/search?genre=%E8%A3%8F%E7%95%AA"
-        ></textarea>
-        <div class="online-pager">
-          <label class="field">
-            <span>起始页</span>
-            <input
-              id="online-start-page"
-              class="page-input"
-              type="number"
-              min="1"
-              step="1"
-              placeholder="留空"
-            />
-          </label>
-          <label class="field">
-            <span>结束页</span>
-            <input
-              id="online-end-page"
-              class="page-input"
-              type="number"
-              min="1"
-              step="1"
-              placeholder="留空"
-            />
-          </label>
-          <span class="online-pager-note">填页码范围会按页加入同一个源；留空只读取地址这一页。不会下载视频</span>
-        </div>
+          placeholder="https://example.com"
+        />
         <div id="online-result" class="online-result muted"></div>
         <div class="modal-actions">
           <button id="online-import" class="btn primary">添加源</button>
