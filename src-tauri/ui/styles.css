@@ -254,7 +254,6 @@ body { display: flex; flex-direction: column; }
     box-shadow 0.3s ease,
     border-color 0.2s ease,
     opacity 0.25s ease;
-  will-change: transform;
 }
 .card:hover { border-color: rgba(74, 144, 217, 0.55); box-shadow: 0 12px 26px rgba(0, 0, 0, 0.5); }
 
@@ -1564,11 +1563,10 @@ body.selecting .card.selected .pick {
   background-position: center;
   background-size: cover;
   background-repeat: no-repeat;
-  filter: blur(54px) saturate(1.35);
+  filter: blur(20px) saturate(1.2);
   opacity: 0;
   transform: scale(1.08);
   transition: opacity 0.8s ease;
-  will-change: opacity;
 }
 .c-amb-layer.on { opacity: 0.34; }
 .c-amb-veil {
@@ -1764,11 +1762,10 @@ body.selecting .card.selected .pick {
   padding: 0 22px;
   border: 1px solid rgba(255, 255, 255, 0.14);
   border-radius: 999px;
-  background: rgba(10, 13, 20, 0.72);
+  background: rgba(10, 13, 20, 0.92);
   color: var(--txt);
   font-size: 15px;
   text-align: center;
-  backdrop-filter: blur(12px);
 }
 .c-search:focus {
   outline: none;
@@ -1878,8 +1875,7 @@ body.selecting .card.selected .pick {
   padding: 16px 18px;
   border: 1px solid rgba(255, 255, 255, 0.12);
   border-radius: 14px;
-  background: rgba(14, 18, 27, 0.96);
-  backdrop-filter: blur(16px);
+  background: rgba(14, 18, 27, 0.98);
   box-shadow: 0 24px 60px rgba(0, 0, 0, 0.7);
   z-index: 5;
 }

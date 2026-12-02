@@ -44,8 +44,11 @@ impl Database {
 
     /// WAL + 外键 + 适度同步（架构 §8 指定 SQLite + WAL）。
     fn configure(&self) -> Result<()> {
-        self.conn
-            .execute_batch("PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON; PRAGMA synchronous=NORMAL;")?;
+        // cache_size 以 KiB 计（负值）。默认约 2MB，海报墙一次扫全库时容易反复读盘。
+        self.conn.execute_batch(
+            "PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON; PRAGMA synchronous=NORMAL; \
+             PRAGMA temp_store=MEMORY; PRAGMA cache_size=-16000;",
+        )?;
         Ok(())
     }
 

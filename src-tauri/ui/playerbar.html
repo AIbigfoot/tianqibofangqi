@@ -24,9 +24,9 @@
         gap: 14px;
         padding: 0 20px;
         /* 半透明交互层：画面从底下透出来，而不是把画面挤小 */
-        background: rgba(10, 13, 19, 0.72);
+        background: rgba(10, 13, 19, 0.88);
         border-top: 1px solid rgba(255, 255, 255, 0.1);
-        backdrop-filter: blur(10px);
+        /* 不用 backdrop-filter：透明 WebView 每帧对底下的视频做模糊，播放时会一卡一卡。 */
       }
       .title {
         flex: none;
@@ -142,6 +142,7 @@
         sublive: false,
       };
       let dragging = false;
+      let paintedPaused = null;
 
       function formatTime(ms) {
         const total = Math.max(0, Math.floor((Number(ms) || 0) / 1000));
@@ -157,8 +158,12 @@
         if (els.title.textContent !== state.title) {
           els.title.textContent = state.title || '—';
         }
-        els.toggle.innerHTML = state.paused ? ICON_PLAY : ICON_PAUSE;
-        els.toggle.title = state.paused ? '播放' : '暂停';
+        // 每拍都重写 innerHTML 会拆掉按钮里的 SVG，播放时控制条会跟着抖
+        if (paintedPaused !== state.paused) {
+          paintedPaused = state.paused;
+          els.toggle.innerHTML = state.paused ? ICON_PLAY : ICON_PAUSE;
+          els.toggle.title = state.paused ? '播放' : '暂停';
+        }
         els.rate.textContent = state.rate || '1×';
         els.rate.classList.toggle('on', !!state.rateOpen);
         els.sublive.classList.toggle('hidden', !state.sublive);

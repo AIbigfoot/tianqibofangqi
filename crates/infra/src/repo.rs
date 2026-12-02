@@ -1310,6 +1310,29 @@ impl PlaybackRepo {
         Ok(value.unwrap_or(0) != 0)
     }
 
+    /// 一次读出全部进度行。海报墙与「最近观看」排序共用，避免逐条目查询。
+    pub fn list_all(conn: &Connection) -> Result<Vec<(String, Progress, bool, i64)>> {
+        let mut stmt = conn.prepare(
+            "SELECT item_id, position_ms, duration_ms, watched, updated_at FROM playback_state",
+        )?;
+        let rows = stmt.query_map(params![], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                Progress {
+                    position_ms: row.get(1)?,
+                    duration_ms: row.get(2)?,
+                },
+                row.get::<_, i64>(3)? != 0,
+                row.get::<_, i64>(4)?,
+            ))
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
     /// 最近一次进度更新时间；从未播放返回 `None`（「最近观看」排序使用）。
     pub fn last_updated_at(conn: &Connection, item_id: &ItemId) -> Result<Option<i64>> {
         let value: Option<Option<i64>> = conn
@@ -1454,6 +1477,46 @@ mod tests {
 
         PlaybackRepo::clear(db.conn(), &id).unwrap();
         assert!(PlaybackRepo::get(db.conn(), &id).unwrap().is_none());
+        assert!(PlaybackRepo::list_all(db.conn()).unwrap().is_empty());
+    }
+
+    #[test]
+    fn progress_list_all_returns_every_row() {
+        let db = db();
+        MediaSourceRepo::upsert(db.conn(), &sample_source()).unwrap();
+        let first = MediaItemRepo::upsert(db.conn(), &sample_item("k1", "甲")).unwrap();
+        let mut second_item = sample_item("k2", "乙");
+        second_item.id = ItemId::from("it-2");
+        let second = MediaItemRepo::upsert(db.conn(), &second_item).unwrap();
+        PlaybackRepo::put(
+            db.conn(),
+            &first,
+            Progress {
+                position_ms: 1_000,
+                duration_ms: Some(9_000),
+            },
+        )
+        .unwrap();
+        PlaybackRepo::put(
+            db.conn(),
+            &second,
+            Progress {
+                position_ms: 2_000,
+                duration_ms: None,
+            },
+        )
+        .unwrap();
+        PlaybackRepo::set_watched(db.conn(), &second, true).unwrap();
+
+        let mut rows = PlaybackRepo::list_all(db.conn()).unwrap();
+        rows.sort_by(|a, b| a.0.cmp(&b.0));
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].0, first.as_str());
+        assert_eq!(rows[0].1.position_ms, 1_000);
+        assert!(!rows[0].2);
+        assert_eq!(rows[1].0, second.as_str());
+        assert_eq!(rows[1].1.position_ms, 2_000);
+        assert!(rows[1].2);
     }
 
     #[test]
