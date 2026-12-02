@@ -1,0 +1,230 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <title>倍速</title>
+    <style>
+      /* 独立透明窗口：页面本身不画任何底色，面板的半透明底色直接叠在视频画面上 */
+      html,
+      body {
+        margin: 0;
+        padding: 0;
+        background: transparent;
+        overflow: hidden;
+        font-family: "Microsoft YaHei", "PingFang SC", system-ui, sans-serif;
+        color: #e8edf5;
+        user-select: none;
+      }
+      .panel {
+        box-sizing: border-box;
+        width: 100vw;
+        height: 100vh;
+        padding: 14px 16px;
+        border: 1px solid rgba(255, 255, 255, 0.14);
+        border-radius: 12px;
+        /* 半透明交互层：背后的视频透出来，而不是把画面挤小 */
+        background: rgba(14, 18, 27, 0.78);
+        box-shadow: 0 16px 40px rgba(0, 0, 0, 0.55);
+      }
+      .head {
+        display: flex;
+        align-items: center;
+        gap: 8px;
+        margin-bottom: 10px;
+      }
+      .title {
+        font-size: 14px;
+        font-weight: 700;
+      }
+      .value {
+        margin-left: auto;
+        font-family: ui-monospace, Consolas, monospace;
+        font-size: 13px;
+        color: #4a90d9;
+      }
+      .close {
+        width: 22px;
+        height: 22px;
+        border: none;
+        border-radius: 6px;
+        background: transparent;
+        color: #97a3b6;
+        font-size: 16px;
+        line-height: 1;
+        cursor: pointer;
+      }
+      .close:hover {
+        background: rgba(255, 255, 255, 0.1);
+        color: #fff;
+      }
+      .presets {
+        display: grid;
+        grid-template-columns: repeat(5, 1fr);
+        gap: 6px;
+      }
+      .preset {
+        height: 28px;
+        border: 1px solid rgba(255, 255, 255, 0.14);
+        border-radius: 8px;
+        background: rgba(255, 255, 255, 0.06);
+        color: #c3cad6;
+        font-size: 12px;
+        font-family: ui-monospace, Consolas, monospace;
+        cursor: pointer;
+      }
+      .preset:hover {
+        border-color: #4a90d9;
+        color: #fff;
+      }
+      .preset.on {
+        border-color: #4a90d9;
+        color: #fff;
+        background: rgba(74, 144, 217, 0.32);
+      }
+      .range {
+        width: 100%;
+        height: 4px;
+        margin: 14px 0 8px;
+        appearance: none;
+        background: rgba(255, 255, 255, 0.18);
+        border-radius: 999px;
+        cursor: pointer;
+      }
+      .range::-webkit-slider-thumb {
+        appearance: none;
+        width: 13px;
+        height: 13px;
+        border-radius: 50%;
+        background: #4a90d9;
+      }
+      .note {
+        font-size: 11px;
+        line-height: 1.5;
+        color: #8a94a6;
+      }
+    </style>
+  </head>
+  <body>
+    <div class="panel">
+      <div class="head">
+        <span class="title">播放倍速</span>
+        <span id="value" class="value">1×</span>
+        <button id="close" class="close" type="button" title="收起">×</button>
+      </div>
+      <div id="presets" class="presets"></div>
+      <input id="range" class="range" type="range" min="0.5" max="8" step="0.05" value="1" />
+      <div class="note">拖动滑块可自由调节 0.5×–8×，倍率在本机记忆并在下次播放时自动应用</div>
+    </div>
+    <script>
+      const { invoke } = window.__TAURI__.core;
+      const { listen } = window.__TAURI__.event;
+
+      const MIN_RATE = 0.5;
+      const MAX_RATE = 8;
+      const PRESETS = [0.5, 0.75, 1, 1.25, 1.5, 2, 3, 4, 6, 8];
+
+      let rate = 1;
+      let timer = null;
+
+      const els = {
+        value: document.getElementById('value'),
+        presets: document.getElementById('presets'),
+        range: document.getElementById('range'),
+        close: document.getElementById('close'),
+      };
+
+      function roundRate(value) {
+        return Math.round(value * 100) / 100;
+      }
+
+      function formatRate(value) {
+        return `${Number(value.toFixed(2))}×`;
+      }
+
+      function render() {
+        els.value.textContent = formatRate(rate);
+        els.range.value = String(rate);
+        for (const btn of els.presets.children) {
+          btn.classList.toggle('on', Number(btn.dataset.rate) === rate);
+        }
+      }
+
+      /** 改倍率：下发主画面（后端会夹到 0.5–8 并回传真正生效值）。 */
+      async function apply(value) {
+        rate = roundRate(Math.min(MAX_RATE, Math.max(MIN_RATE, value)));
+        render();
+        try {
+          const applied = await invoke('set_rate', { rate });
+          if (typeof applied === 'number' && Number.isFinite(applied)) {
+            rate = roundRate(applied);
+            render();
+          }
+        } catch (err) {
+          /* 主画面未播放时后端也会回值，失败不影响面板显示 */
+        }
+      }
+
+      function buildPresets() {
+        for (const value of PRESETS) {
+          const btn = document.createElement('button');
+          btn.className = 'preset';
+          btn.type = 'button';
+          btn.dataset.rate = String(value);
+          btn.textContent = formatRate(value);
+          btn.addEventListener('click', () => apply(value));
+          els.presets.appendChild(btn);
+        }
+      }
+
+      buildPresets();
+      render();
+
+      // 面板打开时主窗口会广播当前倍率，跟着刷新显示
+      listen('rate-overlay-show', (event) => {
+        const value = Number(event && event.payload);
+        if (Number.isFinite(value) && value > 0) {
+          rate = roundRate(value);
+          render();
+        }
+      });
+
+      // 滑块拖动节流下发，松手时立即生效
+      els.range.addEventListener('input', () => {
+        els.value.textContent = formatRate(Number(els.range.value));
+        if (timer) clearTimeout(timer);
+        timer = setTimeout(() => {
+          timer = null;
+          apply(Number(els.range.value));
+        }, 140);
+      });
+      els.range.addEventListener('change', () => {
+        if (timer) {
+          clearTimeout(timer);
+          timer = null;
+        }
+        apply(Number(els.range.value));
+      });
+
+      els.close.addEventListener('click', () => {
+        invoke('close_rate_overlay').catch(() => {});
+      });
+
+      document.addEventListener('keydown', (event) => {
+        if (event.key === 'Escape') {
+          invoke('close_rate_overlay').catch(() => {});
+        }
+      });
+
+      // 首次加载时主动取一次当前倍率（页面加载可能晚于打开事件）
+      invoke('rate_overlay_state')
+        .then((value) => {
+          const next = Number(value);
+          if (Number.isFinite(next) && next > 0) {
+            rate = roundRate(next);
+            render();
+          }
+        })
+        .catch(() => {});
+    </script>
+  </body>
+</html>

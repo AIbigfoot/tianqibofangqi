@@ -25,6 +25,7 @@ pub const DIM_QUALITY: &str = "quality";
 pub const DIM_SOURCE: &str = "source";
 pub const DIM_WATCH: &str = "watch";
 pub const DIM_SUBTITLE: &str = "subtitle";
+pub const DIM_DOWNLOAD: &str = "download";
 pub const DIM_CUSTOM: &str = "custom";
 
 /// JavDB 刮削维度：类别 / 系列 / 片商 / 导演 / 演员。
@@ -45,6 +46,7 @@ pub const RULE_RESOLUTION_TIER: &str = "resolution_tier";
 pub const RULE_SOURCE_SCOPE: &str = "source_scope";
 pub const RULE_WATCH_STATE: &str = "watch_state";
 pub const RULE_SUBTITLE_STATE: &str = "subtitle_state";
+pub const RULE_DOWNLOAD_STATE: &str = "download_state";
 
 // ---------------------------------------------------------------------------
 // 取值（PRD FR-03 维度取值示例）
@@ -71,6 +73,9 @@ pub const SOURCE_NETWORK: &str = "网络";
 pub const WATCH_UNSEEN: &str = "未看";
 pub const WATCH_WATCHING: &str = "在看";
 pub const WATCH_WATCHED: &str = "已看";
+
+/// 下载状态：只标「已下载」，未下载的条目不写取值，避免筛选面板被空值塞满。
+pub const DOWNLOAD_DONE: &str = "已下载";
 
 /// 字幕状态（PRD FR-03 的四个取值）。
 ///
@@ -209,6 +214,8 @@ pub struct DeriveFacts<'a> {
     pub has_external_subtitle: bool,
     /// 条目是否已有实时生成字幕轨道（`subtitle_track.kind = generated`）。
     pub has_generated_subtitle: bool,
+    /// 在线源条目的视频是否已完整落盘在下载目录（≥1MB 的成品文件）。
+    pub downloaded: bool,
 }
 
 /// 派生器：把事实映射为该维度的取值集合。
@@ -274,6 +281,14 @@ fn derive_watch(facts: &DeriveFacts<'_>) -> Vec<String> {
     vec![watch_state(facts.watched, facts.has_progress).to_owned()]
 }
 
+fn derive_download(facts: &DeriveFacts<'_>) -> Vec<String> {
+    if facts.downloaded {
+        vec![DOWNLOAD_DONE.to_owned()]
+    } else {
+        Vec::new()
+    }
+}
+
 impl DeriverRegistry for BuiltinDerivers {
     fn get(&self, rule: &str) -> Option<DeriveFn> {
         match rule {
@@ -282,6 +297,7 @@ impl DeriverRegistry for BuiltinDerivers {
             RULE_SOURCE_SCOPE => Some(derive_source),
             RULE_WATCH_STATE => Some(derive_watch),
             RULE_SUBTITLE_STATE => Some(derive_subtitle),
+            RULE_DOWNLOAD_STATE => Some(derive_download),
             _ => None,
         }
     }
@@ -322,12 +338,16 @@ mod tests {
     #[test]
     fn builtin_defaults_cover_fr03_dimensions() {
         let defs = TagDimensionDef::builtin_defaults();
-        assert_eq!(defs.len(), 14, "FR-03 九个维度 + JavDB 五个刮削维度");
+        assert_eq!(
+            defs.len(),
+            15,
+            "FR-03 九个维度 + JavDB 五个刮削维度 + 下载状态"
+        );
 
         let mut ids: Vec<&str> = defs.iter().map(|d| d.id.as_str()).collect();
         ids.sort_unstable();
         ids.dedup();
-        assert_eq!(ids.len(), 14, "维度 id 不得重复");
+        assert_eq!(ids.len(), 15, "维度 id 不得重复");
 
         // 序必须严格升序，保证界面顺序稳定
         for pair in defs.windows(2) {

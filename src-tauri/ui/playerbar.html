@@ -1,0 +1,220 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <title>播放控制条</title>
+    <style>
+      /* 独立透明窗口：条身半透明，背后的原生视频直接透出来 */
+      html,
+      body {
+        margin: 0;
+        padding: 0;
+        background: transparent;
+        overflow: hidden;
+        font-family: "Microsoft YaHei", "PingFang SC", system-ui, sans-serif;
+        color: #e8edf5;
+        user-select: none;
+      }
+      .bar {
+        box-sizing: border-box;
+        width: 100vw;
+        height: 100vh;
+        display: flex;
+        align-items: center;
+        gap: 14px;
+        padding: 0 20px;
+        /* 半透明交互层：画面从底下透出来，而不是把画面挤小 */
+        background: rgba(10, 13, 19, 0.72);
+        border-top: 1px solid rgba(255, 255, 255, 0.1);
+        backdrop-filter: blur(10px);
+      }
+      .title {
+        flex: none;
+        max-width: 26%;
+        font-size: 13px;
+        color: #a9b3c4;
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+      }
+      .btn {
+        flex: none;
+        height: 34px;
+        padding: 0 16px;
+        border: 1px solid rgba(255, 255, 255, 0.14);
+        border-radius: 8px;
+        background: rgba(255, 255, 255, 0.06);
+        color: #e8edf5;
+        font-size: 13px;
+        cursor: pointer;
+      }
+      .btn:hover {
+        border-color: #4a90d9;
+      }
+      .btn.on {
+        border-color: #4a90d9;
+        background: rgba(74, 144, 217, 0.28);
+        color: #fff;
+      }
+      .btn.icon {
+        width: 42px;
+        padding: 0;
+        display: grid;
+        place-items: center;
+      }
+      .btn.icon svg {
+        fill: currentColor;
+      }
+      .btn.hidden {
+        display: none;
+      }
+      .seek {
+        flex: 1;
+        min-width: 80px;
+        height: 4px;
+        appearance: none;
+        background: rgba(255, 255, 255, 0.22);
+        border-radius: 999px;
+        cursor: pointer;
+      }
+      .seek::-webkit-slider-thumb {
+        appearance: none;
+        width: 13px;
+        height: 13px;
+        border-radius: 50%;
+        background: #e0a94b;
+        border: none;
+      }
+      .time {
+        flex: none;
+        font-family: ui-monospace, Consolas, monospace;
+        font-size: 12px;
+        color: #a9b3c4;
+      }
+    </style>
+  </head>
+  <body>
+    <div class="bar">
+      <div class="title" id="title">—</div>
+      <button class="btn icon" id="toggle" type="button" title="播放 / 暂停" aria-label="播放 / 暂停">
+        <svg viewBox="0 0 24 24" width="16" height="16" aria-hidden="true">
+          <rect x="6" y="4" width="4" height="16" rx="1"></rect>
+          <rect x="14" y="4" width="4" height="16" rx="1"></rect>
+        </svg>
+      </button>
+      <input id="seek" class="seek" type="range" min="0" max="1000" step="1" value="0" />
+      <div class="time" id="time">00:00 / 00:00</div>
+      <button class="btn" id="settings" type="button" title="播放器设置">设置</button>
+      <button class="btn" id="rate" type="button" title="播放倍速（0.5×–8×）">1×</button>
+      <button class="btn" id="subtitle" type="button" title="字幕菜单">字幕</button>
+      <button class="btn hidden" id="sublive" type="button" title="本片尚无字幕，可在线搜索字幕">在线字幕</button>
+      <button class="btn" id="add-multi" type="button" title="把当前影片加入多屏播放">加入多屏</button>
+      <button class="btn" id="close" type="button" title="返回海报墙">返回</button>
+    </div>
+    <script>
+      const { listen, emit } = window.__TAURI__.event;
+
+      const ICON_PAUSE =
+        '<svg viewBox="0 0 24 24" width="16" height="16" aria-hidden="true"><rect x="6" y="4" width="4" height="16" rx="1"></rect><rect x="14" y="4" width="4" height="16" rx="1"></rect></svg>';
+      const ICON_PLAY =
+        '<svg viewBox="0 0 24 24" width="16" height="16" aria-hidden="true"><path d="M7 4.5v15l13-7.5z"></path></svg>';
+
+      const els = {
+        title: document.getElementById('title'),
+        toggle: document.getElementById('toggle'),
+        seek: document.getElementById('seek'),
+        time: document.getElementById('time'),
+        settings: document.getElementById('settings'),
+        rate: document.getElementById('rate'),
+        subtitle: document.getElementById('subtitle'),
+        sublive: document.getElementById('sublive'),
+        addMulti: document.getElementById('add-multi'),
+        close: document.getElementById('close'),
+      };
+
+      let state = {
+        title: '—',
+        paused: false,
+        positionMs: 0,
+        durationMs: 0,
+        rate: '1×',
+        rateOpen: false,
+        sublive: false,
+      };
+      let dragging = false;
+
+      function formatTime(ms) {
+        const total = Math.max(0, Math.floor((Number(ms) || 0) / 1000));
+        const h = Math.floor(total / 3600);
+        const m = Math.floor((total % 3600) / 60);
+        const s = total % 60;
+        const mm = h > 0 ? String(m).padStart(2, '0') : String(m);
+        const body = `${mm}:${String(s).padStart(2, '0')}`;
+        return h > 0 ? `${h}:${body}` : body;
+      }
+
+      function render() {
+        if (els.title.textContent !== state.title) {
+          els.title.textContent = state.title || '—';
+        }
+        els.toggle.innerHTML = state.paused ? ICON_PLAY : ICON_PAUSE;
+        els.toggle.title = state.paused ? '播放' : '暂停';
+        els.rate.textContent = state.rate || '1×';
+        els.rate.classList.toggle('on', !!state.rateOpen);
+        els.sublive.classList.toggle('hidden', !state.sublive);
+        if (!dragging) {
+          const duration = state.durationMs || 0;
+          els.seek.value = duration > 0 ? String(Math.round((state.positionMs / duration) * 1000)) : '0';
+          els.time.textContent = `${formatTime(state.positionMs)} / ${duration ? formatTime(duration) : '--:--'}`;
+        }
+      }
+
+      /** 主页面是唯一的状态源：条上所有操作都以事件形式交回去执行。 */
+      function send(action, value) {
+        emit('player-bar-action', { action, value }).catch(() => {});
+      }
+
+      listen('player-bar-state', (event) => {
+        const next = event && event.payload ? event.payload : {};
+        state = Object.assign({}, state, next);
+        render();
+      });
+
+      els.toggle.addEventListener('click', () => send('toggle'));
+      els.settings.addEventListener('click', () => send('settings'));
+      els.rate.addEventListener('click', () => send('rate'));
+      els.subtitle.addEventListener('click', () => send('subtitle'));
+      els.sublive.addEventListener('click', () => send('sublive'));
+      els.addMulti.addEventListener('click', () => send('add-multi'));
+      els.close.addEventListener('click', () => send('close'));
+
+      els.seek.addEventListener('input', () => {
+        dragging = true;
+        const duration = state.durationMs || 0;
+        const position = Math.round((Number(els.seek.value) / 1000) * duration);
+        els.time.textContent = `${formatTime(position)} / ${duration ? formatTime(duration) : '--:--'}`;
+        send('seek-input');
+      });
+      els.seek.addEventListener('change', () => {
+        dragging = false;
+        const duration = state.durationMs || 0;
+        send('seek', Math.round((Number(els.seek.value) / 1000) * duration));
+      });
+
+      // 指针在条上时不要让主页面把条收起来；移动即续命
+      let lastAwake = 0;
+      document.addEventListener('mousemove', () => {
+        const now = Date.now();
+        if (now - lastAwake < 400) return;
+        lastAwake = now;
+        send('awake');
+      });
+      document.addEventListener('mouseenter', () => send('hover', true));
+      document.addEventListener('mouseleave', () => send('hover', false));
+
+      render();
+      // 页面加载可能晚于主页面打开窗口：主动要一次当前状态
+      send('ready');
+    </script>
+  </body>
+</html>

@@ -35,6 +35,21 @@ const GWL_EXSTYLE: i32 = -20;
 const GWL_WNDPROC: i32 = -4;
 const GW_CHILD: u32 = 5;
 const WS_EX_TRANSPARENT: u32 = 0x0000_0020;
+const WS_EX_NOACTIVATE: u32 = 0x0800_0000;
+
+/// 让窗口可被点击但不夺取焦点。
+///
+/// 倍速悬浮层是独立窗口：点击面板若激活它，播放页的键盘事件就不再落到主窗口，
+/// 方向键会失效。加上 `WS_EX_NOACTIVATE` 后点击只产生鼠标消息，主窗口保持活动。
+pub fn set_no_activate(hwnd: i64) {
+    if hwnd == 0 {
+        return;
+    }
+    unsafe {
+        let style = GetWindowLongW(hwnd as Hwnd, GWL_EXSTYLE) as u32;
+        SetWindowLongW(hwnd as Hwnd, GWL_EXSTYLE, (style | WS_EX_NOACTIVATE) as i32);
+    }
+}
 
 /// 供 `wnd_proc` 查表用的点击回调，按窗口句柄索引。
 ///

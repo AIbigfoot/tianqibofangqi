@@ -15,7 +15,7 @@ use cinema_domain::ports::tag_dimension::TagDimensionDef;
 use cinema_domain::rules::{
     compare_items, matches_filters, FilterSelection, ItemTags, SortKey, SortMode,
 };
-use cinema_domain::tagging::TagUsage;
+use cinema_domain::tagging::{TagUsage, DIM_YEAR};
 
 /// 一次检索的输入。
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -81,7 +81,13 @@ impl SearchService {
 
     /// 某维度的取值清单（按频次降序），供检索区渲染标签。
     pub fn dimension_tags(store: &dyn SearchStore, dimension_id: &str) -> Result<Vec<TagUsage>> {
-        store.tags_of_dimension(dimension_id)
+        let mut usage = store.tags_of_dimension(dimension_id)?;
+        // 年份标签按「使用频次」排会显得很乱（2013 年夹在 2020 年后面），
+        // 年份维度一律按数值降序：新年份在前。
+        if dimension_id == DIM_YEAR {
+            usage.sort_by(|a, b| b.name.cmp(&a.name));
+        }
+        Ok(usage)
     }
 
     /// 组合检索：文本命中 ∩ 维度筛选，再按 `query.sort` 排序。

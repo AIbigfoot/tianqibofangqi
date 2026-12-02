@@ -53,11 +53,12 @@ use cinema_domain::ports::media_source::MediaSourceProvider;
 use cinema_domain::ports::player::PlayerCore;
 use cinema_domain::ports::tag_dimension::TagDimensionDef;
 use cinema_domain::rules::{
-    preview_allowed, ExitPolicy, Layout, ResumePolicy, SortMode, PREVIEW_SEGMENT_MS,
+    preview_allowed, ExitPolicy, ItemTags, Layout, ResumePolicy, SortMode, PREVIEW_SEGMENT_MS,
     PREVIEW_TRIGGER_MS,
 };
 use cinema_domain::tagging::{
-    year_label_from, DIM_ACTOR, DIM_CATEGORY, DIM_DIRECTOR, DIM_MAKER, DIM_SERIES, DIM_YEAR,
+    year_label_from, DIM_ACTOR, DIM_CATEGORY, DIM_DIRECTOR, DIM_DOWNLOAD, DIM_MAKER, DIM_SERIES,
+    DIM_YEAR, DOWNLOAD_DONE,
 };
 use cinema_infra::db::Database;
 use cinema_infra::now_ms;
@@ -92,6 +93,10 @@ const KEY_LLM_BASE_URL: &str = "llm.base_url";
 const KEY_LLM_API_KEY: &str = "llm.api_key";
 const KEY_LLM_MODEL: &str = "llm.model";
 const KEY_LLM_PROVIDER: &str = "llm.provider";
+/// 系列回填的时间界线：早于它抓取的在线条目需要重抓一次详情页（补「清單」信息）。
+const KEY_SERIES_CUTOFF: &str = "online.series_cutoff_v1";
+/// 单次「补齐元数据」最多追加的系列回填条目数，避免一次把全库塞进队列。
+const SERIES_BATCH_LIMIT: usize = 400;
 /// 默认接 DeepSeek 的 OpenAI 兼容端点：国内可直连，接口协议通用。
 const DEFAULT_LLM_BASE_URL: &str = "https://api.deepseek.com/v1";
 const DEFAULT_LLM_MODEL: &str = "deepseek-chat";
@@ -134,6 +139,8 @@ struct ScreenSlot {
     /// 用来防止「在下载前沿来回空转」：只有文件确实长大了才补一次续看，否则同一段
     /// 结尾会被反复重播（看上去像卡死在结尾循环）。
     stream_bytes: u64,
+    /// 该格开始装载的时刻：用于判断「已显示但迟迟读不到媒体」，见 `check_slot_load_timeout`。
+    opened_at: std::time::Instant,
 }
 
 /// 应用状态：装配结果 + 播放期可变状态。
@@ -159,6 +166,8 @@ struct AppState {
     covers_inflight: Arc<Mutex<std::collections::HashMap<String, std::time::Instant>>>,
     /// 联网视频下载任务（条目 id → 进度快照），跨命令存活供界面查询与续看。
     online_downloads: Arc<Mutex<std::collections::HashMap<String, OnlineDownloadView>>>,
+    /// 联网下载的全局暂停位：置位后不再出队新任务（正在下的一部会下完）。
+    online_downloads_paused: Arc<AtomicBool>,
     /// 当前扫描的取消位。界面点「取消」置位，扫描就地收尾（见 `cancel_scan`）。
     scan_cancel: Arc<AtomicBool>,
     /// 元数据数据源客户端（HTTP 抓取与解析）。
@@ -168,6 +177,8 @@ struct AppState {
     /// 单路播放时画面底部额外留出的物理像素（字幕菜单 / 弹层打开时让出空间，
     /// 否则原生画面窗口会盖住这些 HTML 控件，点击落到画面上表现为「控件没反应」）。
     player_extra_reserve: AtomicI32,
+    /// 当前播放倍速（1.0 为原速）。倍速面板在独立悬浮层里，需要跨窗口共享这一值。
+    playback_rate: Mutex<f64>,
 }
 
 // ---------------------------------------------------------------------------
@@ -1926,6 +1937,24 @@ fn nudge_online_slot(state: &AppState, slot: u32, stream: &Path, core: &Arc<MpvP
     match state.downloads.state(stream) {
         DownloadState::Running => {
             set_slot_fault(state, slot, None);
+            // 长时间一个字节都没拿到：网络或代理不可用。画面是原生窗口，
+            // 不明确报错的话用户只会看到永久黑屏，以为程序坏了。
+            if size == 0 {
+                let waited = state
+                    .screens
+                    .lock()
+                    .ok()
+                    .and_then(|map| map.get(&slot).map(|entry| entry.opened_at.elapsed()))
+                    .unwrap_or_default();
+                if waited >= std::time::Duration::from_secs(20) {
+                    set_slot_fault(
+                        state,
+                        slot,
+                        Some("无法获取视频流：网络或代理不可用，请开启代理后重试".to_string()),
+                    );
+                    return;
+                }
+            }
             if core.at_end() {
                 let grew = state
                     .screens
@@ -2007,6 +2036,33 @@ fn slot_ended(state: &AppState, slot: u32, core: &Arc<MpvPlayerCore>) -> bool {
     }
 }
 
+/// 本地文件装载超时判定：画面窗口已经亮出，但 mpv 迟迟读不到时长 / 播放位置。
+///
+/// 常见于「下载中断的不完整文件」与「网络盘路径不可读」：mpv 不会报错，只是永远
+/// 没有画面，用户看到的就是一片黑。这里给出可读的故障提示，避免无从判断。
+/// 在线流（`stream`）不适用：下载中读不到时长是常态。
+fn check_slot_load_timeout(state: &AppState, slot: u32, core: &Arc<MpvPlayerCore>) {
+    const LOAD_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(12);
+    let Some((elapsed, has_stream, has_fault)) = state.screens.lock().ok().and_then(|map| {
+        map.get(&slot)
+            .map(|entry| (entry.opened_at.elapsed(), entry.stream.is_some(), entry.fault.is_some()))
+    }) else {
+        return;
+    };
+    if has_stream || has_fault || elapsed < LOAD_TIMEOUT {
+        return;
+    }
+    if core.duration_ms().is_some() || core.position_ms().is_some() {
+        return;
+    }
+    diag(&format!("[播放] 第 {slot} 格装载超时（读不到时长与播放位置）"));
+    set_slot_fault(
+        state,
+        slot,
+        Some("无法打开该视频：文件可能不完整（下载中断）或所在路径不可访问".to_string()),
+    );
+}
+
 /// 心跳轮询：按格拉取事件（故障 / 缓冲互不影响），并把每格进度按条目维度落库。
 fn poll_screens(state: &AppState) {
     for slot in open_slots(state) {
@@ -2020,6 +2076,7 @@ fn poll_screens(state: &AppState) {
                     // 在线源装载失败是预期中的（文件尚未长出来）：由 nudge 补发装载，
                     // 不要立刻判故障，否则用户刚点播放就看到一惊一乍的错误卡
                     if slot_stream(state, slot).is_none() {
+                        diag(&format!("[播放] 第 {slot} 格解码失败：{message}"));
                         set_slot_fault(state, slot, Some(message));
                     }
                 }
@@ -2034,6 +2091,8 @@ fn poll_screens(state: &AppState) {
         if let Some(stream) = slot_stream(state, slot) {
             nudge_online_slot(state, slot, &stream, &core);
         }
+        // 本地文件迟迟读不出媒体信息：给出明确原因，而不是一直黑屏
+        check_slot_load_timeout(state, slot, &core);
 
         if let Some(item_id) = slot_item(state, slot) {
             let position = core.position_ms().unwrap_or(0);
@@ -2245,6 +2304,70 @@ fn list_sources(state: State<'_, AppState>) -> std::result::Result<Vec<SourceVie
         });
     }
     Ok(out)
+}
+
+/// 单个媒体源的元数据覆盖（库管理里「元数据」区展示）。
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct SourceMetaStatsView {
+    source_id: String,
+    /// 统计条目数（不含标记缺失的条目）。
+    total: u64,
+    poster: u64,
+    external_code: u64,
+    release_date: u64,
+    actor: u64,
+    director: u64,
+    maker: u64,
+    series: u64,
+    category: u64,
+    trailer: u64,
+    screenshots: u64,
+    comments: u64,
+    duration: u64,
+    /// 抓取状态分布：已完成 / 失败 / 待补 / 无番号。
+    done: u64,
+    failed: u64,
+    pending: u64,
+    no_code: u64,
+    /// 最近一次抓取完成时间（毫秒）。
+    last_scraped_at: Option<i64>,
+}
+
+/// 各媒体源的元数据覆盖统计：一次聚合全部源，供库管理展示总数 / 已补 / 缺失。
+#[tauri::command]
+fn source_metadata_stats(
+    state: State<'_, AppState>,
+) -> std::result::Result<Vec<SourceMetaStatsView>, String> {
+    let db = state
+        .db
+        .lock()
+        .map_err(|_| "数据库锁不可用".to_string())?;
+    let rows = MediaItemRepo::source_metadata_stats(db.conn()).map_err(|e| e.to_string())?;
+    Ok(rows
+        .into_iter()
+        .map(|(source_id, s)| SourceMetaStatsView {
+            source_id,
+            total: s.total,
+            poster: s.poster,
+            external_code: s.external_code,
+            release_date: s.release_date,
+            actor: s.actor,
+            director: s.director,
+            maker: s.maker,
+            series: s.series,
+            category: s.category,
+            trailer: s.trailer,
+            screenshots: s.screenshots,
+            comments: s.comments,
+            duration: s.duration,
+            done: s.done,
+            failed: s.failed,
+            pending: s.pending,
+            no_code: s.no_code,
+            last_scraped_at: s.last_scraped_at,
+        })
+        .collect())
 }
 
 /// 扫描入库一个源。
@@ -2770,6 +2893,7 @@ fn spawn_cover_fetch_pages(state: &AppState, src: &MediaSource, pages: Vec<Strin
     }
 
     let (Ok(ytdlp), Ok(covers), Ok(streams)) = (ytdlp_path(), poster_dir(), streams_dir()) else {
+        eprintln!("[封面] 跳过「{}」：未找到 yt-dlp 或缓存目录不可用", src.name);
         return;
     };
     let downloads = Arc::clone(&state.downloads);
@@ -2777,7 +2901,8 @@ fn spawn_cover_fetch_pages(state: &AppState, src: &MediaSource, pages: Vec<Strin
         // 只抓封面：不会起影片下载（`downloads` 仅为构造提供者所需）
         let provider = OnlineSiteProvider::new(ytdlp, covers, streams, downloads);
         for page in pages {
-            provider.fetch_covers(&page);
+            let fetched = provider.fetch_covers(&page);
+            eprintln!("[封面] {page} 新下载 {fetched} 张封面");
         }
     });
 }
@@ -2892,8 +3017,54 @@ fn scrape_online_item_inner(
             .map_err(|err| err.reason().to_owned())?;
     }
 
+    // 系列：详情页「清單」给出所属系列。写当前条目，并给库内同系列的其他条目
+    // 也补上同一个取值——这样它们在「系列」维度下会聚到一起，形成关联。
+    if let Some(series) = detail
+        .series
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        store
+            .replace_metadata_tags(id, DIM_SERIES, &[series.to_owned()])
+            .map_err(|err| err.reason().to_owned())?;
+        let urls: Vec<String> = detail
+            .related
+            .iter()
+            .map(|work| work.url.trim().to_owned())
+            .filter(|url| !url.is_empty())
+            .collect();
+        if let Ok(peers) = store.item_ids_by_urls(&urls) {
+            let mut tagged = 0usize;
+            for peer in peers {
+                if peer == *id {
+                    continue;
+                }
+                // 以现有取值为基础合并，避免覆盖用户或其他来源写过的系列
+                let mut values = store
+                    .item_tags(&peer)
+                    .ok()
+                    .and_then(|tags| tags.get(DIM_SERIES).cloned())
+                    .unwrap_or_default();
+                if values.iter().any(|value| value == series) {
+                    continue;
+                }
+                values.push(series.to_owned());
+                if store
+                    .replace_metadata_tags(&peer, DIM_SERIES, &values)
+                    .is_ok()
+                {
+                    let _ = store.reindex_item(&peer);
+                    tagged += 1;
+                }
+            }
+            println!("[系列] {} → {series}（同系列库内 {tagged} 条）", item.title);
+        }
+    }
+
     // 截图：每个条目只有一张 `og:image` 视频帧；失败不算整体失败
     let mut screenshots = 0usize;
+    let mut poster_changed = false;
     if let Some(frame_url) = detail
         .frame_url
         .as_deref()
@@ -2902,6 +3073,19 @@ fn scrape_online_item_inner(
     {
         if let Some(video_id) = online_video_id(&url) {
             if let Ok(bytes) = provider.fetch_image_bytes(frame_url) {
+                // 在线源的封面是从列表页卡片懒抓的，可能根本没落盘；
+                // 此时用详情页视频帧兜底，至少保证详情页不是占位图。
+                let needs_poster = item
+                    .poster_id
+                    .as_deref()
+                    .map(|poster| !store.poster_file_exists(poster))
+                    .unwrap_or(true);
+                if needs_poster {
+                    if let Ok(poster_id) = store.write_poster(id, &bytes) {
+                        item.poster_id = Some(poster_id);
+                        poster_changed = true;
+                    }
+                }
                 let file_name = format!("{video_id}h.jpg");
                 let written = store.write_screenshot(id, &file_name, &bytes).is_ok();
                 let replaced = store
@@ -2918,6 +3102,12 @@ fn scrape_online_item_inner(
                 }
             }
         }
+    }
+    // 用视频帧补了封面：单独落一次库（前面的 save_scraped 还没有这个 poster_id）
+    if poster_changed {
+        store
+            .save_scraped(&item)
+            .map_err(|err| err.reason().to_owned())?;
     }
 
     let comment_count = detail.comments.len();
@@ -3088,6 +3278,68 @@ fn existing_download(dir: &Path, video_id: &str) -> Option<PathBuf> {
     None
 }
 
+/// 下载目录的一次性快照：`(文件名, 完整路径)`，已过滤未完成文件与几 KB 残片。
+///
+/// 批量下载时**必须**只列一次目录：下载目录可能位于网络盘（实测列一次约 300ms），
+/// 逐条目 `read_dir` 再逐个 `stat` 会把整批判定拖到几十秒以上，
+/// 放到主线程上就表现为「点『下载全部视频』后窗口无响应」。
+fn download_dir_index(dir: &Path) -> Vec<(String, PathBuf)> {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        let name = entry.file_name().to_string_lossy().into_owned();
+        // 未完成的 `.part` / `.ytdl` 不算已下载，交给 `--continue` 续传
+        if name.ends_with(".part") || name.ends_with(".ytdl") {
+            continue;
+        }
+        if entry.metadata().map(|meta| meta.len()).unwrap_or(0) < 1024 * 1024 {
+            continue;
+        }
+        out.push((name, path));
+    }
+    out
+}
+
+/// 联网下载完成的在线条目：直接返回下载目录里的成品文件。
+///
+/// 在线源的 `open` 恒走「边下边播」缓存目录：即便用户已经下载了整部影片，
+/// 点开时仍会重新起一个流式下载，导致开头卡顿。这里优先播放硬盘上的成品文件，
+/// 与本地源的行为一致。
+///
+/// 先用「已下载」标签快速判定，未下载的条目不去扫描下载目录（可能位于网络盘）。
+fn downloaded_play_ref(
+    store: &DbStore,
+    item: &MediaItem,
+    src: &MediaSource,
+) -> Option<PlayableRef> {
+    if src.kind != SourceKind::OnlineSite {
+        return None;
+    }
+    let tagged = store
+        .item_tags(&item.id)
+        .ok()
+        .and_then(|tags| tags.get(DIM_DOWNLOAD).cloned())
+        .map(|values| values.iter().any(|value| value == DOWNLOAD_DONE))
+        .unwrap_or(false);
+    if !tagged {
+        return None;
+    }
+    let video_id = item
+        .url
+        .as_deref()
+        .or(item.detail_url.as_deref())
+        .and_then(online_video_id)?;
+    let dir = download_dir().ok()?;
+    let path = existing_download(&dir, &video_id)?;
+    Some(PlayableRef::local(path.to_string_lossy().into_owned()))
+}
+
 /// 文件名里是否含该视频 id：兼容 `[143645]`、`v=143645`、`v？143645`（全角问号）
 /// 三种写法，并要求 id 后面不是数字，避免 `14365` 误命中 `143650`。
 fn matches_video_id(name: &str, video_id: &str) -> bool {
@@ -3109,11 +3361,86 @@ fn matches_video_id(name: &str, video_id: &str) -> bool {
     false
 }
 
+/// 给条目打「已下载」标签（幂等）。
+///
+/// 只在下载目录里存在**完整文件**（≥1MB，见 [`existing_download`]）后调用，
+/// 下载中 / 失败 / 残片都不算。
+fn mark_downloaded(store: &DbStore, item_id: &str) {
+    if let Err(err) = store.mark_downloaded(&ItemId(item_id.to_owned())) {
+        eprintln!("[已下载] 写入标签失败：{}", err.reason());
+    }
+}
+
+/// 启动回填「已下载」标签：扫描下载目录里已完成的视频文件名，把对应条目打上标签。
+///
+/// 文件名由 yt-dlp 生成（形如 `标题 [watch？v=407596-1].mp4`），只能按
+/// 「文件名里是否含该条目的视频 id」匹配——与 [`existing_download`] 同一套规则。
+fn backfill_download_tags(store: &DbStore) {
+    let Ok(dir) = download_dir() else {
+        return;
+    };
+    let Ok(entries) = std::fs::read_dir(&dir) else {
+        return;
+    };
+    let mut names: Vec<String> = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name.ends_with(".part") || name.ends_with(".ytdl") {
+            continue;
+        }
+        if entry.metadata().map(|meta| meta.len()).unwrap_or(0) < 1024 * 1024 {
+            continue;
+        }
+        names.push(name);
+    }
+    if names.is_empty() {
+        return;
+    }
+    let Ok(items) = store.all_items() else {
+        return;
+    };
+    let mut count = 0usize;
+    for item in items {
+        let Some(video_id) = item
+            .url
+            .as_deref()
+            .and_then(online_video_id)
+            .or_else(|| item.detail_url.as_deref().and_then(online_video_id))
+        else {
+            continue;
+        };
+        if !names.iter().any(|name| matches_video_id(name, &video_id)) {
+            continue;
+        }
+        // 已有标签就不必每次启动都重写一遍
+        let already = store
+            .item_tags(&item.id)
+            .ok()
+            .and_then(|tags| tags.get(DIM_DOWNLOAD).cloned())
+            .map(|values| values.iter().any(|value| value == DOWNLOAD_DONE))
+            .unwrap_or(false);
+        if already {
+            continue;
+        }
+        if store.mark_downloaded(&item.id).is_ok() {
+            count += 1;
+        }
+    }
+    if count > 0 {
+        eprintln!("[已下载] 启动回填 {count} 条");
+    }
+}
+
 /// 跑完一条下载（在后台线程里调用），把终态写回任务表。
 fn run_download(
     provider: &OnlineSiteProvider,
     registry: &Mutex<std::collections::HashMap<String, OnlineDownloadView>>,
     app: &AppHandle,
+    store: &DbStore,
     item_id: &str,
     title: &str,
     url: &str,
@@ -3133,6 +3460,7 @@ fn run_download(
         base.state = "done".into();
         base.percent = 100.0;
         base.dest = Some(path.to_string_lossy().into_owned());
+        mark_downloaded(store, item_id);
         publish_download(registry, app, base);
         return;
     }
@@ -3153,6 +3481,7 @@ fn run_download(
             base.percent = 100.0;
             base.dest = Some(path.to_string_lossy().into_owned());
             println!("[联网下载] 完成：{}", base.dest.as_deref().unwrap_or(""));
+            mark_downloaded(store, item_id);
         }
         Err(err) => {
             base.state = "failed".into();
@@ -3176,16 +3505,26 @@ fn spawn_online_downloads(
         return Err("未找到 yt-dlp 或缓存目录不可用".to_string());
     };
     let registry = Arc::clone(&state.online_downloads);
+    let paused = Arc::clone(&state.online_downloads_paused);
     let app = state.app.clone();
     let downloads = Arc::clone(&state.downloads);
+    let store = Arc::clone(&state.store);
 
-    // 下载目录里已有完整文件的条目直接标完成：绝不重新下一遍
+    // 下载目录里已有完整文件的条目直接标完成：绝不重新下一遍。
+    // 目录只列一次（见 `download_dir_index`），不逐条目扫描网络盘。
+    let index = download_dir_index(&dir);
     let mut jobs = jobs;
     jobs.retain(|(id, title, url)| {
         let video_id = online_video_id(url).unwrap_or_default();
-        let Some(path) = existing_download(&dir, &video_id) else {
+        let Some(path) = index
+            .iter()
+            .find(|(name, _)| matches_video_id(name, &video_id))
+            .map(|(_, path)| path)
+            .filter(|_| !video_id.is_empty())
+        else {
             return true;
         };
+        mark_downloaded(store.as_ref(), id);
         publish_download(
             registry.as_ref(),
             &app,
@@ -3204,7 +3543,7 @@ fn spawn_online_downloads(
         return Ok(0);
     }
     let count = jobs.len();
-    // 先登记为「排队中」，界面立刻能看到整批任务
+    // 先登记为「排队中」，界面立刻能看到整批任务；真正开跑时再切成 running
     for (id, title, _) in &jobs {
         publish_download(
             registry.as_ref(),
@@ -3212,7 +3551,7 @@ fn spawn_online_downloads(
             OnlineDownloadView {
                 item_id: id.clone(),
                 title: title.clone(),
-                state: "running".into(),
+                state: "queued".into(),
                 percent: 0.0,
                 dest: None,
                 error: None,
@@ -3221,27 +3560,62 @@ fn spawn_online_downloads(
     }
     std::thread::spawn(move || {
         let provider = OnlineSiteProvider::new(ytdlp, covers, streams, downloads);
+        let mut finished = 0usize;
         for (index, (id, title, url)) in jobs.iter().enumerate() {
-            run_download(&provider, registry.as_ref(), &app, id, title, url, &dir);
-            if index + 1 < jobs.len() {
+            // 温和暂停：当前这部照常下完，暂停后不再出队下一部
+            if paused.load(Ordering::SeqCst) {
+                break;
+            }
+            publish_download(
+                registry.as_ref(),
+                &app,
+                OnlineDownloadView {
+                    item_id: id.clone(),
+                    title: title.clone(),
+                    state: "running".into(),
+                    percent: 0.0,
+                    dest: None,
+                    error: None,
+                },
+            );
+            run_download(&provider, registry.as_ref(), &app, store.as_ref(), id, title, url, &dir);
+            finished = index + 1;
+            if index + 1 < count {
                 std::thread::sleep(std::time::Duration::from_millis(1200));
             }
         }
-        let _ = app.emit("online-download-done", serde_json::json!({ "count": count }));
+        // 只有整批都跑完才提示完成；中途暂停时不发「完成」事件
+        if finished == count {
+            let _ = app.emit("online-download-done", serde_json::json!({ "count": count }));
+        }
     });
     Ok(count)
 }
 
 /// 下载单条联网视频到「视频下载目录」。
+///
+/// 判定「是否已下载」需要在下载目录里找文件（可能位于网络盘），同样放到后台线程。
 #[tauri::command]
-fn start_online_download(
-    state: State<'_, AppState>,
+async fn start_online_download(
+    app: AppHandle,
     item_id: String,
 ) -> std::result::Result<OnlineDownloadView, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        start_online_download_inner(&state, &item_id)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+fn start_online_download_inner(
+    state: &AppState,
+    item_id: &str,
+) -> std::result::Result<OnlineDownloadView, String> {
     if let Ok(map) = state.online_downloads.lock() {
-        if let Some(view) = map.get(&item_id) {
-            // 下载中：直接回任务快照
-            if view.state == "running" {
+        if let Some(view) = map.get(item_id) {
+            // 排队中 / 下载中：直接回任务快照
+            if view.state == "running" || view.state == "queued" {
                 return Ok(view.clone());
             }
             // 已完成：只有文件还在才算数（用户删了文件就该允许重新下）
@@ -3257,7 +3631,7 @@ fn start_online_download(
             }
         }
     }
-    let (item, src) = load_item(&state, &item_id)?;
+    let (item, src) = load_item(state, item_id)?;
     if src.kind != SourceKind::OnlineSite {
         return Err("只有联网导入的条目支持下载视频".to_string());
     }
@@ -3281,11 +3655,15 @@ fn start_online_download(
         return Ok(view);
     }
 
-    spawn_online_downloads(&state, vec![(item.id.0.clone(), item.title.clone(), url)])?;
+    // 用户手动点下载视为恢复：清掉全局暂停位，否则新任务排队也不会开跑
+    state
+        .online_downloads_paused
+        .store(false, Ordering::SeqCst);
+    spawn_online_downloads(state, vec![(item.id.0.clone(), item.title.clone(), url)])?;
     Ok(OnlineDownloadView {
         item_id: item.id.0.clone(),
         title: item.title,
-        state: "running".into(),
+        state: "queued".into(),
         percent: 0.0,
         dest: None,
         error: None,
@@ -3293,12 +3671,27 @@ fn start_online_download(
 }
 
 /// 下载某个在线源的全部条目（跳过已下载过的），返回入队条数。
+///
+/// 整源可能有数千条：读条目 + 扫描下载目录（可能是网络盘）都比较慢，
+/// Tauri 的同步命令跑在主线程上，会把窗口卡成「无响应」，因此放到后台线程。
 #[tauri::command]
-fn download_online_source(
-    state: State<'_, AppState>,
+async fn download_online_source(
+    app: AppHandle,
     source_id: String,
 ) -> std::result::Result<usize, String> {
-    let scope = SourceId::from(source_id);
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        download_online_source_inner(&state, &source_id)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+fn download_online_source_inner(
+    state: &AppState,
+    source_id: &str,
+) -> std::result::Result<usize, String> {
+    let scope = SourceId::from(source_id.to_owned());
     let jobs = {
         let db = state.db.lock().map_err(|_| "数据库锁不可用".to_string())?;
         let src = MediaSourceRepo::get(db.conn(), &scope)
@@ -3317,7 +3710,11 @@ fn download_online_source(
             })
             .collect::<Vec<_>>()
     };
-    spawn_online_downloads(&state, jobs)
+    // 批量下载是用户显式发起的，先清掉暂停位
+    state
+        .online_downloads_paused
+        .store(false, Ordering::SeqCst);
+    spawn_online_downloads(state, jobs)
 }
 
 /// 当前全部下载任务（界面打开时拉一次，之后靠事件增量更新）。
@@ -3328,6 +3725,57 @@ fn online_download_status(state: State<'_, AppState>) -> Vec<OnlineDownloadView>
         .lock()
         .map(|map| map.values().cloned().collect())
         .unwrap_or_default()
+}
+
+/// 暂停全部下载：正在下的那一部会下完，其余排队任务停下等待恢复。
+#[tauri::command]
+fn pause_online_downloads(state: State<'_, AppState>) -> usize {
+    state.online_downloads_paused.store(true, Ordering::SeqCst);
+    let mut count = 0;
+    if let Ok(mut map) = state.online_downloads.lock() {
+        for view in map.values_mut() {
+            if view.state == "queued" {
+                view.state = "paused".into();
+                let _ = state.app.emit("online-download-progress", view.clone());
+                count += 1;
+            }
+        }
+    }
+    count
+}
+
+/// 继续全部被暂停的下载任务（同样按顺序串行下载）。
+#[tauri::command]
+async fn resume_online_downloads(app: AppHandle) -> std::result::Result<usize, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        state
+            .online_downloads_paused
+            .store(false, Ordering::SeqCst);
+        let ids: Vec<String> = state
+            .online_downloads
+            .lock()
+            .map(|map| {
+                map.values()
+                    .filter(|view| view.state == "paused")
+                    .map(|view| view.item_id.clone())
+                    .collect()
+            })
+            .unwrap_or_default();
+        let mut jobs = Vec::new();
+        for id in ids {
+            if let Ok((item, src)) = load_item(&state, &id) {
+                if src.kind == SourceKind::OnlineSite {
+                    if let Some(url) = item.url.clone() {
+                        jobs.push((item.id.0.clone(), item.title.clone(), url));
+                    }
+                }
+            }
+        }
+        spawn_online_downloads(&state, jobs)
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 // ---------------------------------------------------------------------------
@@ -3573,7 +4021,7 @@ fn place_screen_host(state: &AppState, slot: u32, fill: bool, rect: Option<(i32,
     if let Some(host) = hosts.screens.get(&slot) {
         match rect {
             Some((x, y, w, h)) => host.place(x, y, w, h),
-            None => host.fill_parent(state.parent, CONTROL_BAR_PX),
+            None => host.fill_parent(state.parent, 0),
         }
         state.factory.set_target(Some(host.wid()));
     }
@@ -3581,39 +4029,122 @@ fn place_screen_host(state: &AppState, slot: u32, fill: bool, rect: Option<(i32,
 }
 
 #[tauri::command]
-fn open_player(
-    state: State<'_, AppState>,
+async fn open_player(
+    app: AppHandle,
     item_id: String,
     start_ms: Option<i64>,
 ) -> std::result::Result<PlaybackStatusView, String> {
     println!("[播放] open_player {item_id}");
-    // 单路播放只允许 0 号屏位：先退出多屏，避免重复占用
-    close_all_screens(&state);
-
-    let (item, src) = load_item(&state, &item_id)?;
-    let provider = provider_for(&src, state.prober.as_ref(), &state.downloads)
-        .map_err(|e| e.reason().to_string())?;
-    let ref_ = provider.open(&item).map_err(|e| e.reason().to_string())?;
-
-    // 打开播放前探测流事实（含内嵌字幕清单），供实时字幕入口可见性判定。
-    // 探测失败（无 prober / 文件不可读）一律当「无内嵌字幕」处理，绝不让打开播放失败。
-    let facts = if state.prober.is_some() {
-        provider.probe(&ref_).ok()
-    } else {
-        None
+    // 准备阶段会把在线源的播放地址解析出来（要联网），放到阻塞线程池执行：
+    // Tauri 的同步命令跑在主线程上，断网时这一步会把整窗卡到超时。
+    let prepared = {
+        let app = app.clone();
+        tauri::async_runtime::spawn_blocking(move || {
+            let state = app.state::<AppState>();
+            prepare_open_player(&state, &item_id)
+        })
+        .await
+        .map_err(|e| e.to_string())??
     };
 
+    // 窗口与播放器必须回到主线程操作：mpv 的画面宿主窗口是 Win32 窗口，
+    // 跨线程创建后主线程的 SetWindowPos 等同步消息会一直等不到处理而卡死。
+    let (tx, rx) = std::sync::mpsc::channel();
+    let main_app = app.clone();
+    app.run_on_main_thread(move || {
+        let state = main_app.state::<AppState>();
+        let _ = tx.send(finish_open_player(&state, prepared, start_ms));
+    })
+    .map_err(|e| e.to_string())?;
+    rx.recv().map_err(|_| "主线程不可用".to_string())?
+}
+
+/// `open_player` 的联网准备：解析播放引用、探测流事实。
+///
+/// 可能在离线环境中长时间阻塞（在线源实时解析 / 远程流探测），
+/// 因此调用方必须保证它不在主线程上执行。
+struct OpenPrepared {
+    item: MediaItem,
+    ref_: PlayableRef,
+    facts: Option<StreamFacts>,
+    stream: Option<PathBuf>,
+}
+
+fn prepare_open_player(
+    state: &AppState,
+    item_id: &str,
+) -> std::result::Result<OpenPrepared, String> {
+    let (item, src) = load_item(state, item_id)?;
+    let provider = provider_for(&src, state.prober.as_ref(), &state.downloads)
+        .map_err(|e| e.reason().to_string())?;
+    // 已下载完成的在线条目直接播本地成品，避免每次点开都重新边下边播
+    let local_ref = downloaded_play_ref(state.store.as_ref(), &item, &src);
+    let has_prober = state.prober.is_some();
+    diag(&format!(
+        "[播放] {item_id} 本地成品={}",
+        local_ref
+            .as_ref()
+            .map(|r| r.location.clone())
+            .unwrap_or_else(|| "无（走在线解析）".to_string())
+    ));
+
+    // `provider.open` / `probe` 都可能联网，断网时没有超时会一直挂着：
+    // 交给独立线程解析并在 25 秒后放弃，让界面拿到明确错误并退回库页。
+    let (tx, rx) = std::sync::mpsc::channel();
+    let open_item = item.clone();
+    std::thread::spawn(move || {
+        let ref_ = match local_ref {
+            Some(local) => local,
+            None => match provider.open(&open_item) {
+                Ok(r) => r,
+                Err(e) => {
+                    let _ = tx.send(std::result::Result::<_, String>::Err(
+                        e.reason().to_string(),
+                    ));
+                    return;
+                }
+            },
+        };
+        // 探测失败（无 prober / 文件不可读）一律当「无内嵌字幕」处理，绝不让打开播放失败
+        let facts = if has_prober { provider.probe(&ref_).ok() } else { None };
+        let _ = tx.send(Ok((ref_, facts)));
+    });
+    let (ref_, facts) = match rx.recv_timeout(std::time::Duration::from_secs(25)) {
+        Ok(Ok(v)) => v,
+        Ok(Err(e)) => return Err(e),
+        Err(_) => {
+            return Err(
+                "解析播放地址超时：网络不可用或代理未开启，请检查网络后重试".to_string(),
+            )
+        }
+    };
     // 在线源（边下边播）的本地缓存文件：心跳要按它查下载状态（放完 / 还在下载）
     let stream = online_stream_path(&src, &ref_);
+    Ok(OpenPrepared {
+        item,
+        ref_,
+        facts,
+        stream,
+    })
+}
+
+/// `open_player` 的窗口与播放器部分：必须在主线程上执行。
+fn finish_open_player(
+    state: &AppState,
+    prepared: OpenPrepared,
+    start_ms: Option<i64>,
+) -> std::result::Result<PlaybackStatusView, String> {
+    // 单路播放只允许 0 号屏位：先退出多屏，避免重复占用
+    close_all_screens(state);
 
     // 先亮出画面宿主，再创建实例：mpv 需要拿到 `wid`
     // 新开播放一律回到「仅留控制条」的布局，避免沿用上一场字幕面板让出的空间
     state.player_extra_reserve.store(0, Ordering::Relaxed);
-    place_screen_host(&state, 0, true, None)?;
+    place_screen_host(state, 0, true, None)?;
 
     let start_at = start_ms.map(|ms| Progress {
         position_ms: ms,
-        duration_ms: item.duration_ms,
+        duration_ms: prepared.item.duration_ms,
     });
 
     let opened = {
@@ -3621,10 +4152,11 @@ fn open_player(
             .playback
             .lock()
             .map_err(|_| "播放服务锁不可用".to_string())?;
-        svc.open_screen(0, ref_, start_at)
+        svc.open_screen(0, prepared.ref_, start_at)
     };
 
     if let Err(err) = opened {
+        diag(&format!("[播放] 打开屏位 0 失败：{}", err.reason()));
         state.factory.set_target(None);
         state.factory.forget_screen(0);
         if let Ok(hosts) = state.hosts.lock() {
@@ -3640,14 +4172,15 @@ fn open_player(
         screens.insert(
             0,
             ScreenSlot {
-                item_id: item.id.clone(),
-                title: item.title.clone(),
-                facts,
+                item_id: prepared.item.id.clone(),
+                title: prepared.item.title.clone(),
+                facts: prepared.facts,
                 fault: None,
                 buffering: false,
-                stream,
+                stream: prepared.stream,
                 stream_retry_at: None,
                 stream_bytes: 0,
+                opened_at: std::time::Instant::now(),
             },
         );
     }
@@ -3656,7 +4189,7 @@ fn open_player(
         playing: true,
         ended: false,
         position_ms: start_at.map(|p| p.position_ms).unwrap_or(0),
-        duration_ms: item.duration_ms,
+        duration_ms: prepared.item.duration_ms,
         buffering: false,
         fault: None,
     })
@@ -3678,10 +4211,37 @@ fn online_stream_path(src: &MediaSource, ref_: &PlayableRef) -> Option<PathBuf> 
     }
 }
 
+/// 心跳单飞标记：上一次心跳还在等 mpv（例如在线源卡在网络读取）时直接跳过这一拍，
+/// 避免阻塞线程越堆越多。
+static TICK_BUSY: AtomicBool = AtomicBool::new(false);
+
 /// 播放页心跳：返回当前屏位进度，并顺带按 L2 门槛落库**所有**屏位的进度。
+///
+/// 心跳会读 mpv 属性（`time-pos` / `duration`），而 mpv 在网络停滞时这类读取会阻塞。
+/// Tauri 的同步命令跑在主线程上，因此这里必须异步 + 阻塞线程池，否则整窗会「假死」。
 #[tauri::command]
-fn tick(state: State<'_, AppState>) -> std::result::Result<PlaybackStatusView, String> {
-    poll_screens(&state);
+async fn tick(app: AppHandle) -> std::result::Result<PlaybackStatusView, String> {
+    if TICK_BUSY.swap(true, Ordering::AcqRel) {
+        return Ok(PlaybackStatusView {
+            playing: false,
+            ended: false,
+            position_ms: 0,
+            duration_ms: None,
+            buffering: false,
+            fault: None,
+        });
+    }
+    let result = tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        tick_inner(&state)
+    })
+    .await;
+    TICK_BUSY.store(false, Ordering::Release);
+    result.map_err(|e| e.to_string())?
+}
+
+fn tick_inner(state: &AppState) -> std::result::Result<PlaybackStatusView, String> {
+    poll_screens(state);
 
     let mut status = PlaybackStatusView {
         playing: false,
@@ -3692,10 +4252,10 @@ fn tick(state: State<'_, AppState>) -> std::result::Result<PlaybackStatusView, S
         fault: None,
     };
 
-    if let Some(slot) = current_slot(&state) {
+    if let Some(slot) = current_slot(state) {
         if let Some(core) = state.factory.screen(slot) {
             status.playing = true;
-            status.ended = slot_ended(&state, slot, &core);
+            status.ended = slot_ended(state, slot, &core);
             status.position_ms = core.position_ms().unwrap_or(0);
             status.duration_ms = core.duration_ms();
             // 在线源：装载成功前提示「正在准备」；下载失败时把原因交给界面弹一次
@@ -3824,26 +4384,246 @@ fn player_volume(state: State<'_, AppState>) -> Option<f64> {
     state.factory.preview().and_then(|core| core.volume())
 }
 
+/// 设置播放倍速（0.5–8 倍），返回真正生效的倍率。
+///
+/// 主画面与倍速悬浮层共用：悬浮层改变倍率后广播 `rate-changed`，主界面据此更新按钮与记忆。
 #[tauri::command]
-fn close_player(state: State<'_, AppState>) -> std::result::Result<(), String> {
+fn set_rate(app: AppHandle, state: State<'_, AppState>, rate: f64) -> Option<f64> {
+    let rate = if rate.is_finite() {
+        rate.clamp(MIN_RATE, MAX_RATE)
+    } else {
+        1.0
+    };
+    println!("[播放] set_rate -> {rate}");
+    if let Ok(mut current) = state.playback_rate.lock() {
+        *current = rate;
+    }
+    if let Some(slot) = current_slot(&state) {
+        if let Ok(svc) = state.playback.lock() {
+            svc.screen_command(slot, PlayerCmd::SetRate(rate));
+        }
+    }
+    let _ = app.emit("rate-changed", rate);
+    Some(rate)
+}
+
+/// 倍速边界：低于 0.5 倍声音发闷，高于 8 倍解码跟不上，界面同样按这个范围限位。
+const MIN_RATE: f64 = 0.5;
+const MAX_RATE: f64 = 8.0;
+
+/// 倍速悬浮层的窗口标签与逻辑尺寸（物理像素按主窗口缩放换算）。
+const RATE_OVERLAY_LABEL: &str = "rate-overlay";
+const RATE_OVERLAY_W: f64 = 344.0;
+const RATE_OVERLAY_H: f64 = 236.0;
+
+/// 打开「倍速」悬浮层。
+///
+/// 画面是主窗口里的原生 mpv 子窗口，恒压在网页层之上；把面板做成**独立的透明窗口**
+/// 后它才能浮在画面上，且不需要再把画面收小（不出现黑边与画面变形）。
+#[tauri::command]
+fn open_rate_overlay(app: AppHandle, state: State<'_, AppState>) -> std::result::Result<(), String> {
+    // 窗口在启动时已经预创建（见 `precreate_overlays`），这里只做摆放与显示。
+    let win = app
+        .get_webview_window(RATE_OVERLAY_LABEL)
+        .ok_or_else(|| {
+            diag("倍速层窗口不存在（应在启动时预创建）");
+            "倍速面板未就绪".to_string()
+        })?;
+    place_rate_overlay(&app, &win).map_err(|e| e.to_string())?;
+    win.show().map_err(|e| e.to_string())?;
+    let rate = state.playback_rate.lock().map(|r| *r).unwrap_or(1.0);
+    let _ = app.emit_to("main", "rate-overlay-visible", true);
+    let _ = win.emit("rate-overlay-show", rate);
+    Ok(())
+}
+
+/// 收起倍速悬浮层（窗口保留，下次打开免去重建开销）。
+#[tauri::command]
+fn close_rate_overlay(app: AppHandle) {
+    if let Some(win) = app.get_webview_window(RATE_OVERLAY_LABEL) {
+        let _ = win.hide();
+    }
+    let _ = app.emit_to("main", "rate-overlay-visible", false);
+}
+
+/// 悬浮层首次加载时取当前倍率（页面加载先于事件到达，不能只靠事件）。
+#[tauri::command]
+fn rate_overlay_state(state: State<'_, AppState>) -> f64 {
+    state.playback_rate.lock().map(|r| *r).unwrap_or(1.0)
+}
+
+/// 把悬浮层贴到控制条右上方：客户区右下角、避开控制条。
+fn place_rate_overlay(app: &AppHandle, win: &tauri::WebviewWindow) -> tauri::Result<()> {
+    let Some(main) = app.get_webview_window("main") else {
+        return Ok(());
+    };
+    let scale = main.scale_factor()?;
+    let size = main.inner_size()?;
+    let pos = main.inner_position()?;
+    let width = (RATE_OVERLAY_W * scale).round() as u32;
+    let height = (RATE_OVERLAY_H * scale).round() as u32;
+    let margin = (12.0 * scale).round() as i32;
+    let bar = (CONTROL_BAR_PX as f64 * scale).round() as i32;
+    win.set_size(tauri::PhysicalSize::new(width, height))?;
+    let x = pos.x + size.width as i32 - width as i32 - margin;
+    let y = pos.y + size.height as i32 - bar - height as i32 - margin;
+    win.set_position(tauri::PhysicalPosition::new(x, y))?;
+    Ok(())
+}
+
+/// 播放控制条悬浮层的窗口标签（逻辑高度与主页面共用 `CONTROL_BAR_PX`）。
+const PLAYER_BAR_LABEL: &str = "player-bar-overlay";
+
+/// 诊断日志：GUI 进程没有控制台，把关键失败写进数据目录下的 `app.log`，
+/// 便于复现问题时定位（不要用它记录高频信息）。
+fn diag(msg: &str) {
+    use std::io::Write;
+    let dir = default_data_dir();
+    let _ = std::fs::create_dir_all(&dir);
+    if let Ok(mut f) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(dir.join("app.log"))
+    {
+        let _ = writeln!(f, "[{}] {msg}", now_ms());
+    }
+}
+
+/// 打开播放控制条悬浮层。
+///
+/// 与倍速面板同一套做法：控制条做成**独立透明窗口**浮在原生 mpv 画面之上，
+/// 画面就能铺满整个客户区，不再为了给控制条腾位置而被压小。
+#[tauri::command]
+fn open_player_bar(app: AppHandle) -> std::result::Result<(), String> {
+    // 窗口在启动时已经预创建（见 `precreate_overlays`），这里只做摆放与显示。
+    let win = app.get_webview_window(PLAYER_BAR_LABEL).ok_or_else(|| {
+        diag("控制条窗口不存在（应在启动时预创建）");
+        "控制条窗口未就绪".to_string()
+    })?;
+    // 摆放失败不该连带控制条一起不显示：先记日志，仍然 show，最差也只是位置不对
+    if let Err(e) = place_player_bar(&app, &win) {
+        diag(&format!("控制条摆放失败: {e}"));
+    }
+    win.show().map_err(|e| {
+        diag(&format!("控制条显示失败: {e}"));
+        e.to_string()
+    })?;
+    Ok(())
+}
+
+/// 预创建两块悬浮层（控制条 / 倍速面板），必须在事件循环启动前完成。
+///
+/// 关键原因：`WebviewWindowBuilder::build()` 要等 WebView2 的创建回调，而回调只能由
+/// 创建它的**同一条线程**的消息循环派发。在命令里现建时，那条线程正卡在 `build()`
+/// 里等待，于是永远等不到回调 —— 主线程就此堵死：界面转黑、控制条不出现、之后的
+/// 命令（如 `open_player`）全部排队不执行，表现就是「假死 / 黑屏且没有任何提示」。
+fn precreate_overlays(app: &AppHandle) {
+    for (label, url, width, height) in [
+        (PLAYER_BAR_LABEL, "playerbar.html", 800.0_f64, CONTROL_BAR_PX as f64),
+        (RATE_OVERLAY_LABEL, "overlay.html", RATE_OVERLAY_W, RATE_OVERLAY_H),
+    ] {
+        if app.get_webview_window(label).is_some() {
+            continue;
+        }
+        match build_overlay_window(app, label, url, width, height) {
+            Ok(win) => {
+                // 点悬浮层不抢主窗口焦点：否则方向键等键盘操作会失效
+                if let Ok(hwnd) = win.hwnd() {
+                    host_window::set_no_activate(hwnd.0 as i64);
+                }
+                diag(&format!("悬浮层已预创建: {label}"));
+            }
+            Err(e) => diag(&format!("悬浮层预创建失败 {label}: {e}")),
+        }
+    }
+}
+
+/// 建一个透明、无边框、不占任务栏、隐藏的悬浮层窗口（挂在主窗口下）。
+fn build_overlay_window(
+    app: &AppHandle,
+    label: &str,
+    url: &str,
+    width: f64,
+    height: f64,
+) -> std::result::Result<tauri::WebviewWindow, String> {
+    let main = app
+        .get_webview_window("main")
+        .ok_or_else(|| "主窗口不存在".to_string())?;
+    tauri::WebviewWindowBuilder::new(app, label, tauri::WebviewUrl::App(url.into()))
+        .parent(&main)
+        .map_err(|e| e.to_string())?
+        // 透明是前提：页面背景透明，条身 / 面板的半透明底色才能透出背后的视频
+        .transparent(true)
+        .decorations(false)
+        .shadow(false)
+        .resizable(false)
+        .skip_taskbar(true)
+        .focused(false)
+        .visible(false)
+        .inner_size(width, height)
+        .build()
+        .map_err(|e| e.to_string())
+}
+
+/// 收起控制条悬浮层（窗口保留，下次播放免去重建开销）。
+#[tauri::command]
+fn close_player_bar(app: AppHandle) {
+    if let Some(win) = app.get_webview_window(PLAYER_BAR_LABEL) {
+        let _ = win.hide();
+    }
+}
+
+/// 把控制条贴到主窗口客户区底部，宽度与客户区一致。
+fn place_player_bar(app: &AppHandle, win: &tauri::WebviewWindow) -> tauri::Result<()> {
+    let Some(main) = app.get_webview_window("main") else {
+        return Ok(());
+    };
+    let scale = main.scale_factor()?;
+    let size = main.inner_size()?;
+    let pos = main.inner_position()?;
+    let height = (CONTROL_BAR_PX as f64 * scale).round() as u32;
+    win.set_size(tauri::PhysicalSize::new(size.width, height))?;
+    let x = pos.x;
+    let y = pos.y + size.height as i32 - height as i32;
+    win.set_position(tauri::PhysicalPosition::new(x, y))?;
+    Ok(())
+}
+
+/// 主窗口尺寸或位置变化后，把已显示的悬浮层重新贴合（控制条贴底、倍速贴右下角）。
+fn refresh_overlay_geometry(app: &AppHandle) {
+    if let Some(win) = app.get_webview_window(PLAYER_BAR_LABEL) {
+        if win.is_visible().unwrap_or(false) {
+            let _ = place_player_bar(app, &win);
+        }
+    }
+    if let Some(win) = app.get_webview_window(RATE_OVERLAY_LABEL) {
+        if win.is_visible().unwrap_or(false) {
+            let _ = place_rate_overlay(app, &win);
+        }
+    }
+}
+
+#[tauri::command]
+fn close_player(state: State<'_, AppState>, app: AppHandle) -> std::result::Result<(), String> {
     state.player_extra_reserve.store(0, Ordering::Relaxed);
     close_all_screens(&state);
+    if let Some(win) = app.get_webview_window(PLAYER_BAR_LABEL) {
+        let _ = win.hide();
+    }
     Ok(())
 }
 
 /// 单路播放时把画面底部再留出 `extra` 个物理像素。
 ///
-/// 原生画面窗口恒压在 WebView 之上，字幕菜单 / 字幕弹层这些 HTML 控件若落在画面
-/// 区域内就会被盖住（点击反而落到画面上触发暂停）。打开面板时把画面向上收，
-/// 面板关闭后传 0 还原。控制条自动隐藏时传负值，让画面铺到窗口底部。
+/// 控制条本身已是独立悬浮层，画面默认铺满整个客户区；只有字幕菜单 / 字幕弹层
+/// 这类仍留在页面层、会被原生画面盖住的控件打开时，才需要把画面向上收。
 #[tauri::command]
 fn set_player_reserve(state: State<'_, AppState>, extra: i32) {
-    // 正值 = 面板让位；负值最多收掉整条控制条（画面铺满）
-    let extra = extra.max(-CONTROL_BAR_PX);
+    let extra = extra.max(0);
     state.player_extra_reserve.store(extra, Ordering::Relaxed);
     if let Ok(hosts) = state.hosts.lock() {
         if let Some(host) = hosts.screens.get(&0) {
-            host.fill_parent(state.parent, (CONTROL_BAR_PX + extra).max(0));
+            host.fill_parent(state.parent, extra);
         }
     }
 }
@@ -3851,12 +4631,21 @@ fn set_player_reserve(state: State<'_, AppState>, extra: i32) {
 /// 当前画面的显示宽高比（宽 / 高）；供前端把字幕定位到**画面内**底部。
 ///
 /// 宿主窗口与视频比例不一致时 mpv 会居中留黑边，字幕若贴在窗口底部就会落到黑边上。
+///
+/// 画面宽高比：打开播放后前端会连轮询多次，而 mpv 在网络停滞时读属性会阻塞，
+/// 因此与心跳一样放到阻塞线程池，避免锁住主线程。
 #[tauri::command]
-fn player_video_aspect(state: State<'_, AppState>, slot: Option<u32>) -> Option<f64> {
-    state
-        .factory
-        .screen(slot.unwrap_or(0))
-        .and_then(|core| core.video_aspect())
+async fn player_video_aspect(app: AppHandle, slot: Option<u32>) -> Option<f64> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        state
+            .factory
+            .screen(slot.unwrap_or(0))
+            .and_then(|core| core.video_aspect())
+    })
+    .await
+    .ok()
+    .flatten()
 }
 
 // ---------------------------------------------------------------------------
@@ -3975,7 +4764,11 @@ fn multi_open(
     let (item, src) = load_item(&state, &item_id)?;
     let provider = provider_for(&src, state.prober.as_ref(), &state.downloads)
         .map_err(|e| e.reason().to_string())?;
-    let ref_ = provider.open(&item).map_err(|e| e.reason().to_string())?;
+    // 已下载完成的在线条目直接播本地成品，避免每次点开都重新边下边播
+    let ref_ = match downloaded_play_ref(state.store.as_ref(), &item, &src) {
+        Some(local) => local,
+        None => provider.open(&item).map_err(|e| e.reason().to_string())?,
+    };
     let facts = if state.prober.is_some() {
         provider.probe(&ref_).ok()
     } else {
@@ -4018,6 +4811,7 @@ fn multi_open(
                 stream,
                 stream_retry_at: None,
                 stream_bytes: 0,
+                opened_at: std::time::Instant::now(),
             },
         );
     }
@@ -4678,6 +5472,22 @@ async fn enrich_item(
     let store = Arc::clone(&state.store);
 
     tauri::async_runtime::spawn_blocking(move || {
+        enrich_blocking(store.as_ref(), item, existing_shots, tags, mode)
+    })
+    .await
+    .map_err(|e| format!("补全任务异常中止：{e}"))?
+}
+
+/// 用 JavLibrary / hanime.tv 补全条目的实际逻辑（阻塞，供单条命令与批量补齐共用）。
+///
+/// 只填空字段，已有值一律不覆盖；两个源都没匹配到时不改库，把原因放在 `message` 里。
+fn enrich_blocking(
+    store: &DbStore,
+    item: MediaItem,
+    existing_shots: Vec<ScrapedImage>,
+    tags: ItemTags,
+    mode: &str,
+) -> std::result::Result<EnrichResultView, String> {
         let title = item.title.clone();
         let code = item.external_code.clone().unwrap_or_default();
         let mut notes: Vec<String> = Vec::new();
@@ -4761,6 +5571,26 @@ async fn enrich_item(
             if let Some(value) = enrichment.title.clone() {
                 item.title = value;
                 applied.push("标题".to_owned());
+            }
+        }
+        // 封面：外部源给出封面地址且本地没有可用海报文件时，下载后落盘。
+        // 注意判定的是**文件**而不是 `poster_id`：库里记了 id 但文件被删 / 没落盘时，
+        // 界面仍然是占位图，必须重下。
+        if item
+            .poster_id
+            .as_deref()
+            .map(|poster| !store.poster_file_exists(poster))
+            .unwrap_or(true)
+        {
+            if let Some(url) = enrichment.cover_url.as_deref() {
+                if let Ok(bytes) = enrichment::fetch_bytes(url) {
+                    if !bytes.is_empty() {
+                        if let Ok(poster_id) = store.write_poster(&item.id, &bytes) {
+                            item.poster_id = Some(poster_id);
+                            applied.push("封面".to_owned());
+                        }
+                    }
+                }
             }
         }
 
@@ -4883,9 +5713,6 @@ async fn enrich_item(
             applied,
             message: None,
         })
-    })
-    .await
-    .map_err(|e| format!("补全任务异常中止：{e}"))?
 }
 
 /// 批量补齐的回执：处理数量 + 仍未补齐的缺口，界面据此如实提示。
@@ -4898,26 +5725,37 @@ struct ScrapeBatchView {
     total: usize,
     /// 本轮从视频抽帧补过截图的影片数。
     shots_filled: usize,
+    /// 本轮抓取失败的条目数。
+    failed: usize,
+    /// 失败原因样本（最多 5 条），供界面如实展示。
+    failures: Vec<String>,
+    /// 处理完后仍没有封面的条目数。
+    covers_missing: usize,
+    /// 处理完后仍没有任何元数据标签的条目数。
+    tags_missing: usize,
     /// 处理完后仍没有短评的已刮削条目数。
     comments_missing: usize,
     /// 数据源是否已登录：短评只有登录后才能抓。
     logged_in: bool,
 }
 
-/// 批量补齐：刮削 `pending` / `failed` 的条目（可按源限定），逐条上报进度。
+/// 批量补齐：刮削缺封面 / 缺标签 / 未完成的条目（可按源限定），逐条上报进度。
 ///
+/// - 已 `done` 但封面或标签缺失的条目也会被重新抓取（数据源偶发失败不等于补全）；
 /// - 数据源已登录时，顺手重试「已完成但没有任何短评」的条目；
-/// - 每条处理完都会检查截图，不足 10 张就从本地视频抽帧补满。
+/// - 每条处理完都会检查截图，不足 10 张就从本地视频抽帧补满；
+/// - 结束时汇报剩余的封面 / 标签 / 短评缺口与失败原因，不笼统宣称「全部完成」。
 #[tauri::command]
 async fn scrape_missing(
     state: State<'_, AppState>,
     source_id: Option<String>,
 ) -> std::result::Result<ScrapeBatchView, String> {
-    let (config, sources) = {
+    let (config, sources, series_cutoff) = {
         let db = state.db.lock().map_err(|_| "数据库锁不可用".to_string())?;
         (
             javdb_config_from(&db),
             MediaSourceRepo::list(db.conn()).map_err(|e| e.to_string())?,
+            store::series_cutoff(&db, KEY_SERIES_CUTOFF).unwrap_or(i64::MAX),
         )
     };
     let has_cookie = config.has_cookie();
@@ -4945,9 +5783,9 @@ async fn scrape_missing(
             .collect();
 
         let mut ids = store
-            .pending_ids(scope.as_ref())
+            .ids_missing_metadata(scope.as_ref())
             .map_err(|e| e.reason().to_owned())?;
-        // 已完成的条目不会再进 pending：手动补齐时单独把「缺短评」的挑出来重试。
+        // 已完成的条目只在「缺短评」时才需要重试：
         // 在线源详情页本身带短评（不需要 Cookie）；javdb 源则只有登录后才可能抓到。
         let mut seen: std::collections::HashSet<String> =
             ids.iter().map(|id| id.0.clone()).collect();
@@ -4967,6 +5805,22 @@ async fn scrape_missing(
                 ids.push(id);
             }
         }
+        // 系列回填：解析「清單」上线前抓过的在线条目没有系列信息，分批重抓一次。
+        // 用 cutoff 与批量上限控制规模，重抓成功会刷新 scraped_at，不会重复入队。
+        let scope_is_online = scope
+            .as_ref()
+            .map(|id| online_sources.contains(id))
+            .unwrap_or(scope.is_none());
+        if scope_is_online {
+            for id in store
+                .online_items_before_series_cutoff(scope.as_ref(), series_cutoff, SERIES_BATCH_LIMIT)
+                .unwrap_or_default()
+            {
+                if seen.insert(id.0.clone()) {
+                    ids.push(id);
+                }
+            }
+        }
 
         let total = ids.len();
         // 先报一次总数：进度条立刻知道总量，不必等第一条处理完才有数字
@@ -4979,6 +5833,8 @@ async fn scrape_missing(
             },
         );
         let mut done = 0usize;
+        let mut failed = 0usize;
+        let mut failures: Vec<String> = Vec::new();
         let mut shots_filled = 0usize;
         for (idx, id) in ids.iter().enumerate() {
             if begin_scrape(&inflight, &id.0) {
@@ -4987,18 +5843,60 @@ async fn scrape_missing(
                     .as_ref()
                     .map(|value| online_sources.contains(&value.source_id))
                     .unwrap_or(false);
-                // 已完成的条目要重抓短评：必须 force，否则 scrape_one 会直接跳过
-                let force = item
-                    .as_ref()
-                    .map(|value| value.scrape_state == ScrapeState::Done)
-                    .unwrap_or(false);
-                match (online, online_provider.as_ref()) {
+                // 进列表的条目都已经缺东西，必须 force：否则已完成条目会被直接跳过
+                let force = true;
+                let mut outcome = match (online, online_provider.as_ref()) {
                     (true, Some(provider)) => {
-                        let _ = scrape_online_item(store.as_ref(), provider.as_ref(), id);
+                        scrape_online_item(store.as_ref(), provider.as_ref(), id).map(|_| ())
                     }
-                    _ => {
-                        let _ = MetadataService::new(client.as_ref(), store.as_ref())
-                            .scrape_one(id, &config, force);
+                    _ => MetadataService::new(client.as_ref(), store.as_ref())
+                        .scrape_one(id, &config, force)
+                        .map(|_| ())
+                        .map_err(|err| err.reason().to_owned()),
+                };
+                // 本地源没有番号、或 javdb 没收录时，番号搜索永远失败；
+                // 这类条目改走 JavLibrary（有番号）与 hanime.tv（按标题）补一次，
+                // 否则它们永远拿不到封面和标签。
+                if !online {
+                    let no_tags = store
+                        .item_tags(id)
+                        .map(|tags| tags.is_empty())
+                        .unwrap_or(true);
+                    // 封面登记了但文件缺失时也要走外部补全：否则 javdb 成功但封面
+                    // 没下载下来的条目会永远停在占位图。
+                    let cover_missing = item
+                        .as_ref()
+                        .map(|value| {
+                            value
+                                .poster_id
+                                .as_deref()
+                                .map(|poster| !store.poster_file_exists(poster))
+                                .unwrap_or(true)
+                        })
+                        .unwrap_or(false);
+                    if outcome.is_err() || no_tags || cover_missing {
+                        if let Some(target) = item.clone() {
+                            let shots = store.screenshots(id).unwrap_or_default();
+                            let tags = store.item_tags(id).unwrap_or_default();
+                            if let Ok(view) =
+                                enrich_blocking(store.as_ref(), target, shots, tags, "auto")
+                            {
+                                if !view.applied.is_empty() {
+                                    outcome = Ok(());
+                                }
+                            }
+                        }
+                    }
+                }
+                if let Err(reason) = outcome {
+                    failed += 1;
+                    let title = item
+                        .as_ref()
+                        .map(|value| value.title.clone())
+                        .unwrap_or_else(|| id.0.clone());
+                    eprintln!("[补齐元数据] {title} 抓取失败：{reason}");
+                    if failures.len() < 5 {
+                        failures.push(format!("{title}：{reason}"));
                     }
                 }
                 // 截图补足：先读库里已有的，不足 10 张就从本地视频抽帧
@@ -5025,14 +5923,22 @@ async fn scrape_missing(
                 },
             );
         }
+        let (covers_missing, tags_missing) = store.metadata_gaps(scope.as_ref()).unwrap_or((0, 0));
         let comments_missing = store
             .ids_done_without_comments(scope.as_ref())
             .map(|list| list.len())
             .unwrap_or(0);
+        eprintln!(
+            "[补齐元数据] 处理 {done}/{total} 条，失败 {failed} 条；仍缺封面 {covers_missing}、缺标签 {tags_missing}、缺短评 {comments_missing}"
+        );
         Ok::<ScrapeBatchView, String>(ScrapeBatchView {
             processed: done,
             total,
             shots_filled,
+            failed,
+            failures,
+            covers_missing,
+            tags_missing,
             comments_missing,
             logged_in: has_cookie,
         })
@@ -5062,17 +5968,13 @@ fn item_detail(
         .flatten()
         .map(|src| src.kind == SourceKind::OnlineSite)
         .unwrap_or(false);
-    // 已有完整视频文件（≥1MB）时不再提供下载入口，避免重复下载
-    let downloaded = item
-        .detail_url
-        .as_deref()
-        .and_then(online_video_id)
-        .and_then(|video_id| {
-            download_dir()
-                .ok()
-                .and_then(|dir| existing_download(&dir, &video_id))
-        })
-        .is_some();
+    // 已有完整视频文件（≥1MB）时不再提供下载入口，避免重复下载。
+    // 用持久化的「已下载」标签判定：下载完成时与启动回填时写入，避免每次打开
+    // 详情都去扫描（可能位于网络盘的）下载目录而卡顿。
+    let downloaded = tags
+        .get(DIM_DOWNLOAD)
+        .map(|values| values.iter().any(|value| value == DOWNLOAD_DONE))
+        .unwrap_or(false);
 
     Ok(ItemDetailView {
         id: item.id.0.clone(),
@@ -5106,6 +6008,61 @@ fn item_detail(
         scrape_state: scrape_state_label(item.scrape_state).to_owned(),
         scrape_error: item.scrape_error.clone(),
     })
+}
+
+/// 同系列条目（详情页「系列」列表用）。
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct SeriesPeerView {
+    item_id: String,
+    title: String,
+    code: Option<String>,
+    has_poster: bool,
+}
+
+/// 与该条目共享「系列」取值的其他库内条目，按入库时间排序（系列作品通常按序导入）。
+///
+/// 条目本身没有系列标签时返回空列表，界面据此不渲染系列区块。
+#[tauri::command]
+fn series_peers(
+    state: State<'_, AppState>,
+    item_id: String,
+) -> std::result::Result<Vec<SeriesPeerView>, String> {
+    let id = ItemId::from(item_id);
+    let (names, ids) = {
+        let db = state.db.lock().map_err(|_| "数据库锁不可用".to_string())?;
+        let tags = ItemTagRepo::of_item(db.conn(), &id).map_err(|e| e.to_string())?;
+        let names = tags.get(DIM_SERIES).cloned().unwrap_or_default();
+        let ids = MediaItemRepo::ids_by_tag_names(db.conn(), DIM_SERIES, &names)
+            .map_err(|e| e.to_string())?;
+        (names, ids)
+    };
+    if names.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut peers: Vec<MediaItem> = Vec::new();
+    for peer_id in ids {
+        if peer_id == id {
+            continue;
+        }
+        if let Ok(item) = state.store.item(&peer_id) {
+            peers.push(item);
+        }
+    }
+    peers.sort_by(|a, b| a.created_at.cmp(&b.created_at).then_with(|| a.title.cmp(&b.title)));
+    Ok(peers
+        .into_iter()
+        .map(|item| SeriesPeerView {
+            has_poster: item
+                .poster_id
+                .as_deref()
+                .map(|poster| state.store.poster_file_exists(poster))
+                .unwrap_or(false),
+            item_id: item.id.0,
+            title: item.title,
+            code: item.external_code,
+        })
+        .collect())
 }
 
 /// 读一张刮削截图（`<数据目录>/shots/<file_name>`），返回 data URL。
@@ -5399,6 +6356,18 @@ fn main() {
                 Ok(count) => println!("[标签] 已补齐 {count} 个条目的年份标签"),
                 Err(err) => eprintln!("[标签] 年份标签补齐失败：{err}"),
             }
+            // 系列解析上线前抓过的在线条目没有系列信息。这里只恢复「被误复位为
+            // pending、但实际抓取过」的条目，真正的重抓由「补齐元数据」按 cutoff
+            // 分批追加（见 scrape_missing），避免一次把全库塞进队列。
+            match store::restore_reset_online_scrapes(&db) {
+                Ok(0) => {}
+                Ok(count) => println!("[系列] 恢复 {count} 条在线条目为已完成"),
+                Err(err) => eprintln!("[系列] 恢复失败：{err}"),
+            }
+            match store::series_cutoff(&db, KEY_SERIES_CUTOFF) {
+                Ok(cutoff) => println!("[系列] 重抓界线 = {cutoff}"),
+                Err(err) => eprintln!("[系列] 读取重抓界线失败：{err}"),
+            }
 
             println!("[M2] 数据库 = {}（schema v{version}）", data_dir.display());
 
@@ -5452,11 +6421,13 @@ fn main() {
                 downloads: Arc::new(DownloadRegistry::new()),
                 covers_inflight: Arc::new(Mutex::new(std::collections::HashMap::new())),
                 online_downloads: Arc::new(Mutex::new(std::collections::HashMap::new())),
+                online_downloads_paused: Arc::new(AtomicBool::new(false)),
                 // 与本次会话的扫描一一对应；`scan_source` 每次开跑都会先清零
                 scan_cancel: Arc::new(AtomicBool::new(false)),
                 javdb: Arc::new(JavdbProvider::new()),
                 scraping: Arc::new(Mutex::new(std::collections::HashSet::new())),
                 player_extra_reserve: AtomicI32::new(0),
+                playback_rate: Mutex::new(1.0),
             });
 
             // 【启动自愈】上次退出时仍在 `running` 的刮削已不可能完成，复位为 `pending`，
@@ -5487,7 +6458,7 @@ fn main() {
                                 it.poster_id
                                     .as_deref()
                                     .map(|p| !covers.join(p).is_file())
-                                    .unwrap_or(false)
+                                    .unwrap_or(true)
                             })
                             .count()
                     };
@@ -5495,6 +6466,78 @@ fn main() {
                         spawn_cover_fetch(&state, s);
                     }
                 }
+            }
+
+            // 【启动回填】下载目录里已完成的视频对应的条目，补上「已下载」标签。
+            // 下载目录可能位于网络盘，放到后台线程避免拖慢启动。
+            {
+                let store = Arc::clone(&app.state::<AppState>().store);
+                std::thread::spawn(move || backfill_download_tags(store.as_ref()));
+            }
+
+            // 【启动回填】系列信息：解析「清單」上线前抓过的在线条目没有系列，
+            // 后台按 cutoff 分批重抓（每条间隔 1.5s 限流）。已有系列标签的条目会被
+            // 跳过（抓一部作品会给同系列其他作品一并打标），本次会话内每条只尝试
+            // 一次，失败的留到下次启动重试，避免死循环。
+            {
+                let state = app.state::<AppState>();
+                let store = Arc::clone(&state.store);
+                let scrapes = Arc::clone(&state.scraping);
+                let downloads = Arc::clone(&state.downloads);
+                let db_handle = Arc::clone(&state.db);
+                std::thread::spawn(move || {
+                    let cutoff = {
+                        let Ok(db) = db_handle.lock() else {
+                            return;
+                        };
+                        store::series_cutoff(&db, KEY_SERIES_CUTOFF).unwrap_or(i64::MAX)
+                    };
+                    let (Ok(ytdlp), Ok(covers), Ok(streams)) =
+                        (ytdlp_path(), poster_dir(), streams_dir())
+                    else {
+                        return;
+                    };
+                    let provider = OnlineSiteProvider::new(ytdlp, covers, streams, downloads);
+                    let mut attempted: std::collections::HashSet<String> =
+                        std::collections::HashSet::new();
+                    let mut done = 0usize;
+                    loop {
+                        // 候选按 id 升序取前 N：把已尝试过的也算进窗口，避免失败条目
+                        // 占满前 400 后让队列永远推进不下去。
+                        let window = attempted.len() + SERIES_BATCH_LIMIT;
+                        let Ok(batch) =
+                            store.online_items_before_series_cutoff(None, cutoff, window)
+                        else {
+                            break;
+                        };
+                        let mut progressed = 0usize;
+                        for id in batch {
+                            if attempted.contains(&id.0) {
+                                continue;
+                            }
+                            if progressed >= SERIES_BATCH_LIMIT {
+                                break;
+                            }
+                            attempted.insert(id.0.clone());
+                            progressed += 1;
+                            if begin_scrape(&scrapes, &id.0) {
+                                let _ = scrape_online_item(store.as_ref(), &provider, &id);
+                                end_scrape(&scrapes, &id.0);
+                                done += 1;
+                                if done % 20 == 0 {
+                                    println!("[系列] 后台回填已处理 {done} 条");
+                                }
+                            }
+                            std::thread::sleep(std::time::Duration::from_millis(1500));
+                        }
+                        if progressed == 0 {
+                            break;
+                        }
+                    }
+                    if done > 0 {
+                        println!("[系列] 后台回填结束，共处理 {done} 条");
+                    }
+                });
             }
 
             // 【启动自愈】上一次运行若在扫描中途退出（关窗 / 崩溃），源会永远停在
@@ -5519,30 +6562,41 @@ fn main() {
             // 多屏每格的矩形由前端按布局重新上报（`multi_place`）。
             let handle = app.handle().clone();
             window.on_window_event(move |event| {
-                if let tauri::WindowEvent::Resized(_) = event {
-                    let state = handle.state::<AppState>();
-                    let parent = state.parent;
-                    let single = state
-                        .playback
-                        .lock()
-                        .map(|svc| svc.screen_count() <= 1)
-                        .unwrap_or(true);
-                    if single {
-                        let extra = state.player_extra_reserve.load(Ordering::Relaxed);
-                        if let Ok(hosts) = state.hosts.lock() {
-                            if let Some(host) = hosts.screens.get(&0) {
-                                host.fill_parent(parent, (CONTROL_BAR_PX + extra).max(0));
+                match event {
+                    tauri::WindowEvent::Resized(_) => {
+                        let state = handle.state::<AppState>();
+                        let parent = state.parent;
+                        let single = state
+                            .playback
+                            .lock()
+                            .map(|svc| svc.screen_count() <= 1)
+                            .unwrap_or(true);
+                        if single {
+                            let extra = state.player_extra_reserve.load(Ordering::Relaxed);
+                            if let Ok(hosts) = state.hosts.lock() {
+                                if let Some(host) = hosts.screens.get(&0) {
+                                    host.fill_parent(parent, extra.max(0));
+                                }
                             }
                         }
+                        refresh_overlay_geometry(&handle);
                     }
+                    // 移动窗口时悬浮层要跟着走，否则会脱在主窗口原来的位置
+                    tauri::WindowEvent::Moved(_) => refresh_overlay_geometry(&handle),
+                    _ => {}
                 }
             });
+
+            // 悬浮层必须在事件循环启动前建好（详见 `precreate_overlays` 的注释）：
+            // 放到命令里现建会卡死主线程，表现为点播放后一直黑屏、控制条也不出现。
+            precreate_overlays(app.handle());
 
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
             add_local_source,
             list_sources,
+            source_metadata_stats,
             scan_source,
             cancel_scan,
             online_import,
@@ -5559,6 +6613,12 @@ fn main() {
             seek,
             set_volume,
             player_volume,
+            set_rate,
+            open_rate_overlay,
+            close_rate_overlay,
+            rate_overlay_state,
+            open_player_bar,
+            close_player_bar,
             close_player,
             set_player_reserve,
             player_video_aspect,
@@ -5589,7 +6649,10 @@ fn main() {
             start_online_download,
             download_online_source,
             online_download_status,
+            pause_online_downloads,
+            resume_online_downloads,
             item_detail,
+            series_peers,
             item_screenshot,
             fill_screenshots,
             play_trailer,

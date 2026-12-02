@@ -330,17 +330,22 @@ body { display: flex; flex-direction: column; }
 
 /* ---------- 播放控制条 ---------- */
 
-/* 播放暗底：画面向上收时，让出的条带保持纯黑 */
+/* 播放暗底：画面向上收时，让出的条带保持纯黑。
+   一直铺到窗口底边（含控制条所在的高度）：控制条背景略带透明度，
+   背后必须是纯黑而不是海报墙，否则收起 / 滑入时会透出卡片残影。 */
 .player-backdrop {
-  position: fixed; inset: 0; bottom: var(--bar-h);
+  position: fixed; inset: 0; bottom: 0;
   background: #05070b;
   z-index: 8;
 }
 
+/* 页面内的旧控制条已退役：控制条改由独立透明悬浮窗（playerbar.html）承载，
+   页面这一份只保留节点给状态与文案复用，不再参与布局。 */
 .player-bar {
+  display: none;
   position: absolute; left: 0; right: 0; bottom: 0;
   height: var(--bar-h);
-  display: flex; align-items: center; gap: 14px;
+  align-items: center; gap: 14px;
   padding: 0 20px;
   background: rgba(10, 13, 19, 0.96);
   border-top: 1px solid var(--line);
@@ -349,6 +354,39 @@ body { display: flex; flex-direction: column; }
 }
 /* 播放中鼠标静止后收起控制条：画面铺满到底部，移动即滑回 */
 .player-bar.bar-auto-hidden { transform: translateY(100%); opacity: 0; pointer-events: none; }
+
+/* 连接中提示层：叠在播放暗底之上。在线条目解析要联网，断网 / 代理未开时可能长时间
+   拿不到画面，此时必须有「正在连接」与返回出口，不能只剩一片黑。 */
+.player-connecting {
+  position: fixed; inset: 0;
+  z-index: 10;
+  display: flex; flex-direction: column;
+  align-items: center; justify-content: center;
+  gap: 14px;
+  padding: 0 24px;
+  background: rgba(5, 7, 11, 0.88);
+  text-align: center;
+}
+.player-connecting .pc-spinner {
+  width: 34px; height: 34px;
+  border: 3px solid rgba(255, 255, 255, 0.16);
+  border-top-color: var(--gold);
+  border-radius: 50%;
+  animation: pc-spin 0.9s linear infinite;
+}
+@keyframes pc-spin { to { transform: rotate(360deg); } }
+/* 故障态：不再转圈，直接陈述原因（画面是原生窗口，黑屏时必须靠这一层交代原因） */
+.player-connecting.error .pc-spinner { display: none; }
+.player-connecting.error .pc-title { color: #f0b3ac; font-size: 15px; }
+
+.player-connecting .pc-title { font-size: 15px; }
+.player-connecting .pc-note {
+  margin: 0;
+  max-width: 460px;
+  font-size: 12.5px; line-height: 1.7;
+  color: var(--txt-dim);
+}
+.player-connecting .btn { min-width: 120px; }
 
 .pb-title {
   flex: none; max-width: 26%;
@@ -961,9 +999,48 @@ body { display: flex; flex-direction: column; }
 }
 
 .md-section { display: flex; flex-direction: column; gap: 10px; }
-.md-section-head { display: flex; align-items: baseline; gap: 8px; }
+.md-section-head { display: flex; align-items: baseline; gap: 8px; flex-wrap: wrap; }
 .md-section-title { font-size: 12px; font-weight: 700; letter-spacing: 0.8px; color: var(--txt); }
 .md-section-note { font-size: 11px; color: var(--txt-faint); }
+
+/* 元数据覆盖：逐字段覆盖率条 + 缺失量，缺失清单贴在底部 */
+.md-meta-grid { display: flex; flex-direction: column; gap: 5px; }
+.md-meta-row {
+  display: grid;
+  grid-template-columns: 62px minmax(0, 1fr) 78px 52px;
+  align-items: center; gap: 10px;
+  padding: 6px 10px;
+  border: 1px solid var(--line-soft); border-radius: 8px;
+  background: rgba(255, 255, 255, 0.02);
+}
+.md-meta-label { font-size: 11.5px; color: var(--txt-dim); }
+.md-meta-bar {
+  height: 5px; border-radius: 999px;
+  background: rgba(255, 255, 255, 0.08);
+  overflow: hidden;
+}
+.md-meta-fill { height: 100%; border-radius: 999px; background: var(--green); }
+.md-meta-fill.gap { background: var(--gold); }
+.md-meta-count {
+  font-family: ui-monospace, Consolas, monospace;
+  font-size: 11px; color: var(--txt-dim);
+  text-align: right;
+}
+.md-meta-miss {
+  font-size: 10.5px; color: #e0b17a;
+  text-align: right; white-space: nowrap;
+}
+.md-meta-miss.ok { color: var(--green); }
+.md-meta-tail {
+  display: flex; align-items: baseline; justify-content: space-between;
+  gap: 10px; flex-wrap: wrap;
+}
+.md-meta-gaps { font-size: 11px; line-height: 1.6; color: #e0b17a; }
+.md-meta-gaps.ok { color: var(--green); }
+.md-meta-stamp {
+  font-family: ui-monospace, Consolas, monospace;
+  font-size: 10.5px; color: var(--txt-faint); white-space: nowrap;
+}
 .md-roots { display: flex; flex-direction: column; gap: 6px; }
 .md-root {
   display: flex; align-items: center; gap: 8px;
@@ -1220,6 +1297,26 @@ body { display: flex; flex-direction: column; }
 .detail-shots { display: flex; gap: 8px; overflow-x: auto; padding-bottom: 4px; }
 .detail-shots img { flex: none; height: 108px; border-radius: 6px; background: var(--bg-soft); }
 .detail-comments { display: flex; flex-direction: column; gap: 8px; }
+
+/* 详情页「系列」：同系列作品横排，点击切换到对应条目 */
+.detail-series-name { color: var(--txt-faint); }
+.detail-series-list { display: flex; gap: 10px; overflow-x: auto; padding-bottom: 4px; }
+.series-peer {
+  flex: none; width: 116px; display: flex; flex-direction: column; gap: 6px;
+  padding: 0; border: 0; background: transparent; color: inherit;
+  text-align: left; cursor: pointer;
+}
+.series-peer-cover {
+  width: 116px; height: 164px; border-radius: 6px; overflow: hidden;
+  background: var(--bg-soft); display: grid; place-items: center;
+  font-size: 11px; color: var(--txt-faint);
+}
+.series-peer-cover img { width: 100%; height: 100%; object-fit: cover; }
+.series-peer-title {
+  font-size: 12px; line-height: 1.35;
+  display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden;
+}
+.series-peer:hover .series-peer-title { color: var(--gold); }
 .detail-comment {
   padding: 8px 10px; border: 1px solid var(--line-soft); border-radius: 8px;
   background: var(--bg-soft);
@@ -1841,7 +1938,11 @@ body.selecting .card.selected .pick {
   border-bottom: 1px solid var(--line-soft);
   background: var(--bg-soft);
 }
-.dlp-title { flex: 1; font-size: 12.5px; font-weight: 700; }
+.dlp-title {
+  flex: 1; min-width: 0;
+  font-size: 12.5px; font-weight: 700;
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
 .dlp-x {
   width: 22px; height: 22px;
   border: none; border-radius: 6px;
@@ -1849,8 +1950,18 @@ body.selecting .card.selected .pick {
   font-size: 14px; line-height: 1; cursor: pointer;
 }
 .dlp-x:hover { background: rgba(255, 255, 255, 0.08); color: var(--txt); }
+/* 暂停全部 / 继续全部：排在标题右侧，和窗口按钮同一行 */
+.dlp-pause {
+  flex: none;
+  height: 22px; padding: 0 8px;
+  border: 1px solid var(--line-soft); border-radius: 6px;
+  background: transparent; color: var(--txt-dim);
+  font-size: 11px; line-height: 1; cursor: pointer;
+}
+.dlp-pause:hover { background: rgba(255, 255, 255, 0.08); color: var(--txt); }
+.dlp-pause.paused { color: var(--green); border-color: rgba(80, 220, 140, 0.45); }
 /* 最小化：只保留标题栏，下载继续；标题栏上显示汇总进度 */
-.download-panel.minimized { width: 220px; }
+.download-panel.minimized { width: 260px; }
 .download-panel.minimized .dlp-list { display: none; }
 .download-panel.minimized .dlp-head { border-bottom: none; }
 .dlp-summary {
@@ -1881,6 +1992,8 @@ body.selecting .card.selected .pick {
   color: var(--txt-faint);
 }
 .dlp-state.running { color: var(--blue); }
+.dlp-state.queued { color: var(--txt-dim); }
+.dlp-state.paused { color: var(--yellow, #e8c15a); }
 .dlp-state.done { color: var(--green); }
 .dlp-state.failed { color: var(--red); }
 .dlp-bar {

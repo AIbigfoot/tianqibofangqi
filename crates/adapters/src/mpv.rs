@@ -647,9 +647,152 @@ pub(crate) fn apply_common_options(inst: &MpvInstance, render: Option<i64>) -> R
         let _ = inst.set_option(name, value);
     }
 
+    // 网络播放（在线直链 / HLS）要走代理：libmpv 不读 Windows 系统代理设置，
+    // 不显式下发的话，墙外 CDN 会一直连不上（表现为永久黑屏、无进度）。
+    if let Some(proxy) = system_proxy() {
+        let _ = inst.set_option("http-proxy", &proxy);
+    }
+
     // 方向键兜底：即使 mpv 拿到了焦点，也不会自己快进 / 快退
     if let Some(conf) = arrow_input_conf() {
         let _ = inst.set_option("input-conf", &conf.to_string_lossy());
     }
     Ok(())
+}
+
+/// Windows 系统代理（`软件\Microsoft\Windows\CurrentVersion\Internet Settings`）。
+///
+/// 只读一次并缓存：代理地址在一次运行内不会变，而每路播放实例都要用它。
+fn system_proxy() -> Option<String> {
+    static CACHE: OnceLock<Option<String>> = OnceLock::new();
+    CACHE.get_or_init(read_system_proxy).clone()
+}
+
+#[cfg(windows)]
+fn read_system_proxy() -> Option<String> {
+    const HKEY_CURRENT_USER: isize = 0x8000_0001u32 as isize;
+    const KEY_READ: u32 = 0x2_0019;
+    const REG_DWORD: u32 = 4;
+
+    #[link(name = "advapi32")]
+    extern "system" {
+        fn RegOpenKeyExW(
+            hkey: isize,
+            sub: *const u16,
+            opt: u32,
+            sam: u32,
+            out: *mut isize,
+        ) -> i32;
+        fn RegQueryValueExW(
+            hkey: isize,
+            name: *const u16,
+            reserved: *mut u32,
+            ty: *mut u32,
+            data: *mut u8,
+            cb: *mut u32,
+        ) -> i32;
+        fn RegCloseKey(hkey: isize) -> i32;
+    }
+
+    fn wide(text: &str) -> Vec<u16> {
+        text.encode_utf16().chain(std::iter::once(0)).collect()
+    }
+
+    unsafe fn read_value(hkey: isize, name: &str, dword: bool) -> Option<Vec<u8>> {
+        let name = wide(name);
+        let mut ty = 0u32;
+        let mut cb = 0u32;
+        let open = unsafe {
+            RegQueryValueExW(
+                hkey,
+                name.as_ptr(),
+                std::ptr::null_mut(),
+                &mut ty,
+                std::ptr::null_mut(),
+                &mut cb,
+            )
+        };
+        if open != 0 || cb == 0 {
+            return None;
+        }
+        if dword && ty != REG_DWORD {
+            return None;
+        }
+        let mut buf = vec![0u8; cb as usize];
+        let rc = unsafe {
+            RegQueryValueExW(
+                hkey,
+                name.as_ptr(),
+                std::ptr::null_mut(),
+                &mut ty,
+                buf.as_mut_ptr(),
+                &mut cb,
+            )
+        };
+        if rc != 0 {
+            return None;
+        }
+        buf.truncate(cb as usize);
+        Some(buf)
+    }
+
+    let mut hkey: isize = 0;
+    let sub = wide(r"Software\Microsoft\Windows\CurrentVersion\Internet Settings");
+    if unsafe { RegOpenKeyExW(HKEY_CURRENT_USER, sub.as_ptr(), 0, KEY_READ, &mut hkey) } != 0 {
+        return None;
+    }
+    let enabled = unsafe { read_value(hkey, "ProxyEnable", true) }
+        .and_then(|bytes| bytes.get(..4).map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]])))
+        .unwrap_or(0)
+        != 0;
+    let server = unsafe { read_value(hkey, "ProxyServer", false) }.and_then(|bytes| {
+        let text: Vec<u16> = bytes
+            .chunks_exact(2)
+            .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
+            .take_while(|unit| *unit != 0)
+            .collect();
+        (!text.is_empty()).then(|| String::from_utf16_lossy(&text))
+    });
+    unsafe { RegCloseKey(hkey) };
+    if !enabled {
+        return None;
+    }
+    normalize_proxy(server.as_deref()?)
+}
+
+#[cfg(not(windows))]
+fn read_system_proxy() -> Option<String> {
+    std::env::var("HTTPS_PROXY")
+        .or_else(|_| std::env::var("https_proxy"))
+        .ok()
+        .filter(|value| !value.trim().is_empty())
+}
+
+/// 把注册表里的代理写法归一成 ffmpeg 能用的 `http://host:port`。
+///
+/// 形如 `127.0.0.1:7897`，也可能按协议分列：`http=host:1;https=host:2`。
+fn normalize_proxy(raw: &str) -> Option<String> {
+    let raw = raw.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    let host = if raw.contains("=") {
+        raw.split(';')
+            .filter_map(|part| {
+                let (scheme, value) = part.split_once('=')?;
+                matches!(scheme.trim(), "http" | "https").then_some(value.trim())
+            })
+            .next()
+            .unwrap_or("")
+    } else {
+        raw
+    };
+    if host.is_empty() {
+        return None;
+    }
+    Some(if host.contains("://") {
+        host.to_owned()
+    } else {
+        format!("http://{host}")
+    })
 }

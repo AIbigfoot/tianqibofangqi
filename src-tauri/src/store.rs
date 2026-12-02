@@ -17,12 +17,12 @@ use cinema_app::tag_service::TagStore;
 use cinema_domain::error::{PortError, Result};
 use cinema_domain::model::{
     DiscoveredItem, ItemId, MediaItem, MediaSource, Progress, ScrapedComment, ScrapedImage,
-    ScrapeState, SourceId, SourceState, SubtitleKind, SubtitleTrack,
+    ScrapeState, SourceId, SourceKind, SourceState, SubtitleKind, SubtitleTrack,
 };
 use cinema_domain::ports::tag_dimension::TagDimensionDef;
 use cinema_domain::portability::{ExportOutcome, ImportOutcome};
 use cinema_domain::rules::ItemTags;
-use cinema_domain::tagging::TagUsage;
+use cinema_domain::tagging::{TagUsage, DIM_DOWNLOAD, DIM_SERIES, DOWNLOAD_DONE};
 use cinema_infra::db::migration::MigrationRunner;
 use cinema_infra::db::Database;
 use cinema_infra::error::InfraError;
@@ -73,6 +73,46 @@ pub fn backfill_year_tags(db: &Database) -> Result<usize> {
     Ok(count)
 }
 
+/// 把「在线源、曾被复位为 pending、但实际抓取过（`scraped_at` 非空）」的条目恢复为
+/// `done`。从未抓过的在线条目 `scraped_at` 为空，不受影响。
+pub fn restore_reset_online_scrapes(db: &Database) -> Result<usize> {
+    let conn = db.conn();
+    let online: std::collections::HashSet<SourceId> = MediaSourceRepo::list(conn)
+        .map_err(port_err)?
+        .into_iter()
+        .filter(|src| src.kind == SourceKind::OnlineSite)
+        .map(|src| src.id)
+        .collect();
+    let mut count = 0usize;
+    for item in MediaItemRepo::list(conn, None).map_err(port_err)? {
+        if online.contains(&item.source_id)
+            && item.scrape_state == ScrapeState::Pending
+            && item.scraped_at.is_some()
+        {
+            MediaItemRepo::set_scrape_state(conn, &item.id, ScrapeState::Done, None)
+                .map_err(port_err)?;
+            count += 1;
+        }
+    }
+    Ok(count)
+}
+
+/// 系列解析的时间界线：在它之前抓过的在线条目需要重抓一次才能补上「系列」。
+///
+/// 首次调用时把当前时间写入设置表，之后一直沿用；重抓成功会刷新条目的
+/// `scraped_at`，因此同一条目不会被反复纳入队列。
+pub fn series_cutoff(db: &Database, setting_key: &str) -> Result<i64> {
+    let conn = db.conn();
+    if let Some(raw) = SettingRepo::get(conn, setting_key).map_err(port_err)? {
+        if let Ok(value) = raw.trim().parse::<i64>() {
+            return Ok(value);
+        }
+    }
+    let now = cinema_infra::now_ms();
+    SettingRepo::set(conn, setting_key, &now.to_string()).map_err(port_err)?;
+    Ok(now)
+}
+
 /// SQLite 支撑的入库 / 进度仓储。
 pub struct DbStore {
     db: Arc<Mutex<Database>>,
@@ -101,9 +141,121 @@ impl DbStore {
         })
     }
 
+    /// 需要（重新）刮削的条目：缺封面、刮削未完成、或没有元数据标签。
+    pub fn ids_missing_metadata(&self, source_id: Option<&SourceId>) -> Result<Vec<ItemId>> {
+        let mut ids = self.with(|db| {
+            MediaItemRepo::ids_missing_metadata(db.conn(), source_id).map_err(port_err)
+        })?;
+        // 库里登记了封面但文件不在：界面同样没有封面，属于必须补齐的对象。
+        // SQL 看不到文件系统，只能在这里复核补进来。
+        let mut seen: std::collections::HashSet<String> =
+            ids.iter().map(|id| id.0.clone()).collect();
+        for id in self.ids_cover_file_missing(source_id)? {
+            if seen.insert(id.0.clone()) {
+                ids.push(id);
+            }
+        }
+        Ok(ids)
+    }
+
+    /// 封面登记了但文件缺失的条目（SQL 看不到文件系统，需要在这里复核）。
+    pub fn ids_cover_file_missing(&self, source_id: Option<&SourceId>) -> Result<Vec<ItemId>> {
+        let refs = self
+            .with(|db| MediaItemRepo::poster_refs(db.conn(), source_id).map_err(port_err))?;
+        Ok(refs
+            .into_iter()
+            .filter_map(|(id, poster)| {
+                let poster = poster.unwrap_or_default();
+                (!poster.is_empty() && !self.poster_file_exists(&poster)).then_some(id)
+            })
+            .collect())
+    }
+
+    /// 元数据缺口：`(缺封面, 缺元数据标签)`。
+    ///
+    /// 封面按**文件**判定：登记了 `poster_id` 但文件缺失同样算缺。
+    pub fn metadata_gaps(&self, source_id: Option<&SourceId>) -> Result<(usize, usize)> {
+        let (db_covers, tags) =
+            self.with(|db| MediaItemRepo::metadata_gaps(db.conn(), source_id).map_err(port_err))?;
+        let file_covers = self.ids_cover_file_missing(source_id)?.len();
+        Ok((db_covers + file_covers, tags))
+    }
+
+    /// 已登记的海报文件是否真的落盘（在线源封面是懒抓的，登记名不等于有文件）。
+    pub fn poster_file_exists(&self, poster_id: &str) -> bool {
+        self.poster_dir
+            .as_ref()
+            .map(|dir| dir.join(safe_name(poster_id)).is_file())
+            .unwrap_or(false)
+    }
+
     /// 条目当前已入库的截图列表（补足抽帧前先读一次，避免覆盖已有图）。
     pub fn screenshots(&self, id: &ItemId) -> Result<Vec<ScrapedImage>> {
         self.with(|db| MetadataRepo::screenshots(db.conn(), id).map_err(port_err))
+    }
+
+    /// 条目当前的标签（按维度）。外部补全合并标签时以它为基础，避免丢掉已有取值。
+    pub fn item_tags(&self, id: &ItemId) -> Result<BTreeMap<String, Vec<String>>> {
+        self.with(|db| ItemTagRepo::of_item(db.conn(), id).map_err(port_err))
+    }
+
+    /// 系列回填候选：在线源、已刮削完成、早于 `cutoff_ms` 且**还没有系列标签**的条目。
+    ///
+    /// 这些条目是在解析「清單」（系列列表）上线前抓的，需要重抓一次才能补上系列信息。
+    /// 用 `scraped_at` 作界线：重抓成功会刷新时间，因此不会被反复纳入队列。
+    ///
+    /// 已有系列标签的条目直接跳过：抓取某条目时会顺带给库内同系列的其他作品打标，
+    /// 因此一个系列通常只需访问一两部作品，不必逐条重抓。
+    pub fn online_items_before_series_cutoff(
+        &self,
+        source_id: Option<&SourceId>,
+        cutoff_ms: i64,
+        limit: usize,
+    ) -> Result<Vec<ItemId>> {
+        let (online, items, tagged) = self.with(|db| {
+            let online: std::collections::HashSet<SourceId> = MediaSourceRepo::list(db.conn())
+                .map_err(port_err)?
+                .into_iter()
+                .filter(|src| src.kind == SourceKind::OnlineSite)
+                .map(|src| src.id)
+                .collect();
+            let items = MediaItemRepo::list(db.conn(), source_id).map_err(port_err)?;
+            let tagged: std::collections::HashSet<String> = ItemTagRepo::all(db.conn())
+                .map_err(port_err)?
+                .into_iter()
+                .filter(|(_, tags)| tags.contains_key(DIM_SERIES))
+                .map(|(id, _)| id)
+                .collect();
+            Ok((online, items, tagged))
+        })?;
+        Ok(items
+            .into_iter()
+            .filter(|item| online.contains(&item.source_id))
+            .filter(|item| item.scrape_state == ScrapeState::Done)
+            .filter(|item| item.scraped_at.map_or(true, |at| at < cutoff_ms))
+            .filter(|item| !tagged.contains(&item.id.0))
+            .take(limit)
+            .map(|item| item.id)
+            .collect())
+    }
+
+    /// 按详情页地址批量取库内条目 id（同系列关联时用）。
+    pub fn item_ids_by_urls(&self, urls: &[String]) -> Result<Vec<ItemId>> {
+        self.with(|db| MediaItemRepo::ids_by_urls(db.conn(), urls).map_err(port_err))
+    }
+
+    /// 全库条目（启动回填等维护任务用）。
+    pub fn all_items(&self) -> Result<Vec<MediaItem>> {
+        self.with(|db| MediaItemRepo::list(db.conn(), None).map_err(port_err))
+    }
+
+    /// 写入「已下载」派生标签（幂等）。只在完整文件落盘后调用。
+    pub fn mark_downloaded(&self, id: &ItemId) -> Result<()> {
+        self.with(|db| {
+            ItemTagRepo::replace_derived(db.conn(), id, DIM_DOWNLOAD, &[DOWNLOAD_DONE.to_owned()])
+                .map_err(port_err)?;
+            SearchIndexRepo::reindex_item(db.conn(), id).map_err(port_err)
+        })
     }
 }
 

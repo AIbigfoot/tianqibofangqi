@@ -305,6 +305,42 @@ impl SourceRootRepo {
 /// 媒体条目仓储。
 pub struct MediaItemRepo;
 
+/// 单个媒体源的元数据覆盖情况（库管理展示用）。
+///
+/// 统计口径：只算未标记缺失的条目；每项计数是「已具备该字段的条目数」，
+/// 缺失量由前端用 `total - 已具备` 得出。
+#[derive(Debug, Clone, Default)]
+pub struct SourceMetaStats {
+    pub total: u64,
+    /// 有封面。
+    pub poster: u64,
+    /// 有番号（外部编号）。
+    pub external_code: u64,
+    /// 有发行日期。
+    pub release_date: u64,
+    /// 演员 / 导演 / 片商 / 系列 / 类别（有该维度的元数据标签）。
+    pub actor: u64,
+    pub director: u64,
+    pub maker: u64,
+    pub series: u64,
+    pub category: u64,
+    /// 有本地预告片。
+    pub trailer: u64,
+    /// 有截图（至少一张）。
+    pub screenshots: u64,
+    /// 有短评（至少一条）。
+    pub comments: u64,
+    /// 已知时长。
+    pub duration: u64,
+    /// 抓取状态分布。
+    pub done: u64,
+    pub failed: u64,
+    pub pending: u64,
+    pub no_code: u64,
+    /// 最近一次抓取完成时间（毫秒）。
+    pub last_scraped_at: Option<i64>,
+}
+
 impl MediaItemRepo {
     /// 幂等 UPSERT，返回条目标识。
     ///
@@ -380,6 +416,104 @@ impl MediaItemRepo {
         let mut out = Vec::new();
         for row in rows {
             out.push(row?);
+        }
+        Ok(out)
+    }
+
+    /// 按详情页地址批量取条目 id（同系列关联时用，避免逐条查询）。
+    ///
+    /// 只做 `url IN (...)` 匹配：地址由站点给出、已入库时原样保存，不做归一化。
+    pub fn ids_by_urls(conn: &Connection, urls: &[String]) -> Result<Vec<ItemId>> {
+        if urls.is_empty() {
+            return Ok(Vec::new());
+        }
+        let placeholders = (1..=urls.len())
+            .map(|index| format!("?{index}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let sql = format!("SELECT id FROM media_item WHERE url IN ({placeholders}) ORDER BY id");
+        let mut stmt = conn.prepare(&sql)?;
+        let rows = stmt.query_map(rusqlite::params_from_iter(urls.iter()), |row| {
+            row.get::<_, String>(0).map(ItemId)
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    /// 某维度下命中任意给定取值的条目 id（详情页「系列」列表等聚合用）。
+    ///
+    /// `names` 为空时直接返回空；同一取值可能挂在多个条目上，`DISTINCT` 去重。
+    pub fn ids_by_tag_names(
+        conn: &Connection,
+        dimension_id: &str,
+        names: &[String],
+    ) -> Result<Vec<ItemId>> {
+        if names.is_empty() {
+            return Ok(Vec::new());
+        }
+        let placeholders = (2..=names.len() + 1)
+            .map(|index| format!("?{index}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let sql = format!(
+            "SELECT DISTINCT m.id FROM media_item m
+             JOIN item_tag it ON it.item_id = m.id
+             JOIN tag t ON t.id = it.tag_id
+             WHERE m.missing_at IS NULL AND t.dimension_id = ?1 AND t.name IN ({placeholders})
+             ORDER BY m.id"
+        );
+        let mut stmt = conn.prepare(&sql)?;
+        let mut args: Vec<&dyn rusqlite::ToSql> = vec![&dimension_id];
+        for name in names {
+            args.push(name);
+        }
+        let rows = stmt.query_map(args.as_slice(), |row| row.get::<_, String>(0).map(ItemId))?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    /// 全部条目的 `(id, poster_id)`，供调用方按**文件是否存在**判定封面缺口。
+    ///
+    /// 封面是否可用是文件系统事实，SQL 看不到；仓储只提供登记名，由组合根复核。
+    pub fn poster_refs(
+        conn: &Connection,
+        source_id: Option<&SourceId>,
+    ) -> Result<Vec<(ItemId, Option<String>)>> {
+        let sql = match source_id {
+            Some(_) => {
+                "SELECT id, poster_id FROM media_item
+                 WHERE source_id = ?1 AND missing_at IS NULL ORDER BY id"
+            }
+            None => "SELECT id, poster_id FROM media_item WHERE missing_at IS NULL ORDER BY id",
+        };
+        let mut stmt = conn.prepare(sql)?;
+        let mut out = Vec::new();
+        if let Some(id) = source_id {
+            let rows = stmt.query_map(params![id.as_str()], |row| {
+                Ok((
+                    ItemId(row.get::<_, String>(0)?),
+                    row.get::<_, Option<String>>(1)?,
+                ))
+            })?;
+            for row in rows {
+                out.push(row?);
+            }
+        } else {
+            let rows = stmt.query_map(params![], |row| {
+                Ok((
+                    ItemId(row.get::<_, String>(0)?),
+                    row.get::<_, Option<String>>(1)?,
+                ))
+            })?;
+            for row in rows {
+                out.push(row?);
+            }
         }
         Ok(out)
     }
@@ -609,6 +743,183 @@ impl MediaItemRepo {
             for row in rows {
                 out.push(ItemId(row?));
             }
+        }
+        Ok(out)
+    }
+
+    /// 需要（重新）刮削的条目：刮削未完成、缺封面，或没有任何元数据来源的标签。
+    ///
+    /// 与 [`Self::ids_pending_scrape`] 的区别：把「已标记 done 但封面 / 标签缺失」的
+    /// 条目也算进来。数据源偶发失败时条目仍会被置为 done，只靠 pending 永远补不回来。
+    pub fn ids_missing_metadata(
+        conn: &Connection,
+        source_id: Option<&SourceId>,
+    ) -> Result<Vec<ItemId>> {
+        let sql = match source_id {
+            Some(_) => {
+                "SELECT m.id FROM media_item m
+                 WHERE m.source_id = ?1 AND m.missing_at IS NULL
+                   AND (
+                     m.poster_id IS NULL OR m.poster_id = ''
+                     OR m.scrape_state IN ('pending', 'failed', 'running', 'no_code')
+                     OR NOT EXISTS (
+                       SELECT 1 FROM item_tag it
+                       WHERE it.item_id = m.id AND it.origin = 'metadata'
+                     )
+                   )
+                 ORDER BY m.id"
+            }
+            None => {
+                "SELECT m.id FROM media_item m
+                 WHERE m.missing_at IS NULL
+                   AND (
+                     m.poster_id IS NULL OR m.poster_id = ''
+                     OR m.scrape_state IN ('pending', 'failed', 'running', 'no_code')
+                     OR NOT EXISTS (
+                       SELECT 1 FROM item_tag it
+                       WHERE it.item_id = m.id AND it.origin = 'metadata'
+                     )
+                   )
+                 ORDER BY m.id"
+            }
+        };
+        let mut stmt = conn.prepare(sql)?;
+        let mut out: Vec<ItemId> = Vec::new();
+        if let Some(id) = source_id {
+            let rows = stmt.query_map(params![id.as_str()], |row| row.get::<_, String>(0))?;
+            for row in rows {
+                out.push(ItemId(row?));
+            }
+        } else {
+            let rows = stmt.query_map(params![], |row| row.get::<_, String>(0))?;
+            for row in rows {
+                out.push(ItemId(row?));
+            }
+        }
+        Ok(out)
+    }
+
+    /// 元数据缺口：`(缺封面的条目数, 没有元数据标签的条目数)`。
+    ///
+    /// 供补齐结束后如实汇报「还剩多少没补上」，而不是笼统地说全部完成。
+    pub fn metadata_gaps(
+        conn: &Connection,
+        source_id: Option<&SourceId>,
+    ) -> Result<(usize, usize)> {
+        let sql = match source_id {
+            Some(_) => {
+                "SELECT
+                   COALESCE(SUM(CASE WHEN m.poster_id IS NULL OR m.poster_id = '' THEN 1 ELSE 0 END), 0),
+                   COALESCE(SUM(CASE WHEN NOT EXISTS (
+                     SELECT 1 FROM item_tag it WHERE it.item_id = m.id AND it.origin = 'metadata'
+                   ) THEN 1 ELSE 0 END), 0)
+                 FROM media_item m
+                 WHERE m.source_id = ?1 AND m.missing_at IS NULL"
+            }
+            None => {
+                "SELECT
+                   COALESCE(SUM(CASE WHEN m.poster_id IS NULL OR m.poster_id = '' THEN 1 ELSE 0 END), 0),
+                   COALESCE(SUM(CASE WHEN NOT EXISTS (
+                     SELECT 1 FROM item_tag it WHERE it.item_id = m.id AND it.origin = 'metadata'
+                   ) THEN 1 ELSE 0 END), 0)
+                 FROM media_item m
+                 WHERE m.missing_at IS NULL"
+            }
+        };
+        let (covers, tags): (i64, i64) = match source_id {
+            Some(id) => conn.query_row(sql, params![id.as_str()], |row| {
+                Ok((row.get(0)?, row.get(1)?))
+            })?,
+            None => conn.query_row(sql, params![], |row| Ok((row.get(0)?, row.get(1)?)))?,
+        };
+        Ok((covers as usize, tags as usize))
+    }
+
+    /// 各媒体源的元数据覆盖统计：源 id → [`SourceMetaStats`]。
+    ///
+    /// 一条 SQL 聚合全部源，避免界面按源逐个查询；只统计未标记缺失的条目。
+    /// 「某维度有没有元数据标签」用带 `dimension_id` 的相关子查询判定，
+    /// 因此新增标签维度只需在这里加一列，不涉及表结构。
+    pub fn source_metadata_stats(conn: &Connection) -> Result<Vec<(String, SourceMetaStats)>> {
+        let mut stmt = conn.prepare(
+            "SELECT m.source_id,
+                    COUNT(*),
+                    SUM(CASE WHEN m.poster_id IS NOT NULL AND m.poster_id <> '' THEN 1 ELSE 0 END),
+                    SUM(CASE WHEN m.external_code IS NOT NULL AND m.external_code <> '' THEN 1 ELSE 0 END),
+                    SUM(CASE WHEN m.release_date IS NOT NULL AND m.release_date <> '' THEN 1 ELSE 0 END),
+                    SUM(CASE WHEN EXISTS (
+                        SELECT 1 FROM item_tag it JOIN tag t ON t.id = it.tag_id
+                        WHERE it.item_id = m.id AND it.origin = 'metadata' AND t.dimension_id = 'actor'
+                    ) THEN 1 ELSE 0 END),
+                    SUM(CASE WHEN EXISTS (
+                        SELECT 1 FROM item_tag it JOIN tag t ON t.id = it.tag_id
+                        WHERE it.item_id = m.id AND it.origin = 'metadata' AND t.dimension_id = 'director'
+                    ) THEN 1 ELSE 0 END),
+                    SUM(CASE WHEN EXISTS (
+                        SELECT 1 FROM item_tag it JOIN tag t ON t.id = it.tag_id
+                        WHERE it.item_id = m.id AND it.origin = 'metadata' AND t.dimension_id = 'maker'
+                    ) THEN 1 ELSE 0 END),
+                    SUM(CASE WHEN EXISTS (
+                        SELECT 1 FROM item_tag it JOIN tag t ON t.id = it.tag_id
+                        WHERE it.item_id = m.id AND it.origin = 'metadata' AND t.dimension_id = 'series'
+                    ) THEN 1 ELSE 0 END),
+                    SUM(CASE WHEN EXISTS (
+                        SELECT 1 FROM item_tag it JOIN tag t ON t.id = it.tag_id
+                        WHERE it.item_id = m.id AND it.origin = 'metadata' AND t.dimension_id = 'category'
+                    ) THEN 1 ELSE 0 END),
+                    SUM(CASE WHEN m.trailer_file IS NOT NULL AND m.trailer_file <> '' THEN 1 ELSE 0 END),
+                    SUM(CASE WHEN EXISTS (
+                        SELECT 1 FROM item_screenshot s WHERE s.item_id = m.id
+                    ) THEN 1 ELSE 0 END),
+                    SUM(CASE WHEN EXISTS (
+                        SELECT 1 FROM item_comment c WHERE c.item_id = m.id
+                    ) THEN 1 ELSE 0 END),
+                    SUM(CASE WHEN m.duration_ms IS NOT NULL AND m.duration_ms > 0 THEN 1 ELSE 0 END),
+                    SUM(CASE WHEN m.scrape_state = 'done' THEN 1 ELSE 0 END),
+                    SUM(CASE WHEN m.scrape_state = 'failed' THEN 1 ELSE 0 END),
+                    SUM(CASE WHEN m.scrape_state IN ('pending', 'running') THEN 1 ELSE 0 END),
+                    SUM(CASE WHEN m.scrape_state = 'no_code' THEN 1 ELSE 0 END),
+                    MAX(m.scraped_at)
+             FROM media_item m
+             WHERE m.missing_at IS NULL
+             GROUP BY m.source_id",
+        )?;
+        let rows = stmt.query_map(params![], |row| {
+            // 聚合列在 GROUP BY 下不会是 NULL，这里仍按 0 兜底，避免脏数据让整表读不出来
+            let n = |idx: usize| {
+                row.get::<_, Option<i64>>(idx)
+                    .ok()
+                    .flatten()
+                    .unwrap_or(0)
+                    .max(0) as u64
+            };
+            Ok((
+                row.get::<_, String>(0)?,
+                SourceMetaStats {
+                    total: n(1),
+                    poster: n(2),
+                    external_code: n(3),
+                    release_date: n(4),
+                    actor: n(5),
+                    director: n(6),
+                    maker: n(7),
+                    series: n(8),
+                    category: n(9),
+                    trailer: n(10),
+                    screenshots: n(11),
+                    comments: n(12),
+                    duration: n(13),
+                    done: n(14),
+                    failed: n(15),
+                    pending: n(16),
+                    no_code: n(17),
+                    last_scraped_at: row.get::<_, Option<i64>>(18)?,
+                },
+            ))
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
         }
         Ok(out)
     }
@@ -1173,5 +1484,75 @@ mod tests {
         let stored = PlaybackRepo::get(db.conn(), &id).unwrap().unwrap();
         assert_eq!(stored.duration_ms, Some(600_000), "时长应保留");
         assert_eq!(stored.position_ms, 90_000);
+    }
+
+    #[test]
+    fn source_metadata_stats_counts_fields() {
+        let db = db();
+        MediaSourceRepo::upsert(db.conn(), &sample_source()).unwrap();
+
+        // 两部条目：A 已补齐，B 仍是待抓取
+        let mut first = sample_item("k1", "已补齐");
+        first.id = ItemId("it-a".into());
+        let mut second = sample_item("k2", "待补齐");
+        second.id = ItemId("it-b".into());
+        let a = MediaItemRepo::upsert(db.conn(), &first).unwrap();
+        let _b = MediaItemRepo::upsert(db.conn(), &second).unwrap();
+
+        db.conn()
+            .execute(
+                "UPDATE media_item
+                 SET poster_id = 'p1', external_code = 'SSIS-001', release_date = '2024-01-01',
+                     duration_ms = 1000, trailer_file = 't.mp4', scrape_state = 'done',
+                     scraped_at = 111
+                 WHERE id = ?1",
+                params![a.as_str()],
+            )
+            .unwrap();
+        db.conn()
+            .execute(
+                "INSERT INTO tag_dimension (id, label, selector, source_kind, order_idx, editable, lockable)
+                 VALUES ('actor', '演员', 'multi', 'metadata', 0, 1, 1)",
+                [],
+            )
+            .unwrap();
+        db.conn()
+            .execute("INSERT INTO tag (id, dimension_id, name) VALUES ('tg1', 'actor', '某演员')", [])
+            .unwrap();
+        db.conn()
+            .execute(
+                "INSERT INTO item_tag (item_id, tag_id, origin, locked) VALUES (?1, 'tg1', 'metadata', 0)",
+                params![a.as_str()],
+            )
+            .unwrap();
+        db.conn()
+            .execute(
+                "INSERT INTO item_screenshot (item_id, ord, file_name) VALUES (?1, 1, 's1.jpg')",
+                params![a.as_str()],
+            )
+            .unwrap();
+        db.conn()
+            .execute(
+                "INSERT INTO item_comment (item_id, ord, content) VALUES (?1, 1, '不错')",
+                params![a.as_str()],
+            )
+            .unwrap();
+
+        let rows = MediaItemRepo::source_metadata_stats(db.conn()).unwrap();
+        assert_eq!(rows.len(), 1, "两个条目属于同一个源");
+        let (source_id, stats) = &rows[0];
+        assert_eq!(source_id, "src-1");
+        assert_eq!(stats.total, 2);
+        assert_eq!(stats.poster, 1);
+        assert_eq!(stats.external_code, 1);
+        assert_eq!(stats.release_date, 1);
+        assert_eq!(stats.actor, 1);
+        assert_eq!(stats.trailer, 1);
+        assert_eq!(stats.screenshots, 1);
+        assert_eq!(stats.comments, 1);
+        assert_eq!(stats.duration, 1);
+        assert_eq!(stats.done, 1);
+        assert_eq!(stats.pending, 1);
+        assert_eq!(stats.last_scraped_at, Some(111));
     }
 }

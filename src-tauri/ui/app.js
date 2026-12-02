@@ -17,6 +17,7 @@
 const TAURI = window.__TAURI__;
 const invoke = TAURI ? TAURI.core.invoke : null;
 const listen = TAURI ? TAURI.event.listen : null;
+const emit = TAURI ? TAURI.event.emit : null;
 
 /** 物理像素与 CSS 像素的换算系数：后端窗口/画面坐标全部以物理像素计。 */
 const DPR = window.devicePixelRatio || 1;
@@ -39,8 +40,9 @@ const els = {};
   'detail-modal', 'detail-poster', 'detail-title', 'detail-meta', 'detail-tags',
   'detail-play', 'detail-trailer', 'detail-refresh', 'detail-enrich', 'detail-x', 'detail-state',
   'detail-download', 'detail-download-status', 'detail-download-fill', 'detail-download-text',
-  'download-panel', 'dlp-list', 'dlp-close', 'dlp-min', 'dlp-title',
+  'download-panel', 'dlp-list', 'dlp-close', 'dlp-min', 'dlp-title', 'dlp-pause',
   'detail-shots', 'detail-comments', 'trailer-stage', 'trailer-frame', 'lightbox', 'lightbox-img',
+  'detail-series-section', 'detail-series-name', 'detail-series-list',
   'lightbox-prev', 'lightbox-next', 'lightbox-count',
   'trailer-controls', 'trailer-seek', 'trailer-time', 'trailer-close', 'player-backdrop',
   'data-modal', 'data-path', 'data-export', 'data-import', 'data-cancel',
@@ -54,7 +56,8 @@ const els = {};
   'multi-exit-modal', 'exit-keep', 'exit-stop', 'exit-cancel',
   'resume-modal', 'resume-title', 'resume-desc', 'resume-continue', 'resume-restart', 'resume-cancel',
   'player-bar', 'pb-title', 'pb-toggle', 'pb-seek', 'pb-time', 'pb-close',
-  'pb-subtitle', 'pb-sublive', 'pb-add-multi', 'pb-settings',
+  'player-connecting', 'pc-title', 'pc-back',
+  'pb-subtitle', 'pb-sublive', 'pb-add-multi', 'pb-settings', 'pb-rate',
   'player-settings', 'pset-close', 'pset-forward', 'pset-preview-delay', 'pset-preview-sound', 'pset-save',
   'preview-stage', 'preview-frame', 'preview-controls', 'preview-title', 'preview-sound', 'preview-close',
   'subtitle-overlay', 'sub-origin', 'sub-translation',
@@ -117,10 +120,15 @@ let trailerSeeking = false;
 // 单路播放时画面底部额外留出的空间（CSS 像素），供字幕菜单 / 弹层显示
 let playerReserveCss = 0;
 
-// 控制条自动隐藏：播放中 3 秒无鼠标移动即收起，画面随之铺到窗口底部
+// 控制条是独立的透明悬浮窗（playerbar.html），叠在原生画面之上；
+// 高度与后端 CONTROL_BAR_PX 一致，画面因此始终铺满整个客户区。
+const PLAYER_BAR_H = 76;
+// 控制条自动隐藏：播放中 3 秒无鼠标移动即收起
 const PLAYER_BAR_IDLE_MS = 3000;
 let playerBarHidden = false;
 let playerBarHideTimer = null;
+/** 指针停在悬浮控制条上时挂起自动隐藏，避免条在指针底下消失。 */
+let playerBarHovered = false;
 /**
  * 收起控制条会改变原生画面窗口的几何：窗口在指针下方被撑开时，系统会补发
  * 「位置没变」的移动事件（页面层也会收到等价事件）。这个时间戳用于丢弃紧跟在
@@ -129,6 +137,49 @@ let playerBarHideTimer = null;
 let playerBarWakeBlockUntil = 0;
 /** 已下发给后端的底部留出量（物理像素），避免重复调用。 */
 let playerSentReserve = 0;
+
+/** 解析在线播放地址的最长等待：后端 25 秒超时，这里再宽 7 秒做兜底。 */
+const CONNECT_TIMEOUT_MS = 32000;
+let connectTimer = null;
+/** 每次进入播放页自增：作废上一轮的看门狗与迟到的打开结果。 */
+let connectToken = 0;
+
+/** 显示「连接中」提示层：连接期间它是页面层唯一的反馈与返回出口。 */
+function showConnecting(text) {
+  els['pc-title'].textContent = text || '正在连接播放源…';
+  els['player-connecting'].classList.remove('hidden');
+  els['player-connecting'].classList.remove('error');
+}
+
+/**
+ * 播放中出故障时的常驻错误层。
+ *
+ * 画面是原生 mpv 窗口，出了故障只会是一片黑；toast 几秒就消失，用户会以为程序卡死。
+ * 这里复用提示层并标记为 error（去掉转圈），把原因与返回入口一直留在屏幕上。
+ */
+function showPlayerError(text) {
+  els['pc-title'].textContent = text;
+  els['player-connecting'].classList.remove('hidden');
+  els['player-connecting'].classList.add('error');
+}
+
+function hidePlayerError() {
+  const el = els['player-connecting'];
+  if (!el.classList.contains('error')) {
+    return;
+  }
+  el.classList.remove('error');
+  el.classList.add('hidden');
+}
+
+function hideConnecting() {
+  if (connectTimer) {
+    clearTimeout(connectTimer);
+    connectTimer = null;
+  }
+  els['player-connecting'].classList.add('hidden');
+  els['player-connecting'].classList.remove('error');
+}
 
 // 续播弹层
 let resumeItem = null;
@@ -1076,33 +1127,80 @@ async function play(itemId, startMs, item) {
   subTarget = null;
   // 切换条目时先收掉上一场实时字幕（未成句由后端自动落库）
   await closeSubtitleSession();
+  // 先进入播放页并把控制条亮出来：在线源解析要联网，断网时可能长时间不回，
+  // 不能让用户对着黑屏却没有「返回」的出口。
+  playingId = itemId;
+  paused = false;
+  playerReserveCss = 0;
+  currentDurationMs = 0;
+  lastPositionMs = 0;
+  els['player-settings'].classList.add('hidden');
+  els['pb-title'].textContent =
+    item ? item.title : (items.find((i) => i.id === itemId) || {}).title || '—';
+  setPlayIcon(false);
+  els['pb-seek'].value = 0;
+  updateTimeUi(0, 0);
+  els['player-backdrop'].classList.remove('hidden');
+  playerBarHidden = false;
+  playerSentReserve = 0;
+  showPlayerBar();
+  applyView();
+  // 连接提示层：在线条目解析要联网，断网 / 代理未开时后端会等到超时才返回，
+  // 这段时间必须有「正在连接」和返回出口，不能只剩一片黑。
+  // 尚未下载完的条目是「边下边播」，文案要说清它为什么需要联网。
+  const pending = downloads.get(itemId);
+  const downloading = pending && (pending.state === 'queued' || pending.state === 'running');
+  showConnecting(
+    downloading
+      ? '该片尚未下载完成，正在获取视频流（需要网络 / 代理）…'
+      : '正在连接播放源…',
+  );
+  // 兜底看门狗：后端命令万一被卡住，到点也要把用户送回海报墙
+  const token = ++connectToken;
+  clearTimeout(connectTimer);
+  connectTimer = setTimeout(() => {
+    if (token !== connectToken || playingId !== itemId) return;
+    connectTimer = null;
+    showToast('连接超时：网络或代理不可用，已退回海报墙');
+    closePlayer();
+  }, CONNECT_TIMEOUT_MS);
+
   let status;
   try {
     status = await invoke('open_player', { itemId, startMs });
   } catch (err) {
+    // 解析失败 / 断网超时：退回库页，别把用户留在没有画面的播放页
+    hideConnecting();
     showToast(String(err));
+    await closePlayer();
+    return;
+  }
+  // 等待期间用户已经返回过：本次结果作废
+  if (token !== connectToken) {
+    await invoke('close_player').catch(() => {});
+    return;
+  }
+  hideConnecting();
+
+  // 等待期间用户已经返回：把后台刚开起来的播放收掉
+  if (playingId !== itemId) {
+    await invoke('close_player').catch(() => {});
     return;
   }
 
-  playingId = itemId;
-  paused = false;
-  playerReserveCss = 0;
   currentDurationMs = status.durationMs || 0;
   lastPositionMs = status.positionMs || 0;
-  els['player-settings'].classList.add('hidden');
-  els['pb-title'].textContent = item ? item.title : (items.find((i) => i.id === itemId) || {}).title || '—';
-  setPlayIcon(false);
   els['pb-seek'].value = 0;
   updateTimeUi(status.positionMs || 0, currentDurationMs);
-  els['player-backdrop'].classList.remove('hidden');
-  els['player-bar'].classList.remove('hidden');
-  playerBarHidden = false;
-  els['player-bar'].classList.remove('bar-auto-hidden');
-  playerSentReserve = 0;
-  applyView();
   startTick();
   // 播放器实例可能被复用：每次打开都把本机记忆的音量下发一次
   invoke('set_volume', { volume: volumeLevel }).catch(() => {});
+  // 倍速同样按本机记忆恢复（1× 是默认值，不必下发）
+  closeRateOverlay();
+  updateRateUi();
+  if (playbackRate !== 1) {
+    invoke('set_rate', { rate: playbackRate }).catch(() => {});
+  }
   // 画面比例决定字幕应贴在画面内底部还是窗口底部，首帧后读取
   watchVideoAspect();
   // 打开成功后取入口可见性 + 已存轨道：有外挂/生成轨道时按其句时间轴复用渲染
@@ -1139,12 +1237,16 @@ async function tick() {
   if (!status.playing) {
     return;
   }
-  // 在线源（边下边播）：取流失败必须让用户看见原因，而不是「进度条在、画面不来」
-  if (status.fault && status.fault !== lastFault) {
-    lastFault = status.fault;
-    showToast(status.fault);
-  } else if (!status.fault) {
+  // 在线源（边下边播）：取流失败必须让用户看见原因，而不是「进度条在、画面不来」。
+  // 用常驻错误层而不是 toast：画面本身黑着，toast 一闪而过等于没有提示。
+  if (status.fault) {
+    if (status.fault !== lastFault) {
+      lastFault = status.fault;
+      showPlayerError(status.fault);
+    }
+  } else {
     lastFault = null;
+    hidePlayerError();
   }
   currentDurationMs = status.durationMs || currentDurationMs;
   lastPositionMs = status.positionMs || 0;
@@ -1166,6 +1268,7 @@ async function tick() {
 
 function updateTimeUi(positionMs, durationMs) {
   els['pb-time'].textContent = `${formatTime(positionMs)} / ${durationMs ? formatTime(durationMs) : '--:--'}`;
+  pushPlayerBarState();
 }
 
 // ---- 播放器设置：快进 / 预览偏好（localStorage，本机生效） ----
@@ -1235,6 +1338,7 @@ function savePlayerSettings() {
 
 function openPlayerSettings() {
   fillPlayerSettings();
+  closeRateOverlay();
   revealPlayerBar();
   els['player-settings'].classList.remove('hidden');
   syncPlayerPanels();
@@ -1246,14 +1350,29 @@ function closePlayerSettings() {
   syncPlayerPanels();
 }
 
-// ---- 控制条自动隐藏：鼠标静止 3 秒后收起，画面铺满窗口；移动立即唤醒 ----
+// ---- 控制条自动隐藏：鼠标静止 3 秒后收起；移动立即唤醒 ----
+//
+// 控制条已挪到独立透明悬浮窗：显隐只切换那个窗口，原生画面尺寸不受影响。
+
+function showPlayerBar() {
+  playerBarHidden = false;
+  if (invoke) {
+    // 控制条是独立悬浮窗口：打不开时必须让用户看到原因，不能静默失败
+    invoke('open_player_bar').catch((err) => showToast(`控制条打开失败：${err}`));
+  }
+  pushPlayerBarState();
+}
+
+function hidePlayerBar() {
+  playerBarHidden = true;
+  if (invoke) invoke('close_player_bar').catch(() => {});
+}
 
 function revealPlayerBar() {
   if (!playingId) return;
   if (playerBarHidden) {
-    playerBarHidden = false;
-    els['player-bar'].classList.remove('bar-auto-hidden');
-    syncPlayerPanels();
+    playerBarHovered = false;
+    showPlayerBar();
   }
   schedulePlayerBarHide();
   updateSubtitleStage();
@@ -1263,22 +1382,36 @@ function schedulePlayerBarHide() {
   clearTimeout(playerBarHideTimer);
   playerBarHideTimer = null;
   if (!playingId || inMulti) return;
+  // 还在「连接中」：控制条是此刻唯一的播放页控制入口，不能自动收起
+  if (!els['player-connecting'].classList.contains('hidden')) return;
   playerBarHideTimer = setTimeout(() => {
     playerBarHideTimer = null;
     if (!playingId || inMulti) return;
-    // 面板还开着时保持控制条可见，等面板收起后重新计时
-    if (panelReserveCss() > 0) {
+    // 面板 / 倍速层还开着、或指针停在控制条上时保持可见，等这些前置条件消失后重新计时
+    if (panelReserveCss() > 0 || playerBarHovered || rateOverlayOpen) {
       schedulePlayerBarHide();
       return;
     }
-    playerBarHidden = true;
-    // 收起本身会撑开原生画面窗口，可能引发一批「位置没变」的移动事件；
-    // 短暂屏蔽这些事件，避免收起→唤醒→再收起的死循环（表现为画面闪动、控制条不消失）
+    // 收起本身在指针下方改变窗口，可能引发一批「位置没变」的移动事件；
+    // 短暂屏蔽这些事件，避免收起→唤醒→再收起的死循环（表现为控制条闪动）
     playerBarWakeBlockUntil = Date.now() + 700;
-    els['player-bar'].classList.add('bar-auto-hidden');
+    hidePlayerBar();
     updateSubtitleStage();
-    syncPlayerPanels();
   }, PLAYER_BAR_IDLE_MS);
+}
+
+/** 把播放状态推给悬浮控制条（进度 / 暂停态 / 倍速 / 在线字幕入口）。 */
+function pushPlayerBarState() {
+  if (!emit) return;
+  emit('player-bar-state', {
+    title: els['pb-title'].textContent || '—',
+    paused,
+    positionMs: lastPositionMs,
+    durationMs: currentDurationMs,
+    rate: formatRate(playbackRate),
+    rateOpen: rateOverlayOpen,
+    sublive: !!(playingId && subCtx().entryVisible) && !liveOn(null),
+  }).catch(() => {});
 }
 
 /** 以当前位置为基准跳转（负值为快退）；贴近片尾时停在片尾前，避免直接触发结束。 */
@@ -1286,26 +1419,96 @@ async function seekBy(deltaMs) {
   if (!playingId || inMulti) return;
   const delta = Math.round(Number(deltaMs) || 0);
   if (!delta) return;
-  const base = Math.max(0, lastPositionMs || 0);
-  let target = Math.max(0, base + delta);
+  await seekToMs(Math.max(0, (lastPositionMs || 0) + delta));
+}
+
+/** 跳到指定位置：页面与悬浮控制条共用，seek 会丢弃旧字幕句。 */
+async function seekToMs(positionMs) {
+  seeking = false;
+  if (!playingId || inMulti) return;
+  let target = Math.max(0, Math.round(Number(positionMs) || 0));
   if (currentDurationMs > 0) {
-    // 快进/快退都只受片尾约束，允许退回到片头
     target = Math.min(target, Math.max(0, currentDurationMs - 500));
-  }
-  try {
-    await invoke('seek', { positionMs: target });
-  } catch (err) {
-    showToast(String(err));
-    return;
   }
   lastPositionMs = target;
   if (currentDurationMs > 0) {
     els['pb-seek'].value = Math.round((target / currentDurationMs) * 1000);
   }
   updateTimeUi(target, currentDurationMs);
-  // seek 丢弃旧句：清空本地累积的句子与复用轨道当前句（与拖动进度条一致）
+  try {
+    await invoke('seek', { positionMs: target });
+  } catch (err) {
+    showToast(String(err));
+  }
+  // seek 丢弃旧句：清空本地累积的句子与复用轨道当前句（后端也会 on_seek）
   resetSubtitleText(null);
   renderSubtitleLines(null);
+  pushPlayerBarState();
+}
+
+/** 控制条上的设置按钮：开合播放器设置面板。 */
+function togglePlayerSettings() {
+  if (els['player-settings'].classList.contains('hidden')) openPlayerSettings();
+  else closePlayerSettings();
+}
+
+/** 控制条上的倍速按钮：开合独立悬浮层（面板本身也是浮层）。 */
+function toggleRateOverlay() {
+  if (rateOverlayOpen) closeRateOverlay();
+  else openRateOverlay();
+}
+
+/** 悬浮控制条的操作转发：条只负责显示与上报，执行一律回到本页。 */
+function handlePlayerBarAction(msg) {
+  const action = msg && msg.action;
+  switch (action) {
+    case 'toggle':
+      togglePause();
+      break;
+    case 'settings':
+      togglePlayerSettings();
+      break;
+    case 'rate':
+      toggleRateOverlay();
+      break;
+    case 'subtitle':
+      subTarget = null;
+      if (els['subtitle-menu'].classList.contains('hidden')) openSubtitleMenu();
+      else closeSubtitleMenu();
+      break;
+    case 'sublive':
+      subTarget = null;
+      openSubtitleMenu();
+      searchOnlineSubtitles();
+      break;
+    case 'add-multi':
+      addToMulti();
+      break;
+    case 'close':
+      closePlayer();
+      break;
+    case 'seek-input':
+      seeking = true;
+      break;
+    case 'seek':
+      if (currentDurationMs > 0) seekToMs(msg && msg.value);
+      else seeking = false;
+      break;
+    case 'awake':
+      revealPlayerBar();
+      break;
+    case 'hover':
+      playerBarHovered = !!(msg && msg.value);
+      if (playerBarHovered) revealPlayerBar();
+      else schedulePlayerBarHide();
+      break;
+    case 'ready':
+      // 悬浮窗晚于本页加载完：主动要一次当前状态
+      pushPlayerBarState();
+      break;
+    default:
+      break;
+  }
 }
 
 // ---- 音量：本机记忆，播放器打开时下发（↑↓ 每次 5%） ----
@@ -1350,6 +1553,76 @@ async function changeVolume(delta) {
   }
 }
 
+// ---- 播放倍速：0.5×–8× 自由调节，本机记忆并在每次打开播放器时下发 ----
+//
+// 面板是**独立的透明窗口**（overlay.html）：影片由原生 mpv 子窗口渲染、恒压在网页层
+// 之上，只有独立置顶窗口才能浮在画面上。面板不再向后端要底部让位，画面保持原尺寸。
+
+const RATE_KEY = 'cinema.playbackRate';
+const MIN_RATE = 0.5;
+const MAX_RATE = 8;
+
+/** 倍率统一保留两位小数，避免滑块产生 1.3000000001 之类的脏值。 */
+function roundRate(value) {
+  return Math.round(value * 100) / 100;
+}
+
+function formatRate(rate) {
+  return `${Number(rate.toFixed(2))}×`;
+}
+
+function readRatePref() {
+  try {
+    const raw = Number(localStorage.getItem(RATE_KEY));
+    if (Number.isFinite(raw) && raw >= MIN_RATE && raw <= MAX_RATE) return roundRate(raw);
+  } catch (err) {
+    /* 存储不可用时用默认值 */
+  }
+  return 1;
+}
+
+let playbackRate = readRatePref();
+let rateOverlayOpen = false;
+
+/** 主界面只更新控制条上的倍率文案，面板内容由悬浮层自己渲染。 */
+function updateRateUi() {
+  els['pb-rate'].textContent = formatRate(playbackRate);
+  pushPlayerBarState();
+}
+
+/** 悬浮层改变倍率后广播回来：写本机记忆并刷新按钮文案（后端已按 0.5–8 夹好）。 */
+function onRateChanged(payload) {
+  const next = Number(payload);
+  if (!Number.isFinite(next)) return;
+  playbackRate = roundRate(Math.min(MAX_RATE, Math.max(MIN_RATE, next)));
+  updateRateUi();
+  try {
+    localStorage.setItem(RATE_KEY, String(playbackRate));
+  } catch (err) {
+    /* 存储不可用时仅本次生效 */
+  }
+}
+
+async function openRateOverlay() {
+  revealPlayerBar();
+  closeSubtitleMenu();
+  closePlayerSettings();
+  try {
+    await invoke('open_rate_overlay');
+  } catch (err) {
+    showToast(String(err));
+  }
+}
+
+async function closeRateOverlay() {
+  if (!rateOverlayOpen) return;
+  try {
+    await invoke('close_rate_overlay');
+  } catch (err) {
+    /* 关闭失败不影响播放 */
+  }
+}
+
 /** 播放页方向键的统一处理：← / → 快退快进，↑ / ↓ 调音量。
  *  页面与原生画面窗口（后端 `player-key` 转发）共用同一套逻辑，避免两处映射不一致。 */
 function handlePlayerKey(key, target) {
@@ -1387,6 +1660,7 @@ const ICON_PLAY =
 function setPlayIcon(isPaused) {
   els['pb-toggle'].innerHTML = isPaused ? ICON_PLAY : ICON_PAUSE;
   els['pb-toggle'].title = isPaused ? '播放' : '暂停';
+  pushPlayerBarState();
 }
 
 async function togglePause() {
@@ -1404,10 +1678,11 @@ async function togglePause() {
 
 async function closePlayer() {
   stopTick();
+  connectToken += 1;
+  hideConnecting();
   stopPreview();
-  // 关闭播放页前收口实时字幕：未成句时后端会自动落库为轨道，据返回值提示
-  await closeSubtitleSession();
-  hideSubtitleUi();
+  // 先把播放页收掉，再去等后端：在线源断网时后端可能长时间不回，
+  // 若先 await 后端，界面就会停在黑屏上（正是用户反馈的那种「黑屏且没有返回」）。
   const id = playingId;
   playingId = null;
   playerReserveCss = 0;
@@ -1415,16 +1690,20 @@ async function closePlayer() {
   lastPositionMs = 0;
   lastFault = null;
   els['player-backdrop'].classList.add('hidden');
-  els['player-bar'].classList.add('hidden');
+  hidePlayerBar();
   els['player-settings'].classList.add('hidden');
   clearTimeout(playerBarHideTimer);
   playerBarHideTimer = null;
   playerBarHidden = false;
-  els['player-bar'].classList.remove('bar-auto-hidden');
+  playerBarHovered = false;
   playerSentReserve = 0;
   resetVideoAspect();
   applyView();
+  hideSubtitleUi();
+  // 收口实时字幕（未成句由后端自动落库）与倍速悬浮层：都在上面把界面交还之后再做
+  await closeSubtitleSession();
   refreshSubtitleUi();
+  await closeRateOverlay();
   try {
     await invoke('close_player');
   } catch (err) {
@@ -1644,6 +1923,18 @@ function scrapeSummaryText(view, withProgress) {
   if (view.shotsFilled) {
     parts.push(`为 ${view.shotsFilled} 部补足截图`);
   }
+  if (view.failed) {
+    const detail = Array.isArray(view.failures) && view.failures.length
+      ? `：${view.failures[0]}`
+      : '';
+    parts.push(`${view.failed} 条抓取失败${detail}`);
+  }
+  if (view.coversMissing) {
+    parts.push(`${view.coversMissing} 条仍无封面`);
+  }
+  if (view.tagsMissing) {
+    parts.push(`${view.tagsMissing} 条仍无标签`);
+  }
   if (view.commentsMissing) {
     parts.push(
       view.loggedIn
@@ -1847,6 +2138,10 @@ async function scrapeMissing(sourceId) {
     showToast(scrapeSummaryText(summary, false), 6500);
     await refresh();
     await reloadFilters();
+    // 库管理开着时同步刷新统计数据：补齐后「已补 / 缺失」要立刻反映出来
+    if (!els['manage-modal'].classList.contains('hidden')) {
+      await renderManageList();
+    }
   } catch (err) {
     aborted = true;
     showToast(String(err));
@@ -1875,11 +2170,17 @@ const downloads = new Map();
 let detailOnline = false;
 /** 当前详情条目的视频是否已经下载完成（完成后不再显示下载入口）。 */
 let detailDownloaded = false;
+/** 下载队列是否处于「暂停全部」状态（温和暂停：正在下的那部会下完）。 */
+let downloadsPaused = false;
 
 function downloadStateText(view) {
   switch (view.state) {
     case 'running':
       return `${Math.max(0, Math.min(100, Math.round(view.percent || 0)))}%`;
+    case 'queued':
+      return '排队中';
+    case 'paused':
+      return '已暂停';
     case 'done':
       return '已完成';
     case 'failed':
@@ -1906,8 +2207,35 @@ function applyDownloadView(view) {
   if (!downloadPanelClosed) {
     els['download-panel'].classList.remove('hidden');
   }
-  renderDownloadPanel();
-  syncDetailDownload();
+  scheduleDownloadRender();
+}
+
+/** 下载面板的最小行数上限：整源下载可能一次入队数千条。 */
+const DLP_MAX_ROWS = 300;
+
+let downloadRenderPending = false;
+
+/**
+ * 合并同一帧内的多次任务更新。
+ *
+ * 整源下载会连续推来成千上万个进度事件；每个事件都全量重建面板 DOM 会让
+ * 页面卡死（看起来就是「点了下载全部视频后无响应」）。这里按动画帧合并。
+ */
+function scheduleDownloadRender() {
+  if (downloadRenderPending) {
+    return;
+  }
+  downloadRenderPending = true;
+  const run = () => {
+    downloadRenderPending = false;
+    renderDownloadPanel();
+    syncDetailDownload();
+  };
+  if (typeof requestAnimationFrame === 'function') {
+    requestAnimationFrame(run);
+  } else {
+    setTimeout(run, 16);
+  }
 }
 
 function renderDownloadPanel() {
@@ -1917,18 +2245,37 @@ function renderDownloadPanel() {
   }
   const views = [...downloads.values()];
   const running = views.filter((v) => v.state === 'running');
+  const waiting = views.filter((v) => v.state === 'queued' || v.state === 'paused');
   // 标题栏常驻汇总：最小化后也能看到还剩几条
-  els['dlp-title'].textContent = running.length
-    ? `下载任务 ${running.length} 进行中`
-    : '下载任务';
+  const parts = [];
+  if (running.length) {
+    parts.push(`${running.length} 进行中`);
+  }
+  if (waiting.length) {
+    parts.push(`${waiting.length} 等待中`);
+  }
+  els['dlp-title'].textContent = parts.length ? `下载任务 ${parts.join(' · ')}` : '下载任务';
+  // 暂停按钮：有待处理任务才显示；已暂停时改成「继续全部」
+  const pauseBtn = els['dlp-pause'];
+  if (pauseBtn) {
+    pauseBtn.classList.toggle('hidden', !running.length && !waiting.length);
+    pauseBtn.textContent = downloadsPaused ? '继续全部' : '暂停全部';
+    pauseBtn.classList.toggle('paused', downloadsPaused);
+    pauseBtn.title = downloadsPaused
+      ? '继续下载所有排队任务'
+      : '暂停全部下载（正在下的这部会下完）';
+  }
   list.replaceChildren();
   if (!downloads.size) {
     list.appendChild(el('div', 'dlp-empty', '暂无下载任务'));
     return;
   }
-  const rank = (v) => (v.state === 'running' ? 0 : v.state === 'failed' ? 1 : 2);
+  const rank = (v) =>
+    v.state === 'running' ? 0 : v.state === 'queued' ? 1 : v.state === 'paused' ? 2 : v.state === 'failed' ? 3 : 4;
   const rows = [...downloads.values()].sort((a, b) => rank(a) - rank(b));
-  for (const view of rows) {
+  // 整源下载可能有数千条：全部铺成 DOM 会拖死渲染（面板每帧重建），
+  // 只画前 DLP_MAX_ROWS 行，其余用一行汇总交代，避免界面卡成无响应。
+  for (const view of rows.slice(0, DLP_MAX_ROWS)) {
     const row = el('div', `dlp-row ${view.state}`);
     const head = el('div', 'dlp-row-head');
     head.appendChild(el('span', 'dlp-name', view.title || view.itemId));
@@ -1943,6 +2290,9 @@ function renderDownloadPanel() {
       row.appendChild(el('div', 'dlp-err', view.error));
     }
     list.appendChild(row);
+  }
+  if (rows.length > DLP_MAX_ROWS) {
+    list.appendChild(el('div', 'dlp-empty', `其余 ${rows.length - DLP_MAX_ROWS} 条在队列中…`));
   }
 }
 
@@ -1967,15 +2317,20 @@ function syncDetailDownload() {
     return;
   }
   const running = view.state === 'running';
-  btn.disabled = running || view.state === 'done';
+  const waiting = view.state === 'queued' || view.state === 'paused';
+  btn.disabled = running || waiting || view.state === 'done';
   btn.textContent = running
     ? '下载中…'
-    : view.state === 'done'
-      ? '已下载'
-      : view.state === 'failed'
-        ? '重试下载'
-        : '下载视频';
-  if (view.state === 'done') {
+    : view.state === 'queued'
+      ? '排队中…'
+      : view.state === 'paused'
+        ? '已暂停'
+        : view.state === 'done'
+          ? '已下载'
+          : view.state === 'failed'
+            ? '重试下载'
+            : '下载视频';
+  if (view.state === 'done' || waiting) {
     status.classList.add('hidden');
     return;
   }
@@ -1999,12 +2354,18 @@ async function downloadCurrentItem() {
     showToast('该视频正在下载中');
     return;
   }
+  if (known && (known.state === 'queued' || known.state === 'paused')) {
+    showToast('该视频已在下载队列中');
+    return;
+  }
   downloadPanelClosed = false;
   els['download-panel'].classList.remove('hidden');
   els['detail-download'].disabled = true;
   els['detail-download'].textContent = '下载中…';
   try {
     const view = await invoke('start_online_download', { itemId });
+    // 单条下载会清掉后端的暂停位
+    downloadsPaused = false;
     applyDownloadView(view);
     if (view && view.state === 'done') {
       showToast('该视频已下载，无需重复下载');
@@ -2023,8 +2384,12 @@ async function downloadWholeSource(source) {
   }
   downloadPanelClosed = false;
   els['download-panel'].classList.remove('hidden');
+  // 整源可能有数千条，后端要先核对下载目录（可能是网络盘），给一条即时反馈
+  showToast('正在统计待下载条目…', 6000);
   try {
     const count = await invoke('download_online_source', { sourceId: source.id });
+    // 批量下载会清掉后端的暂停位
+    downloadsPaused = false;
     showToast(count ? `已加入下载队列：${count} 条` : '没有待下载的条目（都已下载过）');
   } catch (err) {
     showToast(String(err));
@@ -2046,6 +2411,57 @@ function scrapeStateText(data) {
   }
 }
 
+/** 详情页「系列」区块：列出同系列的其他条目，点击直接切换详情。 */
+async function loadSeriesPeers(itemId, seriesNames, seq) {
+  const section = els['detail-series-section'];
+  const list = els['detail-series-list'];
+  section.classList.add('hidden');
+  list.replaceChildren();
+  els['detail-series-name'].textContent = '';
+  if (!Array.isArray(seriesNames) || !seriesNames.length) {
+    return;
+  }
+  let peers = [];
+  try {
+    peers = await invoke('series_peers', { itemId });
+  } catch (err) {
+    return;
+  }
+  if (seq !== detailSeq || !Array.isArray(peers) || !peers.length) {
+    return;
+  }
+  els['detail-series-name'].textContent = seriesNames.join(' / ');
+  for (const peer of peers) {
+    const card = document.createElement('button');
+    card.type = 'button';
+    card.className = 'series-peer';
+    card.title = peer.title || '';
+    const cover = el('div', 'series-peer-cover', peer.hasPoster ? '' : '暂无封面');
+    if (peer.hasPoster) {
+      const img = document.createElement('img');
+      img.alt = peer.title || '';
+      const cached = coverCache.get(peer.itemId);
+      if (cached) {
+        img.src = cached;
+      } else {
+        invoke('item_cover', { itemId: peer.itemId })
+          .then((src) => {
+            if (!src) return;
+            coverCache.set(peer.itemId, src);
+            if (img.isConnected) img.src = src;
+          })
+          .catch(() => {});
+      }
+      cover.appendChild(img);
+    }
+    card.appendChild(cover);
+    card.appendChild(el('span', 'series-peer-title', peer.title || '—'));
+    card.addEventListener('click', () => openDetail({ id: peer.itemId, title: peer.title || '' }));
+    list.appendChild(card);
+  }
+  section.classList.remove('hidden');
+}
+
 async function openDetail(item) {
   stopPreview();
   detailItem = item;
@@ -2063,6 +2479,9 @@ async function openDetail(item) {
   els['detail-poster'].style.removeProperty('--detail-cover-ratio');
   els['detail-poster'].replaceChildren();
   els['detail-tags'].replaceChildren();
+  els['detail-series-section'].classList.add('hidden');
+  els['detail-series-name'].textContent = '';
+  els['detail-series-list'].replaceChildren();
   els['detail-shots'].replaceChildren();
   els['detail-comments'].replaceChildren();
   await loadDetail(item.id, seq);
@@ -2284,6 +2703,8 @@ async function loadDetail(itemId, seq) {
   if (!els['detail-tags'].childElementCount) {
     els['detail-tags'].appendChild(el('div', 'detail-meta', '暂无标签：点「从数据源更新」抓取'));
   }
+
+  loadSeriesPeers(itemId, data.series, seq);
 
   renderDetailShots(itemId, data.screenshots, seq);
   // 截图不足时后台从视频按随机时间补满（同一会话每条只尝试一次）
@@ -2555,6 +2976,33 @@ const MANAGE_STATES = {
 
 let manageSources = [];        // 最近一次 list_sources 的结果
 let manageSelectedId = null;   // 右栏当前展示的源；重新渲染时优先保留
+/** 源 id → 元数据覆盖统计（后端一次聚合全部源）。 */
+const manageStats = new Map();
+
+/** 库管理「元数据」区展示的字段清单：键与后端统计一致，按展示顺序排列。 */
+const MANAGE_META_FIELDS = [
+  ['poster', '封面'],
+  ['externalCode', '番号'],
+  ['releaseDate', '发行日期'],
+  ['actor', '演员'],
+  ['director', '导演'],
+  ['maker', '片商'],
+  ['series', '系列'],
+  ['category', '类别'],
+  ['trailer', '预告片'],
+  ['screenshots', '截图'],
+  ['comments', '短评'],
+  ['duration', '时长'],
+];
+
+/** 毫秒时间戳 → `YYYY-MM-DD HH:mm`（库管理里展示「最近补齐」）。 */
+function formatStamp(ms) {
+  const value = Number(ms);
+  if (!Number.isFinite(value) || value <= 0) return '—';
+  const d = new Date(value);
+  const p = (n) => String(n).padStart(2, '0');
+  return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}`;
+}
 
 function manageStateOf(source) {
   return MANAGE_STATES[source.state] || MANAGE_STATES.idle;
@@ -2588,6 +3036,16 @@ async function renderManageList() {
     return;
   }
   manageSources = Array.isArray(list) ? list : [];
+  // 元数据覆盖统计与源列表一起刷新：库管理里要同时看到「总数 / 已补 / 缺失」
+  try {
+    const stats = await invoke('source_metadata_stats');
+    manageStats.clear();
+    for (const row of Array.isArray(stats) ? stats : []) {
+      if (row && row.sourceId) manageStats.set(row.sourceId, row);
+    }
+  } catch (err) {
+    manageStats.clear();
+  }
   if (!manageSources.some((source) => source.id === manageSelectedId)) {
     manageSelectedId = manageSources.length ? manageSources[0].id : null;
   }
@@ -2711,6 +3169,9 @@ function renderManageDetail() {
   );
   box.appendChild(facts);
 
+  // 元数据覆盖：每个字段的「有 / 总数」、抓取状态分布与缺失清单
+  box.appendChild(buildManageMetaSection(source));
+
   // 合并目录：只登记不移动文件，每个可单独解除
   const rootsSec = el('section', 'md-section');
   const rootsHead = el('div', 'md-section-head');
@@ -2804,11 +3265,67 @@ function renderManageDetail() {
   box.appendChild(danger);
 }
 
+/**
+ * 右栏「元数据覆盖」区块：字段总数、抓取状态分布、逐项缺失量。
+ *
+ * 统计全部来自后端 `source_metadata_stats`，前端只做展示；
+ * 缺失量按「统计条目数 - 已具备该字段的条目数」计算。
+ */
+function buildManageMetaSection(source) {
+  const sec = el('section', 'md-section md-meta');
+  const stats = manageStats.get(source.id) || null;
+  const head = el('div', 'md-section-head');
+  head.appendChild(el('span', 'md-section-title', '元数据覆盖'));
+  if (!stats || !stats.total) {
+    head.appendChild(el('span', 'md-section-note', stats ? '尚无条目' : '统计读取失败'));
+    sec.appendChild(head);
+    return sec;
+  }
+
+  const total = Number(stats.total) || 0;
+  const status = [`共 ${total} 条`];
+  if (stats.done) status.push(`已补齐 ${stats.done}`);
+  if (stats.pending) status.push(`待补 ${stats.pending}`);
+  if (stats.failed) status.push(`失败 ${stats.failed}`);
+  if (stats.noCode) status.push(`无番号 ${stats.noCode}`);
+  head.appendChild(el('span', 'md-section-note', status.join(' · ')));
+  sec.appendChild(head);
+
+  const grid = el('div', 'md-meta-grid');
+  const gaps = [];
+  for (const [key, label] of MANAGE_META_FIELDS) {
+    const have = Math.min(total, Number(stats[key]) || 0);
+    const missing = total - have;
+    if (missing) gaps.push(`${label} ${missing}`);
+    const row = el('div', 'md-meta-row');
+    row.appendChild(el('span', 'md-meta-label', label));
+    const bar = el('div', 'md-meta-bar');
+    const fill = el('div', 'md-meta-fill' + (missing ? ' gap' : ''));
+    fill.style.width = `${Math.round((have / total) * 100)}%`;
+    bar.appendChild(fill);
+    row.appendChild(bar);
+    row.appendChild(el('span', 'md-meta-count', `${have} / ${total}`));
+    row.appendChild(el('span', 'md-meta-miss' + (missing ? '' : ' ok'), missing ? `缺 ${missing}` : '完整'));
+    grid.appendChild(row);
+  }
+  sec.appendChild(grid);
+
+  const tail = el('div', 'md-meta-tail');
+  tail.appendChild(el(
+    'span',
+    'md-meta-gaps' + (gaps.length ? '' : ' ok'),
+    gaps.length ? `缺失：${gaps.join(' · ')}` : '全部字段已齐全',
+  ));
+  if (stats.lastScrapedAt) {
+    tail.appendChild(el('span', 'md-meta-stamp', `最近补齐 ${formatStamp(stats.lastScrapedAt)}`));
+  }
+  sec.appendChild(tail);
+  return sec;
+}
+
 // ---------------------------------------------------------------------------
 // 存储位置：库信息（元数据）与视频文件分开存放
 // ---------------------------------------------------------------------------
-
-/** 最近一次 `storage_settings` 回执。 */
 let storageInfo = null;
 /** 元数据目录：用户新选的目录；`null` 表示本次没改。 */
 let storagePicked = null;
@@ -3664,6 +4181,7 @@ function refreshSubtitleUi(target = subTarget) {
   const ctx = subCtx(target);
   // 「在线字幕」入口：仅当该条目尚无可用字幕轨道时出现在控制栏（单路播放）
   els['pb-sublive'].classList.toggle('hidden', !(playingId && ctx.entryVisible) || liveOn(target));
+  pushPlayerBarState();
 
   const track = ctx.tracks.find((t) => t.id === ctx.reuseTrackId) || null;
   els['sm-state'].textContent = track
@@ -3868,30 +4386,27 @@ function watchVideoAspect() {
 
 /** 把字幕叠层底边放到画面内底部。 */
 function updateSubtitleStage() {
-  const bar = els['player-bar'];
-  const barVisible = bar && !bar.classList.contains('hidden');
-  const barH = barVisible && !playerBarHidden ? bar.getBoundingClientRect().height : 0;
+  const barH = playingId && !inMulti && !playerBarHidden ? PLAYER_BAR_H : 0;
   const reserve = playingId && !inMulti ? playerReserveCss : 0;
-  const availH = Math.max(0, window.innerHeight - barH - reserve);
-  let bottom = barH + reserve;
+  // 画面铺满整个客户区；面板打开时才在底部让出 reserve
+  const availH = Math.max(0, window.innerHeight - reserve);
+  let bottom = reserve;
   if (playerAspect && availH > 0) {
     // mpv 按比例居中：上下黑边各占剩余高度的一半
     const contentH = Math.min(availH, window.innerWidth / playerAspect);
     bottom += Math.max(0, (availH - contentH) / 2);
   }
+  // 控制条浮在画面之上：字幕至少抬到它上沿，避免被条压住
+  bottom = Math.max(bottom, barH);
   document.documentElement.style.setProperty('--sub-bottom', `${Math.round(bottom)}px`);
 }
 
-/** 面板开合 / 控制条显隐后同步底部留出量；无变化时不重复下发命令。 */
+/** 面板开合后同步底部留出量；无变化时不重复下发命令。 */
 async function syncPlayerPanels() {
   const need = playingId && !inMulti ? panelReserveCss() : 0;
   playerReserveCss = need;
   updateSubtitleStage();
-  // 控制条隐藏且没有面板让位时，画面铺满窗口（负值收掉控制条区域）
-  let phys = toPhysical(need);
-  if (playerBarHidden && need === 0 && playingId && !inMulti) {
-    phys = -constants.controlBarPx;
-  }
+  const phys = toPhysical(need);
   if (phys === playerSentReserve) {
     return;
   }
@@ -3905,6 +4420,7 @@ async function syncPlayerPanels() {
 
 function openSubtitleMenu() {
   revealPlayerBar();
+  closeRateOverlay();
   els['subtitle-menu'].classList.remove('hidden');
   refreshSubtitleUi(subTarget);
   syncPlayerPanels();
@@ -4775,7 +5291,7 @@ async function enterMulti() {
 
     multiState = view;
     els['multi-bar'].classList.remove('hidden');
-    els['player-bar'].classList.add('hidden');
+    hidePlayerBar();
     resetVideoAspect();
     applyView();
     renderStage(view.layout);
@@ -6154,8 +6670,9 @@ async function bindNativeEvents() {
     const views = await invoke('online_download_status');
     if (Array.isArray(views) && views.length) {
       for (const view of views) downloads.set(view.itemId, view);
+      downloadsPaused = views.some((view) => view.state === 'paused');
       // 只有还在下载的任务才自动展开面板，一屏「已完成」不必挡视线
-      if (views.some((view) => view.state === 'running')) {
+      if (views.some((view) => view.state === 'running' || view.state === 'queued' || view.state === 'paused')) {
         els['download-panel'].classList.remove('hidden');
       }
       renderDownloadPanel();
@@ -6163,6 +6680,18 @@ async function bindNativeEvents() {
   } catch (err) {
     /* 拉不到任务表时不影响后续事件更新 */
   }
+  // 倍速悬浮层：倍率变化与开合状态都以事件同步回主界面（面板自己改值时不经过页面）
+  await listen('rate-changed', (event) => onRateChanged(event && event.payload));
+  await listen('rate-overlay-visible', (event) => {
+    rateOverlayOpen = !!(event && event.payload);
+    pushPlayerBarState();
+  });
+  // 悬浮控制条：条上操作一律转发回本页执行，状态由本页统一推送
+  await listen('player-bar-action', (event) => handlePlayerBarAction(event && event.payload));
+  // 窗口尺寸变化后悬浮层要重新贴到右下角（位置由后端按主窗口换算）
+  window.addEventListener('resize', () => {
+    if (rateOverlayOpen) invoke('open_rate_overlay').catch(() => {});
+  });
   // 原生画面窗口截获的方向键：焦点落在画面上时页面收不到 keydown，由后端转发虚拟键码
   const VK_TO_KEY = { 0x25: 'ArrowLeft', 0x26: 'ArrowUp', 0x27: 'ArrowRight', 0x28: 'ArrowDown' };
   await listen('player-key', (event) => {
@@ -6264,6 +6793,27 @@ async function init() {
   els['detail-enrich'].addEventListener('click', enrichCurrentItem);
   els['detail-download'].addEventListener('click', downloadCurrentItem);
   // 下载任务面板：－ 折叠成标题栏（下载继续），× 关掉面板（下载仍然继续）
+  els['dlp-pause'].addEventListener('click', async () => {
+    try {
+      if (downloadsPaused) {
+        const count = await invoke('resume_online_downloads');
+        downloadsPaused = false;
+        showToast(count ? `已继续下载：${count} 条` : '没有可继续的下载任务');
+      } else {
+        const count = await invoke('pause_online_downloads');
+        downloadsPaused = true;
+        showToast(
+          count
+            ? `已暂停全部下载：${count} 条排队任务已停下（正在下的这部会下完）`
+            : '已暂停全部下载（正在下的这部会下完）'
+        );
+      }
+    } catch (err) {
+      showToast(String(err));
+    }
+    renderDownloadPanel();
+    syncDetailDownload();
+  });
   els['dlp-min'].addEventListener('click', () => {
     const panel = els['download-panel'];
     panel.classList.toggle('minimized');
@@ -6378,13 +6928,14 @@ async function init() {
 
   els['pb-toggle'].addEventListener('click', togglePause);
   els['pb-close'].addEventListener('click', closePlayer);
+  els['pc-back'].addEventListener('click', closePlayer);
   // 播放器设置：快进时长 / 预览停留 / 预览声音
-  els['pb-settings'].addEventListener('click', () => {
-    if (els['player-settings'].classList.contains('hidden')) openPlayerSettings();
-    else closePlayerSettings();
-  });
+  els['pb-settings'].addEventListener('click', togglePlayerSettings);
   els['pset-close'].addEventListener('click', closePlayerSettings);
   els['pset-save'].addEventListener('click', savePlayerSettings);
+  // 播放倍速：按钮开合独立悬浮层（0.5×–8×，面板在 overlay.html 里渲染）
+  updateRateUi();
+  els['pb-rate'].addEventListener('click', toggleRateOverlay);
   for (const id of ['pset-forward', 'pset-preview-delay']) {
     els[id].addEventListener('keydown', (event) => {
       if (event.key === 'Enter') savePlayerSettings();
@@ -6412,21 +6963,12 @@ async function init() {
     revealPlayerBar();
   });
   els['pb-seek'].addEventListener('input', () => { seeking = true; });
-  els['pb-seek'].addEventListener('change', async () => {
-    seeking = false;
+  els['pb-seek'].addEventListener('change', () => {
     if (!currentDurationMs) {
+      seeking = false;
       return;
     }
-    const positionMs = Math.round((Number(els['pb-seek'].value) / 1000) * currentDurationMs);
-    lastPositionMs = positionMs;
-    try {
-      await invoke('seek', { positionMs });
-    } catch (err) {
-      showToast(String(err));
-    }
-    // seek 丢弃旧句：清空本地累积的句子与复用轨道当前句（后端也会 on_seek）
-    resetSubtitleText(null);
-    renderSubtitleLines(null);
+    seekToMs(Math.round((Number(els['pb-seek'].value) / 1000) * currentDurationMs));
   });
 
   els['resume-continue'].addEventListener('click', () => {

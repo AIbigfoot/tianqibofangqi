@@ -453,6 +453,19 @@ pub struct OnlineDetail {
     pub external_code: Option<String>,
     pub frame_url: Option<String>,
     pub comments: Vec<ScrapedComment>,
+    /// 所属播放清单 / 系列名（详情页「清單」区块）。
+    pub series: Option<String>,
+    /// 清单地址，便于界面跳转到站点查看整个系列。
+    pub series_url: Option<String>,
+    /// 同系列的其他作品（不含当前条目）。
+    pub related: Vec<RelatedWork>,
+}
+
+/// 同系列作品：标题 + 详情页地址。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RelatedWork {
+    pub title: String,
+    pub url: String,
 }
 
 impl OnlineSiteProvider {
@@ -496,10 +509,15 @@ impl OnlineSiteProvider {
     /// **整体尽力而为**：拿不到列表页、单张下载失败、封面本就没有，一律不抛错——
     /// 封面缺失不该阻断导入与播放，前端会保留占位图。
     pub fn fetch_covers(&self, location: &str) -> usize {
-        let Ok(cards) = self.listing_cards(location) else {
-            return 0;
+        let cards = match self.listing_cards(location) {
+            Ok(cards) => cards,
+            Err(err) => {
+                eprintln!("[封面] 列表页解析失败 {location}：{}", err.reason());
+                return 0;
+            }
         };
         let mut fetched = 0;
+        let mut failed = 0usize;
         for card in cards {
             let Some(cover) = card.cover else {
                 continue;
@@ -510,7 +528,12 @@ impl OnlineSiteProvider {
             }
             if self.fetch_cover_image(&cover, &file_name) {
                 fetched += 1;
+            } else {
+                failed += 1;
             }
+        }
+        if failed > 0 {
+            eprintln!("[封面] {location} 有 {failed} 张封面下载失败（{fetched} 张成功）");
         }
         fetched
     }
@@ -922,16 +945,34 @@ impl MediaSourceProvider for OnlineSiteProvider {
             .ok_or_else(|| PortError::NotFound(format!("条目 {} 缺少详情页地址", item.id)))?;
 
         let target = self.streams.join(stream_file_name(detail));
-        let need_start = match self.downloads.state(&target) {
-            DownloadState::Running | DownloadState::Finished => false,
-            // 失败过：重试（`--continue` 接着下），让用户「重试」按钮有实际效果
-            DownloadState::Failed(_) => true,
-            DownloadState::Unknown => !target.is_file(),
+        let cached = match self.downloads.state(&target) {
+            // 正在下 / 已完成：直接播本地缓存（边下边播的原路径）
+            DownloadState::Running | DownloadState::Finished => true,
+            _ => target.is_file(),
         };
-        if need_start {
-            self.start_download(detail, &target)?;
+        if cached {
+            return Ok(PlayableRef {
+                location: target.to_string_lossy().into_owned(),
+                headers: Vec::new(),
+            });
         }
 
+        // 未缓存：先从详情页 HTML 里提取可直出的媒体地址。
+        //
+        // 站点把片源写在 `<script> const source = '…master.m3u8…'` 里时，yt-dlp 的
+        // generic 提取器不解析 JS 变量，会以 `Unsupported URL` 退出（日志一片空白）。
+        // 而 mpv 内置 ffmpeg，能直接播 HLS：拿到直链就交给它，省掉「先落盘再播」。
+        if let Ok(html) = self.fetch_page_html(detail) {
+            if let Some(media) = extract_media_url(&html) {
+                return Ok(PlayableRef {
+                    location: media,
+                    headers: media_headers(detail),
+                });
+            }
+        }
+
+        // 回退：原来的「后台 yt-dlp 边下边播」路径（失败过也重试，`--continue` 续传）
+        self.start_download(detail, &target)?;
         Ok(PlayableRef {
             location: target.to_string_lossy().into_owned(),
             headers: Vec::new(),
@@ -1285,8 +1326,7 @@ fn parse_progress_percent(line: &str) -> Option<f64> {
 /// 判定规则与列表页解析一致：只认结构稳定的标记（`id` / `property` / `class`），
 /// 拿不准就留空，宁可少字段也不要塞进错误内容。
 fn parse_detail(html: &str, detail_url: &str) -> OnlineDetail {
-    // 参数目前只用于调用方日志；标题为空时保留空串，交由组合根决定是否回退
-    let _ = detail_url;
+    // 参数用于从「清單」里排除当前条目自身
 
     let title = text_of_element(html, "id=\"shareBtn-title\"", "</h3")
         .map(|raw| clean_text(&raw))
@@ -1338,6 +1378,17 @@ fn parse_detail(html: &str, detail_url: &str) -> OnlineDetail {
     let tags = parse_tags(html);
     let external_code = bracket_code(&title);
 
+    let (series, series_url, related) = parse_playlist(html);
+    // 当前条目自身也在清单里，关联列表只保留其他作品
+    let current = video_id(detail_url);
+    let related: Vec<RelatedWork> = related
+        .into_iter()
+        .filter(|work| match (&current, video_id(&work.url)) {
+            (Some(current), Some(other)) => other != *current,
+            _ => true,
+        })
+        .collect();
+
     OnlineDetail {
         title,
         overview,
@@ -1349,7 +1400,76 @@ fn parse_detail(html: &str, detail_url: &str) -> OnlineDetail {
         external_code,
         frame_url,
         comments: Vec::new(),
+        series,
+        series_url,
+        related,
     }
+}
+
+/// 解析详情页右侧的「清單」（播放清单 / 系列）区块。
+///
+/// 站点把同系列作品放在 `#playlist-top-block`（清单名与地址）与
+/// `#playlist-scroll`（每张卡片都带 `data-href="...watch?v=NNN"`）里。
+/// 同一页面有桌面 / 移动两份相同区块，取第一份即可。
+/// 解析不到就整体留空：宁可没有关联，也不要错关联。
+fn parse_playlist(html: &str) -> (Option<String>, Option<String>, Vec<RelatedWork>) {
+    let Some(top) = html.find("id=\"playlist-top-block\"") else {
+        return (None, None, Vec::new());
+    };
+    // 清单名与清单地址都在滚动区之前
+    let head_end = find_from(html, top, "id=\"playlist-scroll\"")
+        .or_else(|| find_from(html, top, "id=\"playlist-footer\""))
+        .unwrap_or(html.len());
+    let head: String = html[top..head_end].chars().take(4000).collect();
+
+    let mut series = None;
+    let mut series_url = None;
+    for (href, raw) in anchors_in(&head) {
+        let href = decode_entities(&href);
+        if !href.contains("/playlist?list=") {
+            continue;
+        }
+        let text = clean_text(&raw);
+        if text.is_empty() {
+            continue;
+        }
+        series = Some(text);
+        series_url = Some(href);
+        break;
+    }
+
+    let scroll_end = find_from(html, head_end, "id=\"playlist-footer\"").unwrap_or(html.len());
+    let scroll: String = html[head_end..scroll_end.max(head_end)]
+        .chars()
+        .take(80_000)
+        .collect();
+
+    let mut related: Vec<RelatedWork> = Vec::new();
+    let mut cursor = 0usize;
+    while let Some(at) = find_from(&scroll, cursor, "data-href=\"") {
+        let value_start = at + "data-href=\"".len();
+        let Some(value_len) = scroll[value_start..].find('"') else {
+            break;
+        };
+        let href = decode_entities(&scroll[value_start..value_start + value_len]);
+        cursor = value_start + value_len;
+        if !href.contains("/watch?v=") {
+            continue;
+        }
+        // 标题取卡片内 `video-title` 之后的第一个锚点：卡片前面还有缩略图锚点，
+        // 它的文本是时长 / 播放量，不能当标题。
+        let window_end = find_from(&scroll, cursor, "data-href=\"").unwrap_or(scroll.len());
+        let window: String = scroll[cursor..window_end].chars().take(4000).collect();
+        let title = find_from(&window, 0, "video-title")
+            .and_then(|at| anchors_in(&window[at..]).into_iter().next())
+            .map(|(_, raw)| clean_text(&raw))
+            .unwrap_or_default();
+        if related.iter().any(|work| work.url == href) {
+            continue;
+        }
+        related.push(RelatedWork { title, url: href });
+    }
+    (series, series_url, related)
 }
 
 /// 解析评论 HTML（`/loadComment` 返回的 `comments` 字段）。
@@ -1640,6 +1760,63 @@ fn snippet(text: &str, limit: usize) -> String {
 /// 天然复用已下载的内容，而不是重下一份。
 fn stream_file_name(url: &str) -> String {
     format!("online-{:016x}.mp4", fnv1a_64(url))
+}
+
+/// 详情页里可直接播放的媒体地址：先 HLS（`.m3u8`），再直链视频（`.mp4`）。
+///
+/// 站点的播放器由 `<script>` 初始化（`const source = '…m3u8…'`），yt-dlp 的 generic
+/// 提取器不会解析 JS 变量，于是以 `Unsupported URL` 失败、什么也下载不到。
+/// 这里直接扫页面文本，把可交给播放内核的绝对地址捞出来。
+pub(crate) fn extract_media_url(html: &str) -> Option<String> {
+    [".m3u8", ".mp4"]
+        .iter()
+        .find_map(|needle| find_url_containing(html, needle))
+        .map(|url| decode_entities(&url))
+}
+
+/// 找到第一个「包含 `needle` 且形如完整 URL」的片段。
+fn find_url_containing(html: &str, needle: &str) -> Option<String> {
+    let mut cursor = 0usize;
+    while let Some(rel) = html[cursor..].find(needle) {
+        let at = cursor + rel;
+        cursor = at + needle.len();
+        // 向前回溯到最近的协议头；中间若夹着引号 / 空白 / 标签，说明不是同一个地址
+        let head = &html[..at];
+        let start = match (head.rfind("https://"), head.rfind("http://")) {
+            (Some(https), Some(http)) => https.max(http),
+            (Some(start), None) | (None, Some(start)) => start,
+            (None, None) => continue,
+        };
+        if head[start..]
+            .chars()
+            .any(|ch| matches!(ch, '"' | '\'' | '>' | '<') || ch.is_whitespace())
+        {
+            continue;
+        }
+        let tail = &html[at..];
+        let end = tail
+            .find(|ch: char| {
+                matches!(ch, '"' | '\'' | '>' | '<' | ')' | ']') || ch.is_whitespace()
+            })
+            .unwrap_or(tail.len());
+        return Some(html[start..at + end].to_owned());
+    }
+    None
+}
+
+/// 直链播放时的请求头：防盗链的 CDN 通常校验 Referer 与浏览器 UA。
+fn media_headers(detail: &str) -> Vec<(String, String)> {
+    let mut headers = vec![(
+        "User-Agent".to_owned(),
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 \
+         (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+            .to_owned(),
+    )];
+    let origin = url_origin(detail);
+    if !origin.is_empty() {
+        headers.push(("Referer".to_owned(), format!("{origin}/")));
+    }
+    headers
 }
 
 /// 封面文件名（含 `.jpg`），确定性命名。
@@ -2353,6 +2530,70 @@ mod tests {
             Some("https://cdn.test/image/thumbnail/408309h.jpg?secure=xyz")
         );
         assert!(detail.comments.is_empty(), "parse_detail 不负责评论");
+    }
+
+    #[test]
+    fn parse_detail_reads_series_and_related_works_from_the_playlist_block() {
+        const PLAYLIST_HTML: &str = r#"
+          <h3 id="shareBtn-title">作品 [X-1]</h3>
+          <div id="playlist-top-block" class="video-playlist-top">
+            <h4>
+              <span>清單</span>
+              <a href="https://site.test/playlist?list=755441&amp;sort=latest">系列 &amp; 名稱</a>
+            </h4>
+            <a href="https://site.test/user/367325">魔人</a>
+            <span>2 部影片</span>
+          </div>
+          <div id="playlist-scroll" class="playlist-scroll-node">
+            <div class="playlist-hover-wrap" data-href="https://site.test/watch?v=407596">
+              <a href="https://site.test/watch?v=407596">
+                <img src="a.jpg"><div class="duration">15:46</div>
+              </a>
+              <h4 class="video-title"><a href="https://site.test/watch?v=407596">第一話</a></h4>
+            </div>
+            <div class="playlist-hover-wrap clickable-row" data-href="https://site.test/watch?v=404987">
+              <a href="https://site.test/watch?v=404987">
+                <img src="b.jpg"><div class="duration">16:00</div>
+              </a>
+              <h4 class="video-title"><a href="https://site.test/watch?v=404987">第二話</a></h4>
+            </div>
+          </div>
+          <a id="playlist-footer" href="https://site.test/playlist?list=755441">查看全部</a>
+        "#;
+
+        let detail = parse_detail(PLAYLIST_HTML, "https://site.test/watch?v=407596");
+
+        assert_eq!(detail.series.as_deref(), Some("系列 & 名稱"));
+        assert_eq!(
+            detail.series_url.as_deref(),
+            Some("https://site.test/playlist?list=755441&sort=latest"),
+            "清单地址应解实体"
+        );
+        assert_eq!(detail.related.len(), 1, "当前条目自身不得出现在关联里");
+        assert_eq!(detail.related[0].title, "第二話", "标题不能取缩略图锚点的时长文本");
+        assert_eq!(detail.related[0].url, "https://site.test/watch?v=404987");
+    }
+
+    #[test]
+    fn extract_media_url_prefers_hls_and_decodes_entities() {
+        // 站点把片源写在脚本变量里，generic 提取器拿不到；这里必须能直接捞出地址
+        let html = r#"<video playsinline controls></video>
+<script>const source = 'https://cdn.example/a/master.m3u8?x=1&amp;y=2';</script>"#;
+        assert_eq!(
+            extract_media_url(html).as_deref(),
+            Some("https://cdn.example/a/master.m3u8?x=1&y=2"),
+            "应提取脚本里的 HLS 地址，并把 &amp; 解码成 &"
+        );
+    }
+
+    #[test]
+    fn extract_media_url_falls_back_to_direct_mp4() {
+        let html = r#"<link rel="preload" as="video" href="https://cdn.example/b/720.mp4?t=9" />"#;
+        assert_eq!(
+            extract_media_url(html).as_deref(),
+            Some("https://cdn.example/b/720.mp4?t=9"),
+            "没有 m3u8 时应退回 mp4 直链"
+        );
     }
 
     #[test]

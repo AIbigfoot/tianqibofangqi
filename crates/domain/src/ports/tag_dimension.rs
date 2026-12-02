@@ -88,10 +88,10 @@ impl TagDimensionDef {
     /// 检索组合逻辑作用于全部维度，因此检索代码无需改动（硬约束 C6）。
     pub fn builtin_defaults() -> Vec<TagDimensionDef> {
         use crate::tagging::{
-            DIM_ACTOR, DIM_CATEGORY, DIM_CUSTOM, DIM_DIRECTOR, DIM_DURATION, DIM_MAKER,
-            DIM_QUALITY, DIM_REGION, DIM_SERIES, DIM_SOURCE, DIM_SUBTITLE, DIM_WATCH, DIM_YEAR,
-            RULE_DURATION_BUCKET, RULE_RESOLUTION_TIER, RULE_SOURCE_SCOPE, RULE_SUBTITLE_STATE,
-            RULE_WATCH_STATE,
+            DIM_ACTOR, DIM_CATEGORY, DIM_CUSTOM, DIM_DIRECTOR, DIM_DOWNLOAD, DIM_DURATION,
+            DIM_MAKER, DIM_QUALITY, DIM_REGION, DIM_SERIES, DIM_SOURCE, DIM_SUBTITLE, DIM_WATCH,
+            DIM_YEAR, RULE_DOWNLOAD_STATE, RULE_DURATION_BUCKET, RULE_RESOLUTION_TIER,
+            RULE_SOURCE_SCOPE, RULE_SUBTITLE_STATE, RULE_WATCH_STATE,
         };
 
         vec![
@@ -111,6 +111,8 @@ impl TagDimensionDef {
             Self::builtin(DIM_MAKER, "片商", TagSource::Metadata, 12, None),
             Self::builtin(DIM_DIRECTOR, "导演", TagSource::Metadata, 13, None),
             Self::builtin(DIM_ACTOR, "演员", TagSource::Metadata, 14, None),
+            // 下载状态：在线源条目完整落盘后自动打上「已下载」
+            Self::builtin(DIM_DOWNLOAD, "下载状态", TagSource::Derived, 15, Some(RULE_DOWNLOAD_STATE)),
         ]
     }
 }
