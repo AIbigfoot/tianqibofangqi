@@ -348,6 +348,46 @@ fn read_tag(row: &Row<'_>) -> rusqlite::Result<TagRow> {
 pub struct ItemTagRepo;
 
 impl ItemTagRepo {
+    /// 某个维度取值挂到了哪些条目。维度与取值都是参数，不写死。
+    pub fn item_ids_named(conn: &Connection, dimension_id: &str, name: &str) -> Result<Vec<String>> {
+        let mut stmt = conn.prepare(
+            "SELECT it.item_id
+             FROM item_tag it
+             JOIN tag t ON t.id = it.tag_id
+             WHERE t.dimension_id = ?1 AND t.name = ?2",
+        )?;
+        let rows = stmt.query_map(params![dimension_id, name], |row| row.get(0))?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    /// 某个维度取值在各媒体源下的条目数（源 id, 条数）。
+    pub fn counts_named_by_source(
+        conn: &Connection,
+        dimension_id: &str,
+        name: &str,
+    ) -> Result<Vec<(String, u64)>> {
+        let mut stmt = conn.prepare(
+            "SELECT m.source_id, count(DISTINCT m.id)
+             FROM media_item m
+             JOIN item_tag it ON it.item_id = m.id
+             JOIN tag t ON t.id = it.tag_id
+             WHERE t.dimension_id = ?1 AND t.name = ?2
+             GROUP BY m.source_id",
+        )?;
+        let rows = stmt.query_map(params![dimension_id, name], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)? as u64))
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
     /// 挂上一个标签。`ON CONFLICT` 不覆盖已锁定行：用户显式选择优先。
     pub fn set(
         conn: &Connection,

@@ -196,6 +196,12 @@ struct SourceView {
     state: String,
     /// 该源当前入库的条目数（「库管理」据此展示清除的影响面）。
     item_count: u64,
+    /// 在线源里尚未「下载保存」、也不在下载中的条数。本地源为 0。
+    online_count: u64,
+    /// 已「下载保存」并打上「已下载」的条数。本地源为 0。
+    downloaded_count: u64,
+    /// 下载保存进行中（排队 / 下载中 / 暂停）的条数。本地源为 0。
+    downloading_count: u64,
     /// 最近一次扫描失败的原因（PRD FR-01 异常表）。无失败时为 `None`。
     last_error: Option<String>,
     /// 合并进来的附加目录（只登记，不移动文件）。
@@ -258,6 +264,8 @@ struct ItemView {
     missing: bool,
     /// 有真实封面可展示（在线站点源抓到的封面；本地源一律为 false，由前端生成占位图）。
     has_poster: bool,
+    /// 在线源条目的保存状态：`online` | `downloaded` | `downloading`。本地条目为 `None`。
+    download_state: Option<String>,
 }
 
 /// 元数据数据源设置回执（`javdb_settings` / `save_javdb_settings`）。
@@ -2270,22 +2278,84 @@ fn add_local_source(state: State<'_, AppState>, path: String) -> std::result::Re
         state: "idle".into(),
         // 刚登记的源还没扫描，条目数一定是 0（扫描完成后前端会重新拉清单）
         item_count: 0,
+        online_count: 0,
+        downloaded_count: 0,
+        downloading_count: 0,
         last_error: None,
         extra_roots: Vec::new(),
     })
 }
 
+/// 下载保存进行中的条目（排队 / 正在写 / 暂停）。完成与失败不算「下载中」。
+fn inflight_download_ids(state: &AppState) -> std::collections::BTreeSet<String> {
+    let Ok(map) = state.online_downloads.lock() else {
+        return std::collections::BTreeSet::new();
+    };
+    map.iter()
+        .filter(|(_, view)| {
+            view.state == "running" || view.state == "queued" || view.state == "paused"
+        })
+        .map(|(id, _)| id.clone())
+        .collect()
+}
+
+fn download_state_label(inflight: bool, downloaded: bool) -> String {
+    if inflight {
+        "downloading".to_string()
+    } else if downloaded {
+        "downloaded".to_string()
+    } else {
+        "online".to_string()
+    }
+}
+
 #[tauri::command]
 fn list_sources(state: State<'_, AppState>) -> std::result::Result<Vec<SourceView>, String> {
+    let inflight = inflight_download_ids(&state);
     let db = state
         .db
         .lock()
         .map_err(|_| "数据库锁不可用".to_string())?;
+    let downloaded_ids: std::collections::BTreeSet<String> =
+        ItemTagRepo::item_ids_named(db.conn(), DIM_DOWNLOAD, DOWNLOAD_DONE)
+            .map_err(|e| e.to_string())?
+            .into_iter()
+            .collect();
+    let downloaded_rows = ItemTagRepo::counts_named_by_source(db.conn(), DIM_DOWNLOAD, DOWNLOAD_DONE)
+        .map_err(|e| e.to_string())?;
+    let mut downloaded_by_source: std::collections::BTreeMap<String, u64> =
+        downloaded_rows.into_iter().collect();
+    let mut downloading_by_source: std::collections::BTreeMap<String, u64> =
+        std::collections::BTreeMap::new();
+    for id in &inflight {
+        if let Some(item) = MediaItemRepo::get(db.conn(), &ItemId(id.clone())).map_err(|e| e.to_string())? {
+            let source_key = item.source_id.as_str().to_string();
+            *downloading_by_source.entry(source_key.clone()).or_insert(0) += 1;
+            // 正在保存的条目只计入「下载中」，避免和「已下载」重复计数
+            if downloaded_ids.contains(id) {
+                if let Some(count) = downloaded_by_source.get_mut(&source_key) {
+                    *count = count.saturating_sub(1);
+                }
+            }
+        }
+    }
     let sources = MediaSourceRepo::list(db.conn()).map_err(|e| e.to_string())?;
     let mut out = Vec::with_capacity(sources.len());
     for s in sources {
         // 失败原因单独读取（不在 MediaSource 模型里）：只在「扫描失败」时才有意义
         let last_error = MediaSourceRepo::last_error(db.conn(), &s.id).map_err(|e| e.to_string())?;
+        let item_count = MediaItemRepo::count_by_source(db.conn(), &s.id).map_err(|e| e.to_string())?;
+        let online = s.kind == SourceKind::OnlineSite;
+        let downloaded_count = if online {
+            downloaded_by_source.get(s.id.as_str()).copied().unwrap_or(0)
+        } else {
+            0
+        };
+        let downloading_count = if online {
+            downloading_by_source.get(s.id.as_str()).copied().unwrap_or(0)
+        } else {
+            0
+        };
         out.push(SourceView {
             id: s.id.as_str().to_string(),
             name: s.name,
@@ -2297,13 +2367,122 @@ fn list_sources(state: State<'_, AppState>) -> std::result::Result<Vec<SourceVie
                 SourceState::ScanFailed => "scan_failed",
             }
             .into(),
-            item_count: MediaItemRepo::count_by_source(db.conn(), &s.id)
-                .map_err(|e| e.to_string())?,
+            item_count,
+            online_count: if online {
+                item_count
+                    .saturating_sub(downloaded_count)
+                    .saturating_sub(downloading_count)
+            } else {
+                0
+            },
+            downloaded_count,
+            downloading_count,
             last_error,
             extra_roots: SourceRootRepo::list(db.conn(), &s.id).map_err(|e| e.to_string())?,
         });
     }
     Ok(out)
+}
+
+/// 库管理里列出某个源的条目，并标出在线 / 已下载 / 下载中。
+///
+/// `filter`：`all` | `online` | `downloaded` | `downloading`。一次最多返回最近更新的 300 条。
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct SourceItemView {
+    id: String,
+    title: String,
+    /// `online` | `downloaded` | `downloading`。
+    download_state: String,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct SourceLibraryView {
+    total: u64,
+    truncated: bool,
+    items: Vec<SourceItemView>,
+}
+
+const SOURCE_LIBRARY_LIMIT: u32 = 300;
+
+#[tauri::command]
+fn list_source_items(
+    state: State<'_, AppState>,
+    source_id: String,
+    filter: Option<String>,
+) -> std::result::Result<SourceLibraryView, String> {
+    let filter = filter.unwrap_or_else(|| "all".to_string());
+    let inflight = inflight_download_ids(&state);
+    let scope = SourceId::from(source_id);
+    let db = state
+        .db
+        .lock()
+        .map_err(|_| "数据库锁不可用".to_string())?;
+    let total = MediaItemRepo::count_by_source(db.conn(), &scope).map_err(|e| e.to_string())?;
+    let downloaded: std::collections::BTreeSet<String> =
+        ItemTagRepo::item_ids_named(db.conn(), DIM_DOWNLOAD, DOWNLOAD_DONE)
+            .map_err(|e| e.to_string())?
+            .into_iter()
+            .collect();
+    let rows = match filter.as_str() {
+        "downloaded" => MediaItemRepo::recent_titles_by_tag(
+            db.conn(),
+            &scope,
+            DIM_DOWNLOAD,
+            DOWNLOAD_DONE,
+            true,
+            SOURCE_LIBRARY_LIMIT,
+        )
+        .map_err(|e| e.to_string())?
+        .into_iter()
+        .filter(|(id, _)| !inflight.contains(id))
+        .collect(),
+        "online" => MediaItemRepo::recent_titles_by_tag(
+            db.conn(),
+            &scope,
+            DIM_DOWNLOAD,
+            DOWNLOAD_DONE,
+            false,
+            SOURCE_LIBRARY_LIMIT,
+        )
+        .map_err(|e| e.to_string())?
+        .into_iter()
+        .filter(|(id, _)| !inflight.contains(id))
+        .collect(),
+        "downloading" => {
+            let mut rows = Vec::new();
+            for id in &inflight {
+                if let Some(item) =
+                    MediaItemRepo::get(db.conn(), &ItemId(id.clone())).map_err(|e| e.to_string())?
+                {
+                    if item.source_id == scope {
+                        rows.push((item.id.as_str().to_string(), item.title));
+                    }
+                }
+            }
+            rows
+        }
+        _ => MediaItemRepo::recent_titles(db.conn(), &scope, SOURCE_LIBRARY_LIMIT)
+            .map_err(|e| e.to_string())?,
+    };
+    let truncated = filter != "downloading" && rows.len() as u32 >= SOURCE_LIBRARY_LIMIT;
+    let items = rows
+        .into_iter()
+        .map(|(id, title)| {
+            let state_label = download_state_label(inflight.contains(&id), downloaded.contains(&id));
+            SourceItemView {
+                id,
+                title,
+                download_state: state_label,
+            }
+        })
+        .collect();
+    Ok(SourceLibraryView {
+        total,
+        truncated,
+        items,
+    })
 }
 
 /// 单个媒体源的元数据覆盖（库管理里「元数据」区展示）。
@@ -2667,19 +2846,33 @@ struct OnlineImportView {
     failed_pages: Vec<u32>,
 }
 
-/// 联网导入：把粘贴的列表页 URL 登记为在线站点源并扫描。
+/// 添加或刷新在线源：把列表页登记进片库，同步标题、封面与详情，不下载完整视频。
 ///
-/// 给出 `start_page` / `end_page` 时按页码自动翻页，连续导入这几页，全部条目
-/// 登记到**同一个源**（源 id 由去掉 `page` 参数的地址派生）；不给出时只导入地址
-/// 这一页，沿用原有行为。
+/// 给出 `start_page` / `end_page` 时按页码翻页，条目仍登记到**同一个源**
+/// （源 id 由去掉 `page` 参数的地址派生）；不给出时只读取地址这一页。
 ///
-/// 同一 URL 重复导入会命中同一源 id并幂等合并条目，
-/// 封面以「文件是否存在」判断是否重新抓取，不会重复下载。
+/// 同一 URL 再次调用会命中同一源 id 并幂等合并条目。观看进度、标签和已经
+/// 「下载保存」的文件都保留。封面按文件是否存在决定是否重抓。
 ///
-/// yt-dlp 缺失时**在开子进程之前**就返回可读提示，避免用户只看到晦涩的子进程错误。
+/// yt-dlp 缺失时**在开子进程之前**就返回可读提示。枚举列表页可能较久，
+/// 放到后台线程，避免窗口无响应。
 #[tauri::command]
-fn online_import(
-    state: State<'_, AppState>,
+async fn online_import(
+    app: AppHandle,
+    url: String,
+    start_page: Option<u32>,
+    end_page: Option<u32>,
+) -> std::result::Result<OnlineImportView, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        online_import_inner(&state, url, start_page, end_page)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+fn online_import_inner(
+    state: &AppState,
     url: String,
     start_page: Option<u32>,
     end_page: Option<u32>,
@@ -2787,7 +2980,7 @@ fn online_import(
         MediaSourceRepo::upsert(db.conn(), &restore).map_err(|e| e.to_string())?;
     }
     if succeeded == 0 {
-        return Err(first_error.unwrap_or_else(|| "导入失败".to_string()));
+        return Err(first_error.unwrap_or_else(|| "未能读取该列表页".to_string()));
     }
     state
         .store
@@ -3308,9 +3501,8 @@ fn download_dir_index(dir: &Path) -> Vec<(String, PathBuf)> {
 
 /// 联网下载完成的在线条目：直接返回下载目录里的成品文件。
 ///
-/// 在线源的 `open` 恒走「边下边播」缓存目录：即便用户已经下载了整部影片，
-/// 点开时仍会重新起一个流式下载，导致开头卡顿。这里优先播放硬盘上的成品文件，
-/// 与本地源的行为一致。
+/// 未「下载保存」的在线源走播放缓冲或直出地址，点播放不会变成已下载。
+/// 已经下载保存的条目优先播下载目录里的成品，避免再去拉一遍。
 ///
 /// 先用「已下载」标签快速判定，未下载的条目不去扫描下载目录（可能位于网络盘）。
 fn downloaded_play_ref(
@@ -3633,7 +3825,7 @@ fn start_online_download_inner(
     }
     let (item, src) = load_item(state, item_id)?;
     if src.kind != SourceKind::OnlineSite {
-        return Err("只有联网导入的条目支持下载视频".to_string());
+        return Err("只有在线源的条目可以下载保存".to_string());
     }
     let url = item
         .url
@@ -3698,7 +3890,7 @@ fn download_online_source_inner(
             .map_err(|e| e.to_string())?
             .ok_or_else(|| format!("媒体源不存在：{}", scope))?;
         if src.kind != SourceKind::OnlineSite {
-            return Err("只有联网导入的媒体源支持下载视频".to_string());
+            return Err("只有在线源可以下载保存".to_string());
         }
         MediaItemRepo::list(db.conn(), Some(&scope))
             .map_err(|e| e.to_string())?
@@ -3851,14 +4043,30 @@ fn search_items(
     )
     .map_err(|e| e.reason().to_string())?;
 
-    // 缺失标记一次取全量，避免逐条目回查数据库
-    let missing: std::collections::BTreeSet<String> = {
+    // 缺失标记、已下载标记和在线源一次取全量，避免海报墙逐条目回查数据库
+    let inflight = inflight_download_ids(&state);
+    let (missing, downloaded, online_sources): (
+        std::collections::BTreeSet<String>,
+        std::collections::BTreeSet<String>,
+        std::collections::BTreeSet<String>,
+    ) = {
         let db = state.db.lock().map_err(|_| "数据库锁不可用".to_string())?;
-        MediaItemRepo::missing_ids(db.conn())
+        let missing = MediaItemRepo::missing_ids(db.conn())
             .map_err(|e| e.to_string())?
             .into_iter()
             .map(|id| id.0)
-            .collect()
+            .collect();
+        let downloaded = ItemTagRepo::item_ids_named(db.conn(), DIM_DOWNLOAD, DOWNLOAD_DONE)
+            .map_err(|e| e.to_string())?
+            .into_iter()
+            .collect();
+        let online_sources = MediaSourceRepo::list(db.conn())
+            .map_err(|e| e.to_string())?
+            .into_iter()
+            .filter(|src| src.kind == SourceKind::OnlineSite)
+            .map(|src| src.id.as_str().to_string())
+            .collect();
+        (missing, downloaded, online_sources)
     };
 
     let mut out = Vec::with_capacity(hits.len());
@@ -3879,6 +4087,14 @@ fn search_items(
         // 「登记了封面」即视为有封面：在线条目的封面文件是**按需懒抓**的，导入时
         // 还不存在；界面据此调 `item_cover` 取图，取不到就保留占位图（不会破图）
         let has_poster = item.poster_id.is_some();
+        let download_state = if online_sources.contains(item.source_id.as_str()) {
+            Some(download_state_label(
+                inflight.contains(item.id.as_str()),
+                downloaded.contains(item.id.as_str()),
+            ))
+        } else {
+            None
+        };
         out.push(ItemView {
             id: item.id.as_str().to_string(),
             title: item.title,
@@ -3888,6 +4104,7 @@ fn search_items(
             watched: progress.watched,
             missing: missing.contains(item.id.as_str()),
             has_poster,
+            download_state,
         });
     }
     Ok(out)
@@ -6715,6 +6932,7 @@ fn main() {
             scan_source,
             cancel_scan,
             online_import,
+            list_source_items,
             item_cover,
             export_library,
             import_library,

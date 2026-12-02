@@ -929,15 +929,17 @@ impl MediaSourceProvider for OnlineSiteProvider {
         Ok(stat)
     }
 
-    /// 把条目映射到本地缓存文件并**立刻返回**（起下载是异步的）。
+    /// 为播放准备一个可交给 mpv 的地址，并立刻返回。
+    ///
+    /// 这里的 `streams/` 文件只是播放缓冲：点播放不会把条目标成「已下载」，
+    /// 也不会写入用户的下载目录。用户要留一份成品，走单独的「下载保存」。
     ///
     /// 三种情形：
-    /// 1. 同一文件已有下载在跑 → 直接复用，不重复起进程（重复点播放是常态）；
-    /// 2. 同一文件已有完整下载（`Finished` 或未登记但文件在）→ 直接复用缓存；
-    /// 3. 其余（未登记且文件不在 / 上次失败）→ 起一个分离下载，`--continue` 会接着
-    ///    已落盘的部分下。
+    /// 1. 同一缓冲已在写入或已经写完 → 直接复用，不重复起进程；
+    /// 2. 详情页里能抽出可直出的媒体地址 → 交给播放内核在线播；
+    /// 3. 其余 → 起一个分离的缓冲下载，`--continue` 接着已落盘的部分写。
     ///
-    /// 返回的 `headers` 恒为空：播放内核读的是本地文件，不需要防盗链请求头。
+    /// 返回的 `headers` 在读本地缓冲时为空；直出地址会带上详情页来源。
     fn open(&self, item: &MediaItem) -> Result<PlayableRef> {
         let detail = item
             .url
@@ -946,7 +948,7 @@ impl MediaSourceProvider for OnlineSiteProvider {
 
         let target = self.streams.join(stream_file_name(detail));
         let cached = match self.downloads.state(&target) {
-            // 正在下 / 已完成：直接播本地缓存（边下边播的原路径）
+            // 缓冲正在写或已经写完：直接播这份临时文件，不视为已下载保存
             DownloadState::Running | DownloadState::Finished => true,
             _ => target.is_file(),
         };
@@ -971,7 +973,7 @@ impl MediaSourceProvider for OnlineSiteProvider {
             }
         }
 
-        // 回退：原来的「后台 yt-dlp 边下边播」路径（失败过也重试，`--continue` 续传）
+        // 回退：后台把片子写入播放缓冲（失败过也重试，`--continue` 续传）。这不是下载保存。
         self.start_download(detail, &target)?;
         Ok(PlayableRef {
             location: target.to_string_lossy().into_owned(),
