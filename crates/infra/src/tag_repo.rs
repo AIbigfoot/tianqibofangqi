@@ -276,24 +276,58 @@ impl TagRepo {
 
     /// 某维度下的取值及使用频次，**按频次降序**（PRD FR-03 异常表：过多时按频次排序）。
     pub fn usage_by_dimension(conn: &Connection, dimension_id: &str) -> Result<Vec<TagUsage>> {
-        let mut stmt = conn.prepare(
-            "SELECT t.id, t.name, count(it.item_id)
-             FROM tag t
-             LEFT JOIN item_tag it ON it.tag_id = t.id
-             WHERE t.dimension_id = ?1
-             GROUP BY t.id, t.name
-             ORDER BY count(it.item_id) DESC, t.name",
-        )?;
-        let rows = stmt.query_map(params![dimension_id], |row| {
+        Self::usage_by_dimension_scoped(conn, dimension_id, None)
+    }
+
+    /// 与 [`Self::usage_by_dimension`] 相同，但只统计某个媒体源里的条目。
+    ///
+    /// `source_id` 为空时就是全库统计。维度仍是参数，不写死。
+    pub fn usage_by_dimension_scoped(
+        conn: &Connection,
+        dimension_id: &str,
+        source_id: Option<&str>,
+    ) -> Result<Vec<TagUsage>> {
+        let sql = match source_id {
+            Some(_) => {
+                "SELECT t.id, t.name, count(m.id)
+                 FROM tag t
+                 LEFT JOIN item_tag it ON it.tag_id = t.id
+                 LEFT JOIN media_item m ON m.id = it.item_id AND m.source_id = ?2
+                 WHERE t.dimension_id = ?1
+                 GROUP BY t.id, t.name
+                 ORDER BY count(m.id) DESC, t.name"
+            }
+            None => {
+                "SELECT t.id, t.name, count(it.item_id)
+                 FROM tag t
+                 LEFT JOIN item_tag it ON it.tag_id = t.id
+                 WHERE t.dimension_id = ?1
+                 GROUP BY t.id, t.name
+                 ORDER BY count(it.item_id) DESC, t.name"
+            }
+        };
+        let mut stmt = conn.prepare(sql)?;
+        let map_row = |row: &rusqlite::Row<'_>| -> rusqlite::Result<TagUsage> {
             Ok(TagUsage {
                 tag_id: row.get(0)?,
                 name: row.get(1)?,
                 count: row.get::<_, i64>(2)? as u64,
             })
-        })?;
+        };
         let mut out = Vec::new();
-        for row in rows {
-            out.push(row?);
+        match source_id {
+            Some(source_id) => {
+                let rows = stmt.query_map(params![dimension_id, source_id], map_row)?;
+                for row in rows {
+                    out.push(row?);
+                }
+            }
+            None => {
+                let rows = stmt.query_map(params![dimension_id], map_row)?;
+                for row in rows {
+                    out.push(row?);
+                }
+            }
         }
         Ok(out)
     }
