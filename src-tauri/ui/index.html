@@ -96,13 +96,19 @@
       <button id="exit-multi" class="btn">退出多屏</button>
     </div>
 
-    <main id="wall" class="wall">
-      <div id="empty" class="empty">
-        <div class="empty-title">还没有内容</div>
-        <div class="empty-sub">在上方点「添加目录」选择文件夹，确认后会自动扫描该目录入库。</div>
-      </div>
-      <div id="grid" class="grid"></div>
-    </main>
+    <div id="library" class="library">
+      <aside id="source-nav" class="source-nav" aria-label="按来源浏览">
+        <div class="source-nav-title">片库</div>
+        <div id="source-nav-list" class="source-nav-list"></div>
+      </aside>
+      <main id="wall" class="wall">
+        <div id="empty" class="empty">
+          <div class="empty-title">还没有内容</div>
+          <div class="empty-sub">在上方点「添加目录」选择文件夹，确认后会自动扫描该目录入库。</div>
+        </div>
+        <div id="grid" class="grid"></div>
+      </main>
+    </div>
 
     <!-- 多屏格位舞台：每格由原生画面窗口覆盖 .screen-area，格内控制条留在下方可交互 -->
     <div id="multi-stage" class="multi-stage hidden"></div>
@@ -525,8 +531,9 @@
         <div id="c-chips" class="c-chips"></div>
       </div>
 
-      <!-- 资源库屏：居中搜索框 + 筛选胶囊行 + 大幅海报网格 -->
+      <!-- 资源库屏：来源切换 + 居中搜索框 + 筛选胶囊行 + 大幅海报网格 -->
       <div id="c-screen-lib" class="c-screen hidden">
+        <div id="c-source-row" class="c-source-row" aria-label="按来源浏览"></div>
         <div class="c-lib-top">
           <input
             id="c-search"

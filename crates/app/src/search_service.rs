@@ -26,6 +26,8 @@ pub struct SearchQuery {
     pub filters: FilterSelection,
     /// 排序模式。
     pub sort: SortMode,
+    /// 只看某一个媒体源。`None` 表示全部来源。
+    pub source_id: Option<String>,
 }
 
 /// 某条目在检索结果中需要的进度事实。
@@ -112,6 +114,11 @@ impl SearchService {
         for item in store.items()? {
             if let Some(hit) = &text_hit {
                 if !hit.contains(&item.id.0) {
+                    continue;
+                }
+            }
+            if let Some(source_id) = query.source_id.as_deref().filter(|id| !id.is_empty()) {
+                if item.source_id.as_str() != source_id {
                     continue;
                 }
             }
@@ -304,6 +311,48 @@ mod tests {
 
         // it-a、it-b 命中（同维度 OR）；it-c 为「动作」但时长不匹配（跨维度 AND）
         assert_eq!(ids(&hits), vec!["it-b", "it-a"], "默认按最近添加（新→旧）排列");
+    }
+
+    #[test]
+    fn source_scope_keeps_text_and_tag_filters() {
+        use cinema_domain::model::SourceId;
+
+        let mut store = store();
+        store.items[2].source_id = SourceId::from("src-2");
+
+        let scoped = SearchService::search(
+            &store,
+            &SearchQuery {
+                source_id: Some("src-1".into()),
+                ..SearchQuery::default()
+            },
+        )
+        .expect("按源检索");
+        assert_eq!(ids(&scoped), vec!["it-b", "it-a"], "只留下该源的条目");
+
+        let mut filters = FilterSelection::new();
+        filters.insert(DIM_GENRE.into(), vec!["动作".into()]);
+        let filtered = SearchService::search(
+            &store,
+            &SearchQuery {
+                source_id: Some("src-1".into()),
+                filters,
+                ..SearchQuery::default()
+            },
+        )
+        .expect("源内标签");
+        assert_eq!(ids(&filtered), vec!["it-a"], "标签筛选留在当前源里");
+
+        let text = SearchService::search(
+            &store,
+            &SearchQuery {
+                text: "银翼".into(),
+                source_id: Some("src-2".into()),
+                ..SearchQuery::default()
+            },
+        )
+        .expect("源内搜索");
+        assert!(text.is_empty(), "别的源里的标题不能从当前源搜到");
     }
 
     #[test]

@@ -50,7 +50,7 @@ const els = {};
   'online-modal', 'online-url', 'online-import', 'online-cancel', 'online-result',
   'online-start-page', 'online-end-page',
   'searchbar', 'search-input', 'filter-toggle', 'tag-back', 'multi-toggle', 'sort-select', 'size-group', 'filter-bar', 'dims',
-  'wall', 'empty', 'grid', 'sources',
+  'library', 'source-nav', 'source-nav-list', 'wall', 'empty', 'grid', 'sources',
   'select-bar', 'select-count', 'select-all', 'select-enter', 'select-remove', 'select-cancel',
   'multi-bar', 'layout-bar', 'multi-count', 'limit-select', 'concurrent-audio', 'browse-btn', 'exit-multi', 'multi-stage',
   'multi-exit-modal', 'exit-keep', 'exit-stop', 'exit-cancel',
@@ -71,7 +71,7 @@ const els = {};
   'console', 'console-btn', 'c-top-stats', 'c-clock', 'c-search-btn', 'c-search', 'c-settings', 'c-to-classic',
   'c-screen-home', 'c-screen-lib', 'c-cover-row', 'c-chips', 'c-wide-row',
   'c-rec-row', 'c-rec-status', 'c-rec-refresh',
-  'c-chips-lib', 'c-grid', 'c-empty', 'c-amb-a', 'c-amb-b', 'c-focus-title',
+  'c-chips-lib', 'c-source-row', 'c-grid', 'c-empty', 'c-amb-a', 'c-amb-b', 'c-focus-title',
   'c-settings-panel', 'c-settings-close', 'c-preview-toggle', 'c-size-group', 'c-to-classic-2',
   // 顶栏（主机模式需整层隐藏）
   'topbar',
@@ -95,6 +95,8 @@ let lastFault = null;
 let dims = [];            // [{ id, label, selector, source, order, editable, lockable, tags: [{id,name,count}] }]
 let selected = {};        // dimensionId -> [取值名称]
 let searchText = '';
+/** 当前浏览的媒体源。`null` 表示「全部」。 */
+let browseSourceId = null;
 let sortTag = 'recent_added';
 let expandedDims = new Set(); // 已展开「更多标签」的维度
 let searchTimer = null;
@@ -271,7 +273,7 @@ function currentQuery() {
       filters[dimensionId] = values.slice();
     }
   }
-  return { text: searchText, filters, sort: sortTag };
+  return { text: searchText, filters, sort: sortTag, sourceId: browseSourceId };
 }
 
 function renderGrid() {
@@ -312,9 +314,15 @@ async function reloadFilters() {
       list.map(async (dim) => {
         let tags = [];
         try {
-          tags = await invoke('list_dimension_tags', { dimensionId: dim.id });
+          tags = await invoke('list_dimension_tags', {
+            dimensionId: dim.id,
+            sourceId: browseSourceId,
+          });
         } catch (err) {
           tags = [];
+        }
+        if (browseSourceId) {
+          tags = tags.filter((tag) => (tag.count || 0) > 0);
         }
         return { ...dim, tags };
       }),
@@ -523,9 +531,23 @@ function renderEmpty() {
   els.empty.replaceChildren();
 
   if (!hasQuery()) {
+    const source = currentBrowseSource();
+    if (source) {
+      els.empty.appendChild(el('div', 'empty-title', `「${source.name}」里还没有影片`));
+      els.empty.appendChild(
+        el('div', 'empty-sub', '这个来源还没有可浏览的标题。可以刷新该源，或查看全部影片。'),
+      );
+      const actions = el('div', 'empty-actions');
+      const all = el('button', 'btn primary', '查看全部');
+      all.type = 'button';
+      all.addEventListener('click', () => setBrowseSource(null));
+      actions.appendChild(all);
+      els.empty.appendChild(actions);
+      return;
+    }
     els.empty.appendChild(el('div', 'empty-title', '还没有内容'));
     els.empty.appendChild(
-      el('div', 'empty-sub', '在上方点「添加目录」选择文件夹，确认后会自动扫描该目录入库。'),
+      el('div', 'empty-sub', '在上方点「添加目录」选择文件夹，或点「添加源」把网站加入片库。'),
     );
     return;
   }
@@ -536,6 +558,10 @@ function renderEmpty() {
   );
   if (searchText.trim()) {
     els.empty.appendChild(el('div', 'empty-sub', `搜索词：${searchText.trim()}`));
+  }
+  const scoped = currentBrowseSource();
+  if (scoped) {
+    els.empty.appendChild(el('div', 'empty-sub', `当前来源：${scoped.name}`));
   }
 
   const entries = activeEntries();
@@ -4311,6 +4337,127 @@ async function onlineImport() {
   }
 }
 
+function currentBrowseSource() {
+  if (!browseSourceId) return null;
+  return knownSources.find((source) => source.id === browseSourceId) || null;
+}
+
+function sourceKindGroup(kind) {
+  if (kind === 'online_site') return 'online';
+  if (kind === 'local_folder' || kind === 'lan_path') return 'local';
+  return 'other';
+}
+
+function sourceKindText(kind) {
+  if (kind === 'online_site') return '在线';
+  if (kind === 'local_folder' || kind === 'lan_path') return '本地';
+  return '来源';
+}
+
+/** 同名来源附上路径末尾，避免两份目录或两个网站看起来一样。 */
+function sourceBrowseName(source) {
+  const twins = knownSources.filter((item) => item.name === source.name);
+  if (twins.length < 2) return source.name;
+  const trimmed = String(source.location || '').replace(/[\\/]+$/, '');
+  const parts = trimmed.split(/[\\/]/).filter(Boolean);
+  const tail = parts.slice(-2).join('/') || trimmed;
+  return tail ? `${source.name}（${tail}）` : source.name;
+}
+
+function updateSearchPlaceholder() {
+  const source = currentBrowseSource();
+  const text = source
+    ? `在「${source.name}」中搜索标题 / 简介 / 标签名`
+    : '搜索标题 / 简介 / 标签名';
+  els['search-input'].placeholder = text;
+  if (els['c-search']) els['c-search'].placeholder = text;
+}
+
+async function setBrowseSource(sourceId) {
+  const next = sourceId || null;
+  if (next === browseSourceId) return;
+  browseSourceId = next;
+  updateSearchPlaceholder();
+  renderSourceNav();
+  await reloadFilters();
+  await refresh();
+}
+
+function renderSourceNav() {
+  const list = els['source-nav-list'];
+  if (!list) return;
+  if (browseSourceId && !knownSources.some((source) => source.id === browseSourceId)) {
+    browseSourceId = null;
+    updateSearchPlaceholder();
+  }
+  list.replaceChildren();
+  const total = knownSources.reduce((sum, source) => sum + (source.itemCount || 0), 0);
+  list.appendChild(buildSourceNavItem(null, '全部', '全部影片', total, false));
+
+  const groups = [
+    ['local', '本地目录'],
+    ['online', '网站源'],
+    ['other', '其他来源'],
+  ];
+  for (const [id, label] of groups) {
+    const sources = knownSources.filter((source) => sourceKindGroup(source.kind) === id);
+    if (!sources.length) continue;
+    list.appendChild(el('div', 'source-group', label));
+    for (const source of sources) {
+      const failed = source.state === 'scan_failed';
+      const metaBits = [source.location];
+      if (failed) metaBits.push(source.lastError || '最近一次扫描失败');
+      if (source.kind === 'online_site') {
+        metaBits.push(`在线 ${source.onlineCount || 0} · 已下载 ${source.downloadedCount || 0}`);
+      }
+      list.appendChild(buildSourceNavItem(
+        source.id,
+        sourceBrowseName(source),
+        metaBits.filter(Boolean).join(' · '),
+        source.itemCount || 0,
+        failed,
+      ));
+    }
+  }
+  renderConsoleSourceRow();
+}
+
+function buildSourceNavItem(sourceId, name, meta, count, failed) {
+  const on = (sourceId || null) === (browseSourceId || null);
+  const button = el('button', 'source-item' + (on ? ' on' : '') + (failed ? ' failed' : ''));
+  button.type = 'button';
+  button.title = meta || name;
+  const top = el('span', 'source-item-top');
+  top.appendChild(el('span', 'source-item-name', name));
+  top.appendChild(el('span', 'source-item-count', String(count)));
+  button.appendChild(top);
+  if (meta) button.appendChild(el('span', 'source-item-meta', meta));
+  button.addEventListener('click', () => setBrowseSource(sourceId));
+  return button;
+}
+
+function renderConsoleSourceRow() {
+  const row = els['c-source-row'];
+  if (!row) return;
+  row.replaceChildren();
+  const all = el('button', 'chip' + (browseSourceId ? '' : ' on'), '全部');
+  all.type = 'button';
+  all.addEventListener('click', () => setBrowseSource(null));
+  row.appendChild(all);
+  for (const source of knownSources) {
+    const on = source.id === browseSourceId;
+    const chip = el(
+      'button',
+      'chip' + (on ? ' on' : ''),
+      `${sourceKindText(source.kind)} · ${sourceBrowseName(source)}`,
+    );
+    chip.type = 'button';
+    chip.title = source.location || source.name;
+    chip.addEventListener('click', () => setBrowseSource(source.id));
+    row.appendChild(chip);
+  }
+}
+
 async function refreshSources() {
   let sources = [];
   try {
@@ -4319,29 +4466,11 @@ async function refreshSources() {
     return;
   }
   knownSources = Array.isArray(sources) ? sources : [];
-  els.sources.replaceChildren();
-  if (!sources.length) {
-    els.sources.textContent = '尚未添加媒体源';
-    return;
-  }
-  for (const source of sources) {
-    const node = document.createElement('span');
-    const failed = source.state === 'scan_failed';
-    node.className = 'src' + (failed ? ' failed' : '');
-    // 扫描失败时按 PRD FR-01 要求提示原因（lastError 由后端 last_error 列给出）。
-    let suffix = '';
-    if (failed) {
-      suffix = source.lastError ? ` · 扫描失败（${source.lastError}）` : ' · 扫描失败';
-    }
-    const merged = source.extraRoots && source.extraRoots.length
-      ? ` · 合并 ${source.extraRoots.length} 个目录`
-      : '';
-    const saved = source.kind === 'online_site'
-      ? ` · 在线 ${source.onlineCount || 0} · 已下载 ${source.downloadedCount || 0}`
-      : '';
-    node.textContent = `${source.name}（${source.location}）${saved}${merged}${suffix}`;
-    els.sources.appendChild(node);
-  }
+  const missing = !!(browseSourceId && !knownSources.some((source) => source.id === browseSourceId));
+  if (missing) browseSourceId = null;
+  renderSourceNav();
+  updateSearchPlaceholder();
+  if (missing) await refresh();
 }
 
 async function refreshStats() {
@@ -5433,7 +5562,9 @@ function applyView() {
   els['console'].classList.toggle('hidden', !consoleMode);
   els.topbar.classList.toggle('hidden', consoleMode);
   els.searchbar.classList.toggle('hidden', stageOn || consoleMode);
+  els.library.classList.toggle('hidden', stageOn || consoleMode);
   els.wall.classList.toggle('hidden', stageOn || consoleMode);
+  els['source-nav'].classList.toggle('hidden', stageOn || consoleMode);
   els['multi-stage'].classList.toggle('hidden', !stageOn);
   els['multi-bar'].classList.toggle('hidden', !inMulti || consoleMode);
   els['multi-toggle'].classList.toggle('hidden', inMulti);
@@ -6457,12 +6588,12 @@ async function setPreviewEnabled(enabled) {
   showToast(enabled ? '已开启悬停预览' : '已关闭悬停预览');
 }
 
-/** 主机模式的全库数据：文本为空、无筛选、按最近观看排序。 */
+/** 主机首页：按当前来源取最近观看。来源为「全部」时就是全库。 */
 async function loadConsoleData() {
   let list = [];
   try {
     list = await invoke('search_items', {
-      query: { text: '', filters: {}, sort: 'last_watched' },
+      query: { text: '', filters: {}, sort: 'last_watched', sourceId: browseSourceId },
     });
   } catch (err) {
     list = [];
@@ -6473,11 +6604,13 @@ async function loadConsoleData() {
 
 function renderConsoleTopStats() {
   const total = consoleData.length;
+  const scope = currentBrowseSource();
+  const scopeText = scope ? `来源 ${scope.name} · ` : '';
   if (libraryStats) {
     els['c-top-stats'].textContent =
-      `条目 ${total} · 源 ${libraryStats.sources} · 解码器 ${libraryStats.decoderReady ? '就绪' : '不可用'}`;
+      `${scopeText}条目 ${total} · 源 ${libraryStats.sources} · 解码器 ${libraryStats.decoderReady ? '就绪' : '不可用'}`;
   } else {
-    els['c-top-stats'].textContent = `条目 ${total}`;
+    els['c-top-stats'].textContent = `${scopeText}条目 ${total}`;
   }
 }
 
@@ -6851,9 +6984,21 @@ function renderConsoleEmpty(home) {
   box.replaceChildren();
 
   if (home && !consoleData.length) {
+    const scopedHome = currentBrowseSource();
+    if (scopedHome) {
+      box.appendChild(el('div', 'empty-title', `「${scopedHome.name}」里还没有影片`));
+      box.appendChild(el('div', 'empty-sub', '可以回到全部，查看其它来源的影片。'));
+      const actions = el('div', 'empty-actions');
+      const all = el('button', 'btn primary', '查看全部');
+      all.type = 'button';
+      all.addEventListener('click', () => setBrowseSource(null));
+      actions.appendChild(all);
+      box.appendChild(actions);
+      return;
+    }
     box.appendChild(el('div', 'empty-title', '还没有内容'));
     box.appendChild(
-      el('div', 'empty-sub', '主机模式只提供浏览与播放；请回到经典界面点「添加目录」选择文件夹。'),
+      el('div', 'empty-sub', '主机模式只提供浏览与播放；请回到经典界面点「添加目录」或「添加源」。'),
     );
     const actions = el('div', 'empty-actions');
     const back = el('button', 'btn primary', '回到经典界面');
@@ -6864,10 +7009,26 @@ function renderConsoleEmpty(home) {
     return;
   }
 
+  const scoped = currentBrowseSource();
+  if (!home && scoped && !hasQuery()) {
+    box.appendChild(el('div', 'empty-title', `「${scoped.name}」里还没有影片`));
+    box.appendChild(el('div', 'empty-sub', '可以回到全部，查看其它来源的影片。'));
+    const actions = el('div', 'empty-actions');
+    const all = el('button', 'btn primary', '查看全部');
+    all.type = 'button';
+    all.addEventListener('click', () => setBrowseSource(null));
+    actions.appendChild(all);
+    box.appendChild(actions);
+    return;
+  }
+
   box.appendChild(el('div', 'empty-title', '没有符合条件的影片'));
   box.appendChild(
     el('div', 'empty-sub', '同维度内多选为「或」，跨维度之间为「与」；此处不会自动放宽条件。'),
   );
+  if (scoped) {
+    box.appendChild(el('div', 'empty-sub', `当前来源：${scoped.name}`));
+  }
 
   const entries = activeEntries();
   if (entries.length) {
