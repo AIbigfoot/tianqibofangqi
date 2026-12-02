@@ -161,6 +161,8 @@
         els.toggle.title = state.paused ? '播放' : '暂停';
         els.rate.textContent = state.rate || '1×';
         els.rate.classList.toggle('on', !!state.rateOpen);
+        els.settings.classList.toggle('on', !!state.settingsOpen);
+        els.subtitle.classList.toggle('on', !!state.subtitleOpen);
         els.sublive.classList.toggle('hidden', !state.sublive);
         if (!dragging) {
           const duration = state.durationMs || 0;

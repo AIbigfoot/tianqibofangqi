@@ -1,0 +1,463 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <title>播放面板</title>
+    <style>
+      /* 独立透明窗口：只给面板本身上色，四周透出底下的视频 */
+      html,
+      body {
+        margin: 0;
+        padding: 0;
+        background: transparent;
+        overflow: hidden;
+        font-family: "Microsoft YaHei", "PingFang SC", system-ui, sans-serif;
+        color: #e8edf5;
+      }
+      .sheet {
+        box-sizing: border-box;
+        width: 100%;
+        padding: 14px 16px;
+        border: 1px solid rgba(255, 255, 255, 0.14);
+        border-radius: 12px;
+        background: rgba(14, 18, 27, 0.78);
+        box-shadow: 0 16px 40px rgba(0, 0, 0, 0.55);
+      }
+      .sheet.hidden { display: none; }
+      .head {
+        display: flex;
+        align-items: center;
+        gap: 8px;
+        margin-bottom: 10px;
+      }
+      .title { font-size: 14px; font-weight: 700; }
+      .state {
+        margin-left: auto;
+        font-size: 11.5px;
+        color: #8a94a6;
+      }
+      .close {
+        width: 22px;
+        height: 22px;
+        border: none;
+        border-radius: 6px;
+        background: transparent;
+        color: #97a3b6;
+        font-size: 16px;
+        line-height: 1;
+        cursor: pointer;
+      }
+      .close:hover { background: rgba(255, 255, 255, 0.1); color: #fff; }
+      .row {
+        display: flex;
+        align-items: center;
+        gap: 8px;
+        padding: 6px 0;
+        font-size: 12.5px;
+        color: #a9b3c4;
+      }
+      .label { flex: none; width: 64px; }
+      .input {
+        width: 72px;
+        height: 30px;
+        padding: 0 8px;
+        border: 1px solid rgba(255, 255, 255, 0.14);
+        border-radius: 8px;
+        background: rgba(10, 13, 19, 0.55);
+        color: #e8edf5;
+        font-family: ui-monospace, Consolas, monospace;
+        font-size: 12.5px;
+      }
+      .input:focus { outline: none; border-color: #4a90d9; }
+      .grow { flex: 1; min-width: 0; width: auto; }
+      .unit { font-size: 11.5px; color: #8a94a6; }
+      .check { gap: 8px; cursor: pointer; user-select: none; }
+      .check input { accent-color: #4a90d9; }
+      .actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 10px; }
+      .note { margin-top: 8px; font-size: 11px; line-height: 1.5; color: #8a94a6; }
+      .btn {
+        height: 32px;
+        padding: 0 14px;
+        border: 1px solid rgba(255, 255, 255, 0.14);
+        border-radius: 8px;
+        background: rgba(255, 255, 255, 0.06);
+        color: #e8edf5;
+        font-size: 12.5px;
+        cursor: pointer;
+      }
+      .btn:hover { border-color: #4a90d9; }
+      .btn.primary {
+        border-color: transparent;
+        background: #4a90d9;
+        color: #fff;
+      }
+      .btn:disabled { opacity: 0.5; cursor: default; }
+      .sub-title { margin: 8px 0 6px; font-size: 12px; color: #8a94a6; }
+      .search { display: flex; gap: 8px; }
+      .status { font-size: 11.5px; color: #a9b3c4; }
+      .status.hidden, .list.hidden, .tracks.hidden, .notices.hidden { display: none; }
+      .list, .tracks, .notices { display: flex; flex-direction: column; gap: 6px; }
+      .list { max-height: 230px; overflow-y: auto; }
+      .item, .track, .engine {
+        display: flex;
+        align-items: center;
+        gap: 8px;
+        width: 100%;
+        padding: 8px 10px;
+        border: 1px solid rgba(255, 255, 255, 0.12);
+        border-radius: 8px;
+        background: rgba(10, 13, 19, 0.45);
+        color: #c3cad6;
+        font-size: 12px;
+        text-align: left;
+        cursor: pointer;
+      }
+      .item:hover, .engine:hover { border-color: #4a90d9; color: #fff; }
+      .item:disabled { opacity: 0.5; cursor: default; }
+      .name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+      .tag {
+        flex: none;
+        padding: 1px 6px;
+        border-radius: 999px;
+        background: rgba(74, 144, 217, 0.22);
+        color: #cfe3fa;
+        font-size: 10.5px;
+      }
+      .meta { flex: none; font-size: 10.5px; color: #8a94a6; }
+      .track.on, .engine.on {
+        border-color: rgba(74, 144, 217, 0.7);
+        background: rgba(74, 144, 217, 0.28);
+        color: #fff;
+      }
+      .engine { flex-direction: column; align-items: flex-start; gap: 2px; }
+      .engine .desc { font-size: 11px; color: #8a94a6; }
+      .warn {
+        padding: 6px 9px;
+        border: 1px solid rgba(224, 169, 75, 0.35);
+        border-radius: 8px;
+        background: rgba(224, 169, 75, 0.16);
+        color: #f0d8a6;
+        font-size: 11.5px;
+        line-height: 1.5;
+      }
+      h3 { margin: 0 0 8px; font-size: 15px; }
+      p { margin: 0 0 8px; font-size: 12.5px; line-height: 1.55; color: #a9b3c4; }
+    </style>
+  </head>
+  <body>
+    <div id="settings" class="sheet hidden">
+      <div class="head">
+        <span class="title">播放器设置</span>
+        <button class="close" type="button" data-close title="收起">×</button>
+      </div>
+      <label class="row">
+        <span class="label">快进时长</span>
+        <input id="forward" class="input" type="number" min="1" max="600" step="1" />
+        <span class="unit">秒（→ 键）</span>
+      </label>
+      <label class="row">
+        <span class="label">预览停留</span>
+        <input id="delay" class="input" type="number" min="1" max="60" step="1" />
+        <span class="unit">秒</span>
+      </label>
+      <label class="row check">
+        <input id="sound" type="checkbox" />
+        <span>预览播放声音</span>
+      </label>
+      <div class="actions">
+        <button id="save" class="btn primary" type="button">保存</button>
+      </div>
+      <div class="note">设置保存在本机，经典模式与主机模式同时生效</div>
+    </div>
+
+    <div id="subtitle" class="sheet hidden">
+      <div class="head">
+        <span class="title">字幕</span>
+        <span id="sub-state" class="state">未挂载字幕</span>
+        <button class="close" type="button" data-close title="收起">×</button>
+      </div>
+      <div id="sub-notices" class="notices hidden"></div>
+      <div id="sub-tracks" class="tracks hidden"></div>
+      <div class="sub-title">在线字幕</div>
+      <div class="search">
+        <input id="query" class="input grow" type="text" placeholder="番号或片名，留空自动识别" />
+        <button id="search" class="btn primary" type="button">搜索</button>
+      </div>
+      <div id="sub-status" class="status hidden"></div>
+      <div id="sub-list" class="list hidden"></div>
+      <div class="note">字幕来源：迅雷影音字幕库，点选后立即挂载</div>
+    </div>
+
+    <div id="privacy" class="sheet hidden">
+      <div class="head">
+        <span class="title">开启实时字幕</span>
+        <button class="close" type="button" data-close title="收起">×</button>
+      </div>
+      <p>实时字幕会在播放时识别音频。开启前请确认音频是否会离开本机：</p>
+      <div id="privacy-note" class="warn"></div>
+      <div id="engines"></div>
+      <p>选择本地引擎即为「仅本地模式」：识别完全离线，音频不会离开本机。</p>
+      <div class="actions">
+        <button id="privacy-cancel" class="btn" type="button">取消</button>
+        <button id="privacy-ok" class="btn primary" type="button">确认开启</button>
+      </div>
+    </div>
+
+    <div id="failure" class="sheet hidden">
+      <div class="head">
+        <span class="title">实时字幕生成失败</span>
+        <button class="close" type="button" data-close title="收起">×</button>
+      </div>
+      <p id="failure-desc"></p>
+      <p>播放与界面不受影响，可继续观看。</p>
+      <div class="actions">
+        <button id="fail-external" class="btn primary" type="button">加载外挂字幕</button>
+        <button id="fail-dictation" class="btn" type="button">仅做原文听写</button>
+        <button id="fail-close" class="btn" type="button">关闭实时字幕</button>
+      </div>
+    </div>
+
+    <div id="external" class="sheet hidden">
+      <div class="head">
+        <span class="title">加载外挂字幕</span>
+        <button class="close" type="button" data-close title="收起">×</button>
+      </div>
+      <p>请输入字幕文件的绝对路径（.srt）。</p>
+      <input id="ext-path" class="input grow" type="text" spellcheck="false" placeholder="例如 D:\Movies\影片名.srt" style="width:100%;margin-bottom:8px" />
+      <div class="actions">
+        <button id="ext-cancel" class="btn" type="button">取消</button>
+        <button id="ext-ok" class="btn primary" type="button">加载</button>
+      </div>
+    </div>
+
+    <script>
+      const { invoke } = window.__TAURI__.core;
+      const { listen, emit } = window.__TAURI__.event;
+
+      const WIDTH = { settings: 340, subtitle: 380, privacy: 440, failure: 440, external: 420 };
+      const sheets = {
+        settings: document.getElementById('settings'),
+        subtitle: document.getElementById('subtitle'),
+        privacy: document.getElementById('privacy'),
+        failure: document.getElementById('failure'),
+        external: document.getElementById('external'),
+      };
+      let kind = null;
+      let pickedEngine = null;
+
+      function send(action, extra) {
+        emit('float-panel-action', Object.assign({ action }, extra || {})).catch(() => {});
+      }
+
+      function show(next) {
+        kind = next;
+        for (const key of Object.keys(sheets)) {
+          sheets[key].classList.toggle('hidden', key !== next);
+        }
+      }
+
+      function fit() {
+        const sheet = kind && sheets[kind];
+        if (!sheet) return;
+        const height = Math.max(120, Math.ceil(sheet.offsetHeight));
+        const width = WIDTH[kind] || 360;
+        invoke('place_float_panel', { width, height }).catch(() => {});
+      }
+
+      function renderSettings(data) {
+        const active = document.activeElement;
+        if (active && (active.id === 'forward' || active.id === 'delay' || active.id === 'sound')) return;
+        const s = (data && data.settings) || {};
+        document.getElementById('forward').value = s.forward != null ? String(s.forward) : '';
+        document.getElementById('delay').value = s.delay != null ? String(s.delay) : '';
+        document.getElementById('sound').checked = !!s.sound;
+      }
+
+      function renderSubtitle(data) {
+        const sub = (data && data.subtitle) || {};
+        document.getElementById('sub-state').textContent = sub.stateText || '未挂载字幕';
+        const notices = document.getElementById('sub-notices');
+        notices.replaceChildren();
+        const noteList = Array.isArray(sub.notices) ? sub.notices : [];
+        notices.classList.toggle('hidden', !noteList.length);
+        for (const text of noteList) {
+          const row = document.createElement('div');
+          row.className = 'warn';
+          row.textContent = text;
+          notices.appendChild(row);
+        }
+        const tracks = document.getElementById('sub-tracks');
+        tracks.replaceChildren();
+        const trackList = Array.isArray(sub.tracks) ? sub.tracks : [];
+        tracks.classList.toggle('hidden', !trackList.length);
+        if (trackList.length) {
+          const title = document.createElement('div');
+          title.className = 'sub-title';
+          title.textContent = '字幕轨道';
+          tracks.appendChild(title);
+          for (const track of trackList) {
+            const row = document.createElement('div');
+            row.className = 'track' + (track.active ? ' on' : '');
+            const name = document.createElement('span');
+            name.className = 'name';
+            name.textContent = track.kind || '字幕';
+            row.appendChild(name);
+            if (track.lang) {
+              const lang = document.createElement('span');
+              lang.className = 'tag';
+              lang.textContent = track.lang;
+              row.appendChild(lang);
+            }
+            if (typeof track.cueCount === 'number') {
+              const count = document.createElement('span');
+              count.className = 'meta';
+              count.textContent = `${track.cueCount} 句`;
+              row.appendChild(count);
+            }
+            tracks.appendChild(row);
+          }
+        }
+        const status = document.getElementById('sub-status');
+        status.textContent = sub.status || '';
+        status.classList.toggle('hidden', !sub.status);
+        const list = document.getElementById('sub-list');
+        list.replaceChildren();
+        const results = Array.isArray(sub.results) ? sub.results : [];
+        list.classList.toggle('hidden', !results.length);
+        for (const item of results) {
+          const btn = document.createElement('button');
+          btn.type = 'button';
+          btn.className = 'item';
+          btn.title = `${item.name || '字幕'}（${item.source || '迅雷字幕库'}）`;
+          const name = document.createElement('span');
+          name.className = 'name';
+          name.textContent = item.name || '字幕';
+          const lang = document.createElement('span');
+          lang.className = 'tag';
+          lang.textContent = item.lang || '未标注';
+          const meta = document.createElement('span');
+          meta.className = 'meta';
+          meta.textContent = `${String(item.ext || '').toUpperCase()} · ${item.source || ''}`;
+          btn.appendChild(name);
+          btn.appendChild(lang);
+          btn.appendChild(meta);
+          btn.addEventListener('click', () => {
+            btn.disabled = true;
+            send('subtitle-load', {
+              name: item.name,
+              url: item.url,
+              lang: item.lang,
+              source: item.source,
+            });
+          });
+          list.appendChild(btn);
+        }
+      }
+
+      function renderPrivacy(data) {
+        const privacy = (data && data.privacy) || {};
+        document.getElementById('privacy-note').textContent = privacy.note || '';
+        const host = document.getElementById('engines');
+        host.replaceChildren();
+        pickedEngine = null;
+        const engines = Array.isArray(privacy.engines) ? privacy.engines : [];
+        for (const engine of engines) {
+          const btn = document.createElement('button');
+          btn.type = 'button';
+          btn.className = 'engine' + (engine.selected ? ' on' : '');
+          const usable = engine.locality !== 'remote' || engine.authorized;
+          btn.disabled = !usable;
+          const name = document.createElement('span');
+          name.className = 'name';
+          name.textContent = `${engine.locality === 'remote' ? '远端引擎' : '本地引擎'} · ${engine.id}`;
+          const desc = document.createElement('span');
+          desc.className = 'desc';
+          desc.textContent = engine.locality === 'remote'
+            ? (engine.authorized ? '音频会上传到远端服务' : '未授权，无法使用')
+            : '完全离线，音频不会离开本机';
+          btn.appendChild(name);
+          btn.appendChild(desc);
+          if (engine.selected) pickedEngine = engine;
+          btn.addEventListener('click', () => {
+            pickedEngine = engine;
+            for (const other of host.querySelectorAll('.engine')) other.classList.remove('on');
+            btn.classList.add('on');
+          });
+          host.appendChild(btn);
+        }
+        if (!pickedEngine) {
+          pickedEngine = engines.find((e) => e.selected) || engines.find((e) => e.locality !== 'remote' || e.authorized) || null;
+        }
+      }
+
+      function render(data) {
+        const next = data && data.kind;
+        if (!next || !sheets[next]) return;
+        show(next);
+        if (next === 'settings') renderSettings(data);
+        else if (next === 'subtitle') renderSubtitle(data);
+        else if (next === 'privacy') renderPrivacy(data);
+        else if (next === 'failure') {
+          document.getElementById('failure-desc').textContent = (data.failure && data.failure.reason) || '实时字幕生成失败。';
+        }
+        requestAnimationFrame(fit);
+      }
+
+      function saveSettings() {
+        send('settings-save', {
+          forward: Number(document.getElementById('forward').value),
+          delay: Number(document.getElementById('delay').value),
+          sound: document.getElementById('sound').checked,
+        });
+      }
+
+      document.getElementById('save').addEventListener('click', saveSettings);
+      for (const id of ['forward', 'delay']) {
+        document.getElementById(id).addEventListener('keydown', (event) => {
+          if (event.key === 'Enter') saveSettings();
+        });
+      }
+      document.getElementById('search').addEventListener('click', () => {
+        send('subtitle-search', { query: document.getElementById('query').value });
+      });
+      document.getElementById('query').addEventListener('keydown', (event) => {
+        if (event.key === 'Enter') send('subtitle-search', { query: document.getElementById('query').value });
+      });
+      document.getElementById('privacy-ok').addEventListener('click', () => {
+        send('privacy-confirm', {
+          engineId: pickedEngine && pickedEngine.id,
+          locality: (pickedEngine && pickedEngine.locality) || 'local',
+        });
+      });
+      document.getElementById('privacy-cancel').addEventListener('click', () => send('privacy-cancel'));
+      document.getElementById('fail-external').addEventListener('click', () => send('failure-external'));
+      document.getElementById('fail-dictation').addEventListener('click', () => send('failure-dictation'));
+      document.getElementById('fail-close').addEventListener('click', () => send('failure-close'));
+      document.getElementById('ext-ok').addEventListener('click', () => {
+        send('external-confirm', { path: document.getElementById('ext-path').value });
+      });
+      document.getElementById('ext-cancel').addEventListener('click', () => send('external-cancel'));
+      document.getElementById('ext-path').addEventListener('keydown', (event) => {
+        if (event.key === 'Enter') send('external-confirm', { path: document.getElementById('ext-path').value });
+      });
+      for (const btn of document.querySelectorAll('[data-close]')) {
+        btn.addEventListener('click', () => send('close'));
+      }
+      document.addEventListener('keydown', (event) => {
+        if (event.key === 'Escape') send('close');
+      });
+
+      // 指针停在面板上时，主页面不要把控制条收起来
+      let lastAwake = 0;
+      document.addEventListener('mousemove', () => {
+        const now = Date.now();
+        if (now - lastAwake < 400) return;
+        lastAwake = now;
+        send('awake');
+      });
+
+      listen('float-panel-state', (event) => render(event && event.payload));
+      send('ready');
+    </script>
+  </body>
+</html>

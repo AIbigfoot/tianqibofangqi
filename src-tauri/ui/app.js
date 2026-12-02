@@ -1300,6 +1300,11 @@ function readBoolPref(key, fallback) {
 let forwardSeconds = readNumberPref(FORWARD_KEY, 10, 1, 600);
 let previewDelaySeconds = readNumberPref(PREVIEW_DELAY_KEY, 5, 1, 60);
 let previewSoundOn = readBoolPref(PREVIEW_SOUND_KEY, false);
+/** 正在显示的播放悬浮面板：settings / subtitle / privacy / failure / external。空表示已收起。 */
+let floatPanelKind = null;
+/** 在线字幕最近一次搜索结果，推给悬浮面板渲染。 */
+let onlineResults = [];
+let onlineStatusText = '';
 
 function previewDelayMs() {
   return previewDelaySeconds * 1000;
@@ -1338,16 +1343,169 @@ function savePlayerSettings() {
 
 function openPlayerSettings() {
   fillPlayerSettings();
-  closeRateOverlay();
-  revealPlayerBar();
-  els['player-settings'].classList.remove('hidden');
-  syncPlayerPanels();
+  openFloatPanel('settings');
 }
 
 function closePlayerSettings() {
-  if (els['player-settings'].classList.contains('hidden')) return;
   els['player-settings'].classList.add('hidden');
+  if (floatPanelKind === 'settings') closeFloatPanel();
+}
+
+/**
+ * 设置 / 字幕面板走和倍速一样的透明悬浮窗：画面保持铺满，面板浮在画面上。
+ * 页面里的同名节点只留给原有逻辑读写，不再显示，因此也不会把画面向上挤出黑边。
+ */
+function privacyNoteText() {
+  const ctx = subCtx();
+  const remote = ctx.engineLocality === 'remote';
+  const noRemoteAuth = !(ctx.info && ctx.info.remoteAuthorized);
+  let text = remote
+    ? '音频会离开本机：所选远端引擎会把音频上传到远端服务。'
+    : '仅本地模式：本地识别完全离线，音频不会离开本机。';
+  if (noRemoteAuth) text += '远端引擎未授权，本次仅本地模式。';
+  return text;
+}
+
+function floatPayload() {
+  const ctx = subCtx(subTarget);
+  const track = ctx.tracks.find((t) => t.id === ctx.reuseTrackId) || null;
+  const notes = [];
+  if (ctx.info && ctx.info.failure) notes.push(`失败原因：${ctx.info.failure}`);
+  if (ctx.degradedNotice) notes.push(ctx.degradedNotice);
+  return {
+    kind: floatPanelKind,
+    settings: {
+      forward: forwardSeconds,
+      delay: previewDelaySeconds,
+      sound: previewSoundOn,
+    },
+    subtitle: {
+      stateText: track
+        ? `${SUB_KIND_TEXT[track.kind] || '字幕'} · ${typeof track.cueCount === 'number' ? track.cueCount : 0} 句`
+        : '未挂载字幕',
+      notices: notes,
+      tracks: ctx.tracks.map((item) => ({
+        kind: SUB_KIND_TEXT[item.kind] || '字幕',
+        lang: item.lang || '',
+        cueCount: item.cueCount,
+        active: item.id === ctx.reuseTrackId && !liveOn(subTarget),
+      })),
+      status: onlineStatusText,
+      results: onlineResults,
+    },
+    privacy: {
+      note: privacyNoteText(),
+      engines: ((ctx.info && ctx.info.engines) || []).map((engine) => ({
+        id: engine.id,
+        locality: engine.locality || 'local',
+        authorized: !!engine.authorized,
+        selected: engine.id === ctx.engineId,
+      })),
+    },
+    failure: {
+      reason: els['sub-failure-desc'] ? els['sub-failure-desc'].textContent : '',
+    },
+  };
+}
+
+function hideInPagePlayerPanels() {
+  els['player-settings'].classList.add('hidden');
+  els['subtitle-menu'].classList.add('hidden');
+  els['subtitle-privacy'].classList.add('hidden');
+  els['subtitle-failure'].classList.add('hidden');
+  els['subtitle-external'].classList.add('hidden');
+}
+
+async function openFloatPanel(kind) {
+  floatPanelKind = kind;
+  closeRateOverlay();
+  revealPlayerBar();
+  hideInPagePlayerPanels();
+  try {
+    await invoke('open_float_panel', { kind });
+  } catch (err) {
+    floatPanelKind = null;
+    showToast(String(err));
+    return;
+  }
+  pushFloatPanel();
   syncPlayerPanels();
+}
+
+function closeFloatPanel() {
+  const was = floatPanelKind;
+  floatPanelKind = null;
+  if (invoke) invoke('close_float_panel').catch(() => {});
+  if (was) {
+    pushPlayerBarState();
+    syncPlayerPanels();
+  }
+}
+
+function pushFloatPanel() {
+  if (!emit || !floatPanelKind) return;
+  emit('float-panel-state', floatPayload()).catch(() => {});
+}
+
+function handleFloatAction(msg) {
+  const action = msg && msg.action;
+  switch (action) {
+    case 'ready':
+      pushFloatPanel();
+      break;
+    case 'close':
+      closeFloatPanel();
+      break;
+    case 'awake':
+      revealPlayerBar();
+      break;
+    case 'settings-save':
+      els['pset-forward'].value = String(msg.forward);
+      els['pset-preview-delay'].value = String(msg.delay);
+      els['pset-preview-sound'].checked = !!msg.sound;
+      savePlayerSettings();
+      break;
+    case 'subtitle-search':
+      searchOnlineSubtitles(msg.query || '');
+      break;
+    case 'subtitle-load':
+      loadOnlineSubtitle({
+        name: msg.name,
+        url: msg.url,
+        lang: msg.lang,
+        source: msg.source,
+      }, null);
+      break;
+    case 'privacy-confirm': {
+      const ctx = subCtx();
+      if (msg.engineId) ctx.engineId = msg.engineId;
+      if (msg.locality) ctx.engineLocality = msg.locality;
+      confirmSubtitlePrivacy();
+      break;
+    }
+    case 'privacy-cancel':
+      hideSubtitlePrivacy();
+      break;
+    case 'failure-external':
+      els['subtitle-failure'].classList.add('hidden');
+      openExternalModal();
+      break;
+    case 'failure-dictation':
+      retryOriginOnly();
+      break;
+    case 'failure-close':
+      closeLiveFromFailure();
+      break;
+    case 'external-confirm':
+      els['sub-external-path'].value = msg.path || '';
+      confirmExternal();
+      break;
+    case 'external-cancel':
+      hideExternalModal();
+      break;
+    default:
+      break;
+  }
 }
 
 // ---- 控制条自动隐藏：鼠标静止 3 秒后收起；移动立即唤醒 ----
@@ -1388,7 +1546,7 @@ function schedulePlayerBarHide() {
     playerBarHideTimer = null;
     if (!playingId || inMulti) return;
     // 面板 / 倍速层还开着、或指针停在控制条上时保持可见，等这些前置条件消失后重新计时
-    if (panelReserveCss() > 0 || playerBarHovered || rateOverlayOpen) {
+    if (panelReserveCss() > 0 || playerBarHovered || rateOverlayOpen || floatPanelKind) {
       schedulePlayerBarHide();
       return;
     }
@@ -1410,6 +1568,8 @@ function pushPlayerBarState() {
     durationMs: currentDurationMs,
     rate: formatRate(playbackRate),
     rateOpen: rateOverlayOpen,
+    settingsOpen: floatPanelKind === 'settings',
+    subtitleOpen: floatPanelKind === 'subtitle' || floatPanelKind === 'privacy' || floatPanelKind === 'failure' || floatPanelKind === 'external',
     sublive: !!(playingId && subCtx().entryVisible) && !liveOn(null),
   }).catch(() => {});
 }
@@ -1473,13 +1633,13 @@ function handlePlayerBarAction(msg) {
       break;
     case 'subtitle':
       subTarget = null;
-      if (els['subtitle-menu'].classList.contains('hidden')) openSubtitleMenu();
-      else closeSubtitleMenu();
+      if (floatPanelKind === 'subtitle') closeSubtitleMenu();
+      else openSubtitleMenu();
       break;
     case 'sublive':
       subTarget = null;
       openSubtitleMenu();
-      searchOnlineSubtitles();
+      searchOnlineSubtitles('');
       break;
     case 'add-multi':
       addToMulti();
@@ -1605,8 +1765,7 @@ function onRateChanged(payload) {
 
 async function openRateOverlay() {
   revealPlayerBar();
-  closeSubtitleMenu();
-  closePlayerSettings();
+  closeFloatPanel();
   try {
     await invoke('open_rate_overlay');
   } catch (err) {
@@ -4190,7 +4349,7 @@ function refreshSubtitleUi(target = subTarget) {
 
   renderSubtitleNotice(target);
   renderSubtitleTracks(target);
-  // 菜单高度变化会改变底部让位高度（原生画面不得压住面板）
+  if (floatPanelKind) pushFloatPanel();
   syncPlayerPanels();
 }
 
@@ -4229,6 +4388,7 @@ function renderSubtitleTracks(target = subTarget) {
 let onlineSearchSeq = 0;
 
 function resetOnlinePanel() {
+  onlineResults = [];
   els['sm-online-query'].value = '';
   els['sm-online-list'].replaceChildren();
   els['sm-online-list'].classList.add('hidden');
@@ -4236,18 +4396,21 @@ function resetOnlinePanel() {
 }
 
 function renderOnlineStatus(text) {
-  els['sm-online-status'].textContent = text || '';
-  els['sm-online-status'].classList.toggle('hidden', !text);
+  onlineStatusText = text || '';
+  els['sm-online-status'].textContent = onlineStatusText;
+  els['sm-online-status'].classList.toggle('hidden', !onlineStatusText);
+  if (floatPanelKind === 'subtitle') pushFloatPanel();
 }
 
 function renderOnlineList(results) {
+  onlineResults = Array.isArray(results) ? results.slice() : [];
   els['sm-online-list'].replaceChildren();
-  if (!results.length) {
+  if (!onlineResults.length) {
     els['sm-online-list'].classList.add('hidden');
     return;
   }
   els['sm-online-list'].classList.remove('hidden');
-  for (const sub of results) {
+  for (const sub of onlineResults) {
     const row = el('button', 'sm-online-item');
     row.type = 'button';
     row.title = `${sub.name}（${sub.source || '迅雷字幕库'}）`;
@@ -4260,13 +4423,13 @@ function renderOnlineList(results) {
 }
 
 /** 搜索在线字幕：输入为空时由后端按番号 / 标题 / 文件名自动识别。 */
-async function searchOnlineSubtitles() {
+async function searchOnlineSubtitles(queryOverride) {
   const itemId = subItemId(subTarget);
   if (!itemId) {
     showToast('当前没有正在播放的条目');
     return;
   }
-  const query = els['sm-online-query'].value.trim();
+  const query = (queryOverride != null ? String(queryOverride) : els['sm-online-query'].value).trim();
   const seq = ++onlineSearchSeq;
   els['sm-online-list'].replaceChildren();
   els['sm-online-list'].classList.add('hidden');
@@ -4283,6 +4446,7 @@ async function searchOnlineSubtitles() {
     ? `找到 ${results.length} 条字幕，点选即挂载`
     : '未找到匹配字幕，可换个番号或片名再试');
   renderOnlineList(results);
+  pushFloatPanel();
   syncPlayerPanels();
 }
 
@@ -4293,7 +4457,7 @@ async function loadOnlineSubtitle(sub, row) {
     showToast('当前没有正在播放的条目');
     return;
   }
-  row.disabled = true;
+  if (row) row.disabled = true;
   renderOnlineStatus(`正在下载 ${sub.name}…`);
   try {
     await invoke('subtitle_online_load', {
@@ -4303,7 +4467,7 @@ async function loadOnlineSubtitle(sub, row) {
       slot: subTarget,
     });
   } catch (err) {
-    row.disabled = false;
+    if (row) row.disabled = false;
     renderOnlineStatus(`加载失败：${err}`);
     showToast(String(err));
     return;
@@ -4314,43 +4478,15 @@ async function loadOnlineSubtitle(sub, row) {
 }
 
 /**
- * 从窗口底边到某个已显示元素上沿的距离（CSS 像素），再留出一点空隙。
+ * 单路播放时还需要把画面向上收多少（CSS 像素）。
  *
- * 控制条是独立悬浮窗，原生画面默认铺满整个客户区，会从上方盖住网页层。
- * 设置面板、字幕菜单都用 `bottom: 控制条高度` 贴在条的上方，底边并不贴着窗口底边。
- * 若只按面板自身高度把画面向上收，画面底边就会横着切进面板上半部分。
- */
-function spaceFromWindowBottom(node, margin) {
-  if (!node) return 0;
-  const rect = node.getBoundingClientRect();
-  if (rect.height <= 0) return 0;
-  return Math.ceil(window.innerHeight - rect.top + margin);
-}
-
-/**
- * 单路播放时面板需要的底部让位高度（CSS 像素）。
- *
- * 原生画面窗口恒压在 WebView 之上：设置面板 / 字幕菜单若落在画面区域内就会被盖住，
- * 点击还会落到画面上触发暂停。打开面板时让画面向上收，收到面板上沿之上。
+ * 设置、字幕菜单、倍速都是透明悬浮窗，浮在画面上，不再占这条黑边。
+ * 实时字幕的两行字仍画在页面层，播放中才让出一截，避免被原生画面盖住。
  */
 function panelReserveCss() {
   if (!playingId || inMulti) return 0;
-  let need = 0;
-  if (!els['subtitle-menu'].classList.contains('hidden')) {
-    need = Math.max(need, spaceFromWindowBottom(els['subtitle-menu'], 8));
-  }
-  for (const id of ['subtitle-privacy', 'subtitle-failure', 'subtitle-external']) {
-    if (els[id].classList.contains('hidden')) continue;
-    const card = els[id].querySelector('.modal-card');
-    // 这些弹层贴着控制条上沿，卡片上沿才是画面该停住的位置
-    need = Math.max(need, card ? spaceFromWindowBottom(card, 12) : PLAYER_BAR_H + 352);
-  }
-  // 实时字幕显示期间常驻让出一条：叠层贴在控制条上沿，否则两行字幕同样被画面盖住
-  if (liveOn(null)) need = Math.max(need, 96);
-  if (!els['player-settings'].classList.contains('hidden')) {
-    need = Math.max(need, spaceFromWindowBottom(els['player-settings'], 8));
-  }
-  return Math.ceil(need);
+  if (liveOn(null)) return 96;
+  return 0;
 }
 
 // ---- 字幕定位：画面内底部（扣掉控制条、面板让位与上下黑边） ----
@@ -4432,16 +4568,14 @@ async function syncPlayerPanels() {
 }
 
 function openSubtitleMenu() {
-  revealPlayerBar();
-  closeRateOverlay();
-  els['subtitle-menu'].classList.remove('hidden');
   refreshSubtitleUi(subTarget);
-  syncPlayerPanels();
+  openFloatPanel('subtitle');
 }
 
 function closeSubtitleMenu() {
   els['subtitle-menu'].classList.add('hidden');
-  syncPlayerPanels();
+  if (floatPanelKind === 'subtitle') closeFloatPanel();
+  else syncPlayerPanels();
 }
 
 function hideSubtitleUi() {
@@ -4449,6 +4583,7 @@ function hideSubtitleUi() {
   els['subtitle-privacy'].classList.add('hidden');
   els['subtitle-failure'].classList.add('hidden');
   els['subtitle-external'].classList.add('hidden');
+  if (floatPanelKind) closeFloatPanel();
 }
 
 // ---- 隐私告知（第一次开启前必弹） ----
@@ -4493,8 +4628,7 @@ function openSubtitlePrivacy() {
     }
   }
   updatePrivacyNote();
-  els['subtitle-privacy'].classList.remove('hidden');
-  syncPlayerPanels();
+  openFloatPanel('privacy');
 }
 
 /** 明确告知音频是否会离开本机；未授权远端时说明本次仅本地模式。 */
@@ -4511,7 +4645,8 @@ function updatePrivacyNote() {
 
 function hideSubtitlePrivacy() {
   els['subtitle-privacy'].classList.add('hidden');
-  syncPlayerPanels();
+  if (floatPanelKind === 'privacy') closeFloatPanel();
+  else syncPlayerPanels();
 }
 
 async function confirmSubtitlePrivacy() {
@@ -4530,12 +4665,16 @@ async function confirmSubtitlePrivacy() {
 // ---- 呈现与生成 ----
 
 function currentDisplay() {
-  const on = els['sm-display-group'].querySelector('.seg-btn.on');
+  const group = els['sm-display-group'];
+  if (!group) return 'bilingual';
+  const on = group.querySelector('.seg-btn.on');
   return on ? on.dataset.display : 'bilingual';
 }
 
 function setDisplaySeg(display) {
-  for (const btn of els['sm-display-group'].querySelectorAll('.seg-btn')) {
+  const group = els['sm-display-group'];
+  if (!group) return;
+  for (const btn of group.querySelectorAll('.seg-btn')) {
     btn.classList.toggle('on', btn.dataset.display === display);
   }
 }
@@ -4565,8 +4704,8 @@ async function requestStartLive() {
 
 async function startLive() {
   const ctx = subCtx();
-  const originLang = els['sm-origin-lang'].value || null;
-  const targetLang = els['sm-target-lang'].value || null;
+  const originLang = els['sm-origin-lang'] ? (els['sm-origin-lang'].value || null) : null;
+  const targetLang = els['sm-target-lang'] ? (els['sm-target-lang'].value || null) : null;
   const display = currentDisplay();
   const engineId = ctx.engineId || null;
   try {
@@ -4627,27 +4766,28 @@ async function saveSubtitleTrack() {
 // ---- 失败三出口 ----
 
 function openSubtitleFailure(reason) {
-  if (!els['subtitle-failure'].classList.contains('hidden')) return;
+  if (floatPanelKind === 'failure') return;
   els['sub-failure-desc'].textContent = reason ? `原因：${reason}` : '实时字幕生成失败。';
-  els['subtitle-failure'].classList.remove('hidden');
   clearSubtitleLines(subTarget);
-  syncPlayerPanels();
+  openFloatPanel('failure');
 }
 
 function hideSubtitleFailure() {
   els['subtitle-failure'].classList.add('hidden');
-  syncPlayerPanels();
+  if (floatPanelKind === 'failure') closeFloatPanel();
+  else syncPlayerPanels();
 }
 
 /** 出口二：仅做原文听写（保留已选语种/引擎，display 固定 originOnly）。 */
 async function retryOriginOnly() {
-  hideSubtitleFailure();
+  els['subtitle-failure'].classList.add('hidden');
   setDisplaySeg('originOnly');
   const ctx = subCtx();
   if (!ctx.info || !ctx.info.enabled) {
     openSubtitlePrivacy();
     return;
   }
+  closeFloatPanel();
   await startLive();
 }
 
@@ -4662,14 +4802,13 @@ async function closeLiveFromFailure() {
 
 function openExternalModal() {
   els['sub-external-path'].value = '';
-  els['subtitle-external'].classList.remove('hidden');
-  els['sub-external-path'].focus();
-  syncPlayerPanels();
+  openFloatPanel('external');
 }
 
 function hideExternalModal() {
   els['subtitle-external'].classList.add('hidden');
-  syncPlayerPanels();
+  if (floatPanelKind === 'external') closeFloatPanel();
+  else syncPlayerPanels();
 }
 
 async function confirmExternal() {
@@ -4693,8 +4832,8 @@ function bindSubtitleEvents() {
   els['pb-subtitle'].addEventListener('click', () => {
     // 单路播放控制栏上的字幕菜单：作用于主上下文
     subTarget = null;
-    if (els['subtitle-menu'].classList.contains('hidden')) openSubtitleMenu();
-    else closeSubtitleMenu();
+    if (floatPanelKind === 'subtitle') closeSubtitleMenu();
+    else openSubtitleMenu();
   });
   els['pb-sublive'].addEventListener('click', () => {
     subTarget = null;
@@ -6530,6 +6669,7 @@ function consoleEscape() {
 
 /** 是否有弹层占据交互（模态或字幕菜单）。主机导航在此期间整体挂起，Esc 交给弹层。 */
 function modalOpen() {
+  if (floatPanelKind) return true;
   if (document.querySelector('.modal:not(.hidden)')) {
     return true;
   }
@@ -6701,6 +6841,7 @@ async function bindNativeEvents() {
   });
   // 悬浮控制条：条上操作一律转发回本页执行，状态由本页统一推送
   await listen('player-bar-action', (event) => handlePlayerBarAction(event && event.payload));
+  await listen('float-panel-action', (event) => handleFloatAction(event && event.payload));
   // 窗口尺寸变化后悬浮层要重新贴到右下角（位置由后端按主窗口换算）
   window.addEventListener('resize', () => {
     if (rateOverlayOpen) invoke('open_rate_overlay').catch(() => {});
@@ -6734,6 +6875,11 @@ async function bindNativeEvents() {
   });
   await listen('player-click', () => {
     if (!playingId) return;
+    // 设置 / 字幕面板开着时，点画面只收起面板，不误触暂停
+    if (floatPanelKind) {
+      closeFloatPanel();
+      return;
+    }
     // 控制条已收起时，点击画面只负责唤醒控制条，不误触暂停
     if (playerBarHidden) {
       revealPlayerBar();
