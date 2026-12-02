@@ -615,7 +615,8 @@
       <button id="pc-back" class="btn" type="button">返回海报墙</button>
     </div>
 
-    <!-- 播放器设置：快进时长、预览停留时长、预览声音；写入本机偏好 -->
+    <!-- 播放器设置的可见界面在 floatpanel.html（透明悬浮窗，盖在画面上）。
+         这里的节点只给主页面读写偏好，播放中不再显示，以免把画面挤出黑边。 -->
     <div id="player-settings" class="player-settings hidden">
       <div class="pset-head">
         <span class="pset-title">播放器设置</span>

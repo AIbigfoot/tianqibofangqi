@@ -4471,6 +4471,100 @@ fn place_rate_overlay(app: &AppHandle, win: &tauri::WebviewWindow) -> tauri::Res
     Ok(())
 }
 
+/// 设置 / 字幕悬浮层。和倍速面板一样是预创建的透明窗口，浮在画面上，不把画面挤出黑边。
+const FLOAT_PANEL_LABEL: &str = "float-panel";
+
+struct FloatPanelSize {
+    width: f64,
+    height: f64,
+}
+
+static FLOAT_PANEL_SIZE: Mutex<FloatPanelSize> = Mutex::new(FloatPanelSize {
+    width: 360.0,
+    height: 280.0,
+});
+
+fn default_float_size(kind: &str) -> FloatPanelSize {
+    match kind {
+        "settings" => FloatPanelSize { width: 340.0, height: 280.0 },
+        "subtitle" => FloatPanelSize { width: 380.0, height: 250.0 },
+        "privacy" | "failure" => FloatPanelSize { width: 440.0, height: 320.0 },
+        "external" => FloatPanelSize { width: 420.0, height: 220.0 },
+        _ => FloatPanelSize { width: 360.0, height: 280.0 },
+    }
+}
+
+/// 把设置 / 字幕面板贴到控制条右上方。尺寸是 CSS 像素，按主窗口缩放换成物理像素。
+fn place_float_panel_at(app: &AppHandle, win: &tauri::WebviewWindow, width_css: f64, height_css: f64) -> tauri::Result<()> {
+    let Some(main) = app.get_webview_window("main") else {
+        return Ok(());
+    };
+    let scale = main.scale_factor()?;
+    let size = main.inner_size()?;
+    let pos = main.inner_position()?;
+    let margin = (12.0 * scale).round() as i32;
+    let bar = (CONTROL_BAR_PX as f64 * scale).round() as i32;
+    let width = (width_css.max(200.0) * scale).round() as u32;
+    let mut height = (height_css.max(80.0) * scale).round() as u32;
+    // 面板再高也不能顶出主窗口：高出的部分留在窗口内，由页面自己滚动
+    let max_h = size.height.saturating_sub(bar.max(0) as u32 + (margin.max(0) as u32) * 2).max(80);
+    if height > max_h {
+        height = max_h;
+    }
+    win.set_size(tauri::PhysicalSize::new(width, height))?;
+    let x = pos.x + size.width as i32 - width as i32 - margin;
+    let mut y = pos.y + size.height as i32 - bar - height as i32 - margin;
+    if y < pos.y + margin {
+        y = pos.y + margin;
+    }
+    win.set_position(tauri::PhysicalPosition::new(x, y))?;
+    Ok(())
+}
+
+/// 打开设置或字幕悬浮层。窗口在启动时已经建好，这里只摆放并显示。
+#[tauri::command]
+fn open_float_panel(app: AppHandle, kind: String) -> std::result::Result<(), String> {
+    let win = app.get_webview_window(FLOAT_PANEL_LABEL).ok_or_else(|| {
+        diag("播放面板窗口不存在（应在启动时预创建）");
+        "播放面板未就绪".to_string()
+    })?;
+    let size = default_float_size(&kind);
+    if let Ok(mut slot) = FLOAT_PANEL_SIZE.lock() {
+        *slot = FloatPanelSize { width: size.width, height: size.height };
+    }
+    place_float_panel_at(&app, &win, size.width, size.height).map_err(|e| e.to_string())?;
+    win.show().map_err(|e| e.to_string())?;
+    // 这个面板里有输入框，需要能拿到焦点；倍速层只有按钮，才设成不抢焦点
+    let _ = win.set_focus();
+    let _ = app.emit_to("main", "float-panel-visible", true);
+    Ok(())
+}
+
+/// 按页面量到的内容高度重贴面板，避免窗口比内容高一截或把列表切掉。
+#[tauri::command]
+fn place_float_panel(app: AppHandle, width: f64, height: f64) -> std::result::Result<(), String> {
+    let win = app.get_webview_window(FLOAT_PANEL_LABEL).ok_or_else(|| "播放面板未就绪".to_string())?;
+    let width = if width.is_finite() { width } else { 360.0 };
+    let height = if height.is_finite() { height } else { 280.0 };
+    if let Ok(mut slot) = FLOAT_PANEL_SIZE.lock() {
+        slot.width = width;
+        slot.height = height;
+    }
+    place_float_panel_at(&app, &win, width, height).map_err(|e| e.to_string())
+}
+
+/// 收起设置 / 字幕悬浮层，并把键盘焦点还给主窗口（方向键继续控制播放）。
+#[tauri::command]
+fn close_float_panel(app: AppHandle) {
+    if let Some(win) = app.get_webview_window(FLOAT_PANEL_LABEL) {
+        let _ = win.hide();
+    }
+    if let Some(main) = app.get_webview_window("main") {
+        let _ = main.set_focus();
+    }
+    let _ = app.emit_to("main", "float-panel-visible", false);
+}
+
 /// 播放控制条悬浮层的窗口标签（逻辑高度与主页面共用 `CONTROL_BAR_PX`）。
 const PLAYER_BAR_LABEL: &str = "player-bar-overlay";
 
@@ -4518,18 +4612,23 @@ fn open_player_bar(app: AppHandle) -> std::result::Result<(), String> {
 /// 里等待，于是永远等不到回调 —— 主线程就此堵死：界面转黑、控制条不出现、之后的
 /// 命令（如 `open_player`）全部排队不执行，表现就是「假死 / 黑屏且没有任何提示」。
 fn precreate_overlays(app: &AppHandle) {
-    for (label, url, width, height) in [
-        (PLAYER_BAR_LABEL, "playerbar.html", 800.0_f64, CONTROL_BAR_PX as f64),
-        (RATE_OVERLAY_LABEL, "overlay.html", RATE_OVERLAY_W, RATE_OVERLAY_H),
+    for (label, url, width, height, no_activate) in [
+        (PLAYER_BAR_LABEL, "playerbar.html", 800.0_f64, CONTROL_BAR_PX as f64, true),
+        (RATE_OVERLAY_LABEL, "overlay.html", RATE_OVERLAY_W, RATE_OVERLAY_H, true),
+        // 设置 / 字幕面板有输入框，不能加 NOACTIVATE，否则打不了字
+        (FLOAT_PANEL_LABEL, "floatpanel.html", 360.0_f64, 280.0_f64, false),
     ] {
         if app.get_webview_window(label).is_some() {
             continue;
         }
         match build_overlay_window(app, label, url, width, height) {
             Ok(win) => {
-                // 点悬浮层不抢主窗口焦点：否则方向键等键盘操作会失效
-                if let Ok(hwnd) = win.hwnd() {
-                    host_window::set_no_activate(hwnd.0 as i64);
+                // 点悬浮层不抢主窗口焦点：否则方向键等键盘操作会失效。
+                // 带输入框的播放面板除外，见上面的 `no_activate`。
+                if no_activate {
+                    if let Ok(hwnd) = win.hwnd() {
+                        host_window::set_no_activate(hwnd.0 as i64);
+                    }
                 }
                 diag(&format!("悬浮层已预创建: {label}"));
             }
@@ -4601,6 +4700,13 @@ fn refresh_overlay_geometry(app: &AppHandle) {
             let _ = place_rate_overlay(app, &win);
         }
     }
+    if let Some(win) = app.get_webview_window(FLOAT_PANEL_LABEL) {
+        if win.is_visible().unwrap_or(false) {
+            if let Ok(size) = FLOAT_PANEL_SIZE.lock() {
+                let _ = place_float_panel_at(app, &win, size.width, size.height);
+            }
+        }
+    }
 }
 
 #[tauri::command]
@@ -4610,13 +4716,19 @@ fn close_player(state: State<'_, AppState>, app: AppHandle) -> std::result::Resu
     if let Some(win) = app.get_webview_window(PLAYER_BAR_LABEL) {
         let _ = win.hide();
     }
+    if let Some(win) = app.get_webview_window(FLOAT_PANEL_LABEL) {
+        let _ = win.hide();
+    }
+    if let Some(win) = app.get_webview_window(RATE_OVERLAY_LABEL) {
+        let _ = win.hide();
+    }
     Ok(())
 }
 
 /// 单路播放时把画面底部再留出 `extra` 个物理像素。
 ///
-/// 控制条本身已是独立悬浮层，画面默认铺满整个客户区；只有字幕菜单 / 字幕弹层
-/// 这类仍留在页面层、会被原生画面盖住的控件打开时，才需要把画面向上收。
+/// 控制条、倍速、设置和字幕菜单都是独立悬浮层，画面默认铺满。
+/// 只有实时字幕的两行字还画在页面层时，才把画面向上收一截，避免字被画面盖住。
 #[tauri::command]
 fn set_player_reserve(state: State<'_, AppState>, extra: i32) {
     let extra = extra.max(0);
@@ -6617,6 +6729,9 @@ fn main() {
             open_rate_overlay,
             close_rate_overlay,
             rate_overlay_state,
+            open_float_panel,
+            place_float_panel,
+            close_float_panel,
             open_player_bar,
             close_player_bar,
             close_player,
