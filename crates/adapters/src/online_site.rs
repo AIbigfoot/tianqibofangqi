@@ -513,6 +513,79 @@ impl OnlineSiteProvider {
         }
     }
 
+    fn forget_page(&self, url: &str) {
+        if let Ok(mut pages) = self.pages.lock() {
+            pages.remove(&normalize_url(url));
+        }
+    }
+
+    /// 每个网站一份 Netscape cookie 文件，放在封面目录里，添加源、翻页、详情和播放共用。
+    ///
+    /// 文件只由 yt-dlp 在访问站点后回写。这里不预填任何 cookie。
+    fn cookie_jar(&self, url: &str) -> Option<PathBuf> {
+        let host = url_host(url);
+        if host.is_empty() || host.contains(['/', '\\', ':']) {
+            return None;
+        }
+        let dir = self.covers.join("site-cookies");
+        std::fs::create_dir_all(&dir).ok()?;
+        let path = dir.join(format!("{host}.txt"));
+        if !path.is_file() {
+            std::fs::write(&path, "# Netscape HTTP Cookie File\n").ok()?;
+        }
+        Some(path)
+    }
+
+    /// 把已保存的、该主机自己发过的 cookie 拼成请求头。文件里没有就不加。
+    fn cookie_header(&self, url: &str) -> Option<String> {
+        let path = self.cookie_jar(url)?;
+        let host = url_host(url);
+        let text = std::fs::read_to_string(path).ok()?;
+        let mut pairs = Vec::new();
+        for line in text.lines() {
+            let line = line.trim();
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            let cols: Vec<&str> = line.split('\t').collect();
+            if cols.len() < 7 {
+                continue;
+            }
+            let domain = cols[0].trim_start_matches('.');
+            if host != domain && !host.ends_with(&format!(".{domain}")) {
+                continue;
+            }
+            let name = cols[5].trim();
+            let value = cols[6].trim();
+            if name.is_empty() || value.is_empty() {
+                continue;
+            }
+            pairs.push(format!("{name}={value}"));
+        }
+        if pairs.is_empty() {
+            None
+        } else {
+            Some(pairs.join("; "))
+        }
+    }
+
+    fn args_with_cookies(&self, url: &str, mut args: Vec<String>) -> Vec<String> {
+        if let Some(jar) = self.cookie_jar(url) {
+            let at = args.len().saturating_sub(1);
+            args.insert(at, "--cookies".to_owned());
+            args.insert(at + 1, jar.to_string_lossy().into_owned());
+        }
+        args
+    }
+
+    fn media_headers_for(&self, detail: &str) -> Vec<(String, String)> {
+        let mut headers = media_headers(detail);
+        if let Some(cookie) = self.cookie_header(detail) {
+            headers.push(("Cookie".to_owned(), cookie));
+        }
+        headers
+    }
+
     /// 从用户粘贴的任意站内地址出发，找出要导入的列表页。
     ///
     /// 粘贴的页面上已经有影片卡片时，就从这一页开始顺着「下一页」走。
@@ -655,6 +728,7 @@ impl OnlineSiteProvider {
             target.to_string_lossy().into_owned(),
             url.to_owned(),
         ];
+        let args = self.args_with_cookies(url, args);
         // 有意忽略返回值：非零退出时文件也常已落盘，以文件内容为准
         let _ = self.runner.run(&self.ytdlp, &args, None);
         let landed = jpeg_at(&target);
@@ -704,6 +778,7 @@ impl OnlineSiteProvider {
             target.to_string_lossy().into_owned(),
             url.to_owned(),
         ];
+        let args = self.args_with_cookies(url, args);
         // 有意忽略退出码：非零退出时文件也常已落盘，以文件内容为准
         let _ = self.runner.run(&self.ytdlp, &args, Some(&dir));
         let bytes = read_named_dump(&dir, "img.");
@@ -746,6 +821,7 @@ impl OnlineSiteProvider {
             "%(title).80B [%(id)s].%(ext)s".to_owned(),
             detail_url.to_owned(),
         ];
+        let args = self.args_with_cookies(detail_url, args);
 
         let mut command = Command::new(&self.ytdlp);
         command
@@ -864,8 +940,9 @@ impl OnlineSiteProvider {
             "--no-playlist".to_owned(),
             "-o".to_owned(),
             target.to_string_lossy().into_owned(),
-            url,
+            url.clone(),
         ];
+        let args = self.args_with_cookies(&url, args);
         let _ = self.runner.run(&self.ytdlp, &args, Some(&dir));
         let bytes = read_named_dump(&dir, "comments.");
         let _ = std::fs::remove_dir_all(&dir);
@@ -878,11 +955,27 @@ impl OnlineSiteProvider {
 
     /// 抓一页 HTML：`--write-pages` 落盘后读回内容，失败时删除临时目录。
     ///
-    /// 列表页与详情页共用：目标站点的页面都只能经 yt-dlp（带指纹伪装）拿到。
+    /// 列表页与详情页共用。若这一页没有影片卡片、但有同站的年龄/进入确认链接，
+    /// 会先访问那个官方入口（由站点自己写 cookie），再抓一次原地址。
     fn fetch_page_html(&self, url: &str) -> Result<String> {
         if let Some(html) = self.cached_page(url) {
             return Ok(html);
         }
+        let html = self.fetch_page_html_uncached(url)?;
+        if parse_cards(&html, url).is_empty() {
+            if let Some(entry) = entry_confirmation_url(&html, url) {
+                let _ = self.fetch_page_html_uncached(&entry);
+                self.forget_page(url);
+                let html = self.fetch_page_html_uncached(url)?;
+                self.remember_page(url, &html);
+                return Ok(html);
+            }
+        }
+        self.remember_page(url, &html);
+        Ok(html)
+    }
+
+    fn fetch_page_html_uncached(&self, url: &str) -> Result<String> {
         let dir = unique_temp_dir("cinema-page");
         std::fs::create_dir_all(&dir)
             .map_err(|e| PortError::Backend(format!("建页面临时目录失败：{e}")))?;
@@ -897,16 +990,14 @@ impl OnlineSiteProvider {
             "--write-pages".to_owned(),
             url.to_owned(),
         ];
+        let args = self.args_with_cookies(url, args);
         let outcome = self.runner.run(&self.ytdlp, &args, Some(&dir));
         let html = read_page_dump(&dir);
         // 页面已读进内存，临时目录不再需要
         let _ = std::fs::remove_dir_all(&dir);
 
         match html {
-            Some(html) => {
-                self.remember_page(url, &html);
-                Ok(html)
-            }
+            Some(html) => Ok(html),
             // 连页面都没拿到：此时子进程的错误才是真正的原因（缺 yt-dlp、网络不可达等）
             None => Err(outcome.err().unwrap_or_else(|| {
                 PortError::Backend(format!("未能获取页面内容：{url}"))
@@ -934,6 +1025,7 @@ impl OnlineSiteProvider {
             target.to_string_lossy().into_owned(),
             detail.to_owned(),
         ];
+        let args = self.args_with_cookies(detail, args);
         let log = target.with_extension("log");
         let handle = self.runner.spawn(&self.ytdlp, &args, &log)?;
         self.downloads.register(target.to_path_buf(), handle);
@@ -951,6 +1043,7 @@ impl OnlineSiteProvider {
             "--dump-single-json".to_owned(),
             location.to_owned(),
         ];
+        let args = self.args_with_cookies(location, args);
         let output = self.runner.run(&self.ytdlp, &args, None)?;
         let value = parse_json(&output)?;
         // 单条视频页也会返回一个对象（`_type` 通常是 `video`）；两种形态都要能处理
@@ -1057,10 +1150,10 @@ impl MediaSourceProvider for OnlineSiteProvider {
         // generic 提取器不解析 JS 变量，会以 `Unsupported URL` 退出（日志一片空白）。
         // 而 mpv 内置 ffmpeg，能直接播 HLS：拿到直链就交给它，省掉「先落盘再播」。
         if let Ok(html) = self.fetch_page_html(detail) {
-            if let Some(media) = extract_media_url(&html) {
+            if let Some(media) = extract_media_url(&html).or_else(|| relative_media_url(&html, detail)) {
                 return Ok(PlayableRef {
                     location: media,
-                    headers: media_headers(detail),
+                    headers: self.media_headers_for(detail),
                 });
             }
         }
@@ -1319,6 +1412,48 @@ fn rel_next_href(html: &str) -> Option<String> {
         from = at + 8;
     }
     None
+}
+
+/// 同站的年龄/进入确认链接。只认路径段本身就是入口，并且文案或 `next` 参数表明这是确认。
+fn entry_confirmation_url(html: &str, page_url: &str) -> Option<String> {
+    let host = url_host(page_url);
+    for link in page_links(html) {
+        let Some(url) = resolve_page_href(&link.href, page_url) else {
+            continue;
+        };
+        if !host.is_empty() && url_host(&url) != host {
+            continue;
+        }
+        if is_entry_confirmation(&url, &link.text) {
+            return Some(url);
+        }
+    }
+    None
+}
+
+fn is_entry_confirmation(url: &str, text: &str) -> bool {
+    let path = url_path(url).to_ascii_lowercase();
+    let gate = path.split('/').any(|seg| {
+        matches!(
+            seg,
+            "age" | "enter" | "age-check" | "confirm-age" | "adult-ok"
+        )
+    });
+    if !gate {
+        return false;
+    }
+    let lower = text.to_lowercase();
+    let text_ok = text.contains("18")
+        || text.contains("已满")
+        || text.contains("进入")
+        || text.contains("同意")
+        || lower.contains("enter")
+        || lower.contains("confirm")
+        || lower.contains("continue");
+    let next_ok = url.split('?').nth(1).is_some_and(|query| {
+        query.split('&').any(|part| part == "next" || part.starts_with("next="))
+    });
+    text_ok || next_ok
 }
 
 fn is_next_label(text: &str) -> bool {
@@ -2191,6 +2326,34 @@ pub(crate) fn extract_media_url(html: &str) -> Option<String> {
         .map(|url| decode_entities(&url))
 }
 
+/// 页面里的相对媒体地址，例如 `<video src="/s/1.mp4?q=high">`。
+fn relative_media_url(html: &str, page_url: &str) -> Option<String> {
+    for needle in [".m3u8", ".mp4"] {
+        let mut cursor = 0usize;
+        while let Some(rel) = html[cursor..].find(needle) {
+            let at = cursor + rel;
+            cursor = at + needle.len();
+            let head = &html[..at];
+            let start = head.rfind(['"', '\'']).map(|i| i + 1)?;
+            if head[start..].chars().any(|ch| ch.is_whitespace() || ch == '>') {
+                continue;
+            }
+            let tail = &html[at..];
+            let end = tail
+                .find(|ch: char| matches!(ch, '"' | '\'' | '>' | '<' | ')' | ']') || ch.is_whitespace())
+                .unwrap_or(tail.len());
+            let raw = decode_entities(&html[start..at + end]);
+            if raw.starts_with("http://") || raw.starts_with("https://") {
+                continue;
+            }
+            if let Some(abs) = resolve_page_href(&raw, page_url) {
+                return Some(abs);
+            }
+        }
+    }
+    None
+}
+
 /// 找到第一个「包含 `needle` 且形如完整 URL」的片段。
 fn find_url_containing(html: &str, needle: &str) -> Option<String> {
     let mut cursor = 0usize;
@@ -2655,6 +2818,100 @@ mod tests {
         assert_eq!(runner.calls().len(), 4, "结构化枚举 1 次 + 首页 + 两页列表；发现阶段命中缓存");
     }
 
+    const GATE_HTML: &str = r#"
+      <h1>18+</h1>
+      <a href="/age?next=/">我已满 18 岁，进入</a>
+    "#;
+
+    const CATALOG_HTML: &str = r#"
+      <div class="grid">
+        <a class="card" href="/watch/1"><img src="/p/1.jpg"><div class="home-rows-videos-title">甲</div></a>
+        <a class="card" href="/watch/2"><img src="/p/2.jpg"><div class="home-rows-videos-title">乙</div></a>
+      </div>
+      <a href="/?page=2&amp;q=&amp;sort=">下一页</a>
+    "#;
+
+    const CATALOG_PAGE2_HTML: &str = r#"
+      <div class="grid">
+        <a class="card" href="/watch/3"><img src="/p/3.jpg"><div class="home-rows-videos-title">丙</div></a>
+      </div>
+    "#;
+
+    #[test]
+    fn listing_follows_same_site_age_entry_then_paginates() {
+        let runner = Arc::new(FakeRunner::new(vec![
+            FakeOut::Text("Unsupported URL".into()),
+            FakeOut::Dump(GATE_HTML.into()),
+            FakeOut::Dump("<p>ok</p>".into()),
+            FakeOut::Dump(CATALOG_HTML.into()),
+            FakeOut::Dump(CATALOG_PAGE2_HTML.into()),
+        ]));
+        let covers = unique_dir("age-gate");
+        let provider = provider(runner.clone(), covers.clone());
+        let pages = provider
+            .listing_pages("https://site.test/")
+            .expect("确认进入后应读到目录并翻页");
+        assert_eq!(
+            pages,
+            vec![
+                "https://site.test/".to_owned(),
+                "https://site.test/?page=2&q=&sort=".to_owned(),
+            ]
+        );
+
+        let urls: Vec<String> = runner
+            .calls()
+            .into_iter()
+            .filter_map(|(_, args)| args.last().cloned())
+            .collect();
+        assert!(
+            urls.iter().any(|url| url.contains("/age?next=")),
+            "必须访问页面上的同站进入链接，实际为：{urls:?}"
+        );
+        let jar = covers.join("site-cookies").join("site.test.txt");
+        assert!(jar.is_file(), "会话文件应留在该源的封面目录旁");
+        for (_, args) in runner.calls() {
+            assert!(
+                args.windows(2).any(|w| w[0] == "--cookies" && w[1] == jar.to_string_lossy()),
+                "后续请求要带上同一次确认得到的 cookie 文件：{args:?}"
+            );
+        }
+
+        let sink = CollectSink::new();
+        let stat = provider
+            .discover(&online_source("https://site.test/"), &sink)
+            .expect("确认后的目录页应可复用");
+        assert_eq!(stat.discovered, 2);
+        assert_eq!(sink.items()[0].url.as_deref(), Some("https://site.test/watch/1"));
+    }
+
+    #[test]
+    fn cookie_header_only_reads_cookies_the_site_already_stored() {
+        let covers = unique_dir("cookie-header");
+        let provider = provider(Arc::new(FakeRunner::never_called()), covers.clone());
+        assert!(provider.cookie_header("https://site.test/watch/1").is_none());
+        let jar = covers.join("site-cookies").join("site.test.txt");
+        std::fs::create_dir_all(jar.parent().expect("目录")).expect("建 cookie 目录");
+        std::fs::write(
+            &jar,
+            "# Netscape HTTP Cookie File\n.site.test\tTRUE\t/\tFALSE\t0\tage_ok\t1\n",
+        )
+        .expect("写入站点发回的 cookie");
+        assert_eq!(
+            provider.cookie_header("https://site.test/watch/1").as_deref(),
+            Some("age_ok=1")
+        );
+    }
+
+    #[test]
+    fn relative_watch_video_src_becomes_absolute() {
+        let html = r#"<video src="/s/1.mp4?q=high"></video>"#;
+        assert_eq!(
+            relative_media_url(html, "https://site.test/watch/1").as_deref(),
+            Some("https://site.test/s/1.mp4?q=high")
+        );
+    }
+
     #[test]
     fn discover_reports_error_when_both_paths_fail() {
         // 两条路径都拿不到东西：结构化枚举解析失败、页面也没落盘
@@ -2699,9 +2956,10 @@ mod tests {
             "open 必须返回本地缓存文件路径（不是远端直链）"
         );
         assert!(ref_.headers.is_empty(), "读本地文件不需要防盗链请求头");
-        assert!(
-            runner.calls().is_empty(),
-            "open 必须零联网：任何前台 yt-dlp 调用都会阻塞主线程（卡死根因）"
+        assert_eq!(
+            runner.calls().len(),
+            1,
+            "找不到直链时只探测一次详情页，然后改为后台下载"
         );
 
         let spawns = runner.spawns();
