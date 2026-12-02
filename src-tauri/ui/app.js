@@ -57,7 +57,7 @@ const els = {};
   'resume-modal', 'resume-title', 'resume-desc', 'resume-continue', 'resume-restart', 'resume-cancel',
   'player-bar', 'pb-title', 'pb-toggle', 'pb-seek', 'pb-time', 'pb-close',
   'player-connecting', 'pc-title', 'pc-back',
-  'pb-subtitle', 'pb-sublive', 'pb-add-multi', 'pb-settings', 'pb-rate',
+  'pb-subtitle', 'pb-more', 'pb-rate',
   'player-settings', 'pset-close', 'pset-forward', 'pset-preview-delay', 'pset-preview-sound', 'pset-save',
   'preview-stage', 'preview-frame', 'preview-controls', 'preview-title', 'preview-sound', 'preview-close',
   'subtitle-overlay', 'sub-origin', 'sub-translation',
@@ -1429,6 +1429,7 @@ async function openFloatPanel(kind) {
     return;
   }
   pushFloatPanel();
+  pushPlayerBarState();
   syncPlayerPanels();
 }
 
@@ -1458,6 +1459,12 @@ function handleFloatAction(msg) {
       break;
     case 'awake':
       revealPlayerBar();
+      break;
+    case 'more-settings':
+      openPlayerSettings();
+      break;
+    case 'more-multi':
+      addToMulti();
       break;
     case 'settings-save':
       els['pset-forward'].value = String(msg.forward);
@@ -1558,7 +1565,7 @@ function schedulePlayerBarHide() {
   }, PLAYER_BAR_IDLE_MS);
 }
 
-/** 把播放状态推给悬浮控制条（进度 / 暂停态 / 倍速 / 在线字幕入口）。 */
+/** 把播放状态推给悬浮控制条（进度 / 暂停态 / 倍速 / 面板开合）。 */
 function pushPlayerBarState() {
   if (!emit) return;
   emit('player-bar-state', {
@@ -1568,9 +1575,8 @@ function pushPlayerBarState() {
     durationMs: currentDurationMs,
     rate: formatRate(playbackRate),
     rateOpen: rateOverlayOpen,
-    settingsOpen: floatPanelKind === 'settings',
     subtitleOpen: floatPanelKind === 'subtitle' || floatPanelKind === 'privacy' || floatPanelKind === 'failure' || floatPanelKind === 'external',
-    sublive: !!(playingId && subCtx().entryVisible) && !liveOn(null),
+    moreOpen: floatPanelKind === 'more',
   }).catch(() => {});
 }
 
@@ -1606,10 +1612,16 @@ async function seekToMs(positionMs) {
   pushPlayerBarState();
 }
 
-/** 控制条上的设置按钮：开合播放器设置面板。 */
+/** 更多菜单里的设置：打开既有的播放器设置悬浮层。 */
 function togglePlayerSettings() {
-  if (els['player-settings'].classList.contains('hidden')) openPlayerSettings();
-  else closePlayerSettings();
+  if (floatPanelKind === 'settings') closePlayerSettings();
+  else openPlayerSettings();
+}
+
+/** 控制条上的「更多」：设置与加入多屏收在这一层里，同样浮在画面上。 */
+function toggleMoreMenu() {
+  if (floatPanelKind === 'more') closeFloatPanel();
+  else openFloatPanel('more');
 }
 
 /** 控制条上的倍速按钮：开合独立悬浮层（面板本身也是浮层）。 */
@@ -1628,6 +1640,9 @@ function handlePlayerBarAction(msg) {
     case 'settings':
       togglePlayerSettings();
       break;
+    case 'more':
+      toggleMoreMenu();
+      break;
     case 'rate':
       toggleRateOverlay();
       break;
@@ -1635,11 +1650,6 @@ function handlePlayerBarAction(msg) {
       subTarget = null;
       if (floatPanelKind === 'subtitle') closeSubtitleMenu();
       else openSubtitleMenu();
-      break;
-    case 'sublive':
-      subTarget = null;
-      openSubtitleMenu();
-      searchOnlineSubtitles('');
       break;
     case 'add-multi':
       addToMulti();
@@ -1744,9 +1754,12 @@ function readRatePref() {
 let playbackRate = readRatePref();
 let rateOverlayOpen = false;
 
-/** 主界面只更新控制条上的倍率文案，面板内容由悬浮层自己渲染。 */
+/** 主界面只更新控制条上的倍速提示，面板内容由悬浮层自己渲染。 */
 function updateRateUi() {
-  els['pb-rate'].textContent = formatRate(playbackRate);
+  if (els['pb-rate']) {
+    els['pb-rate'].textContent = '倍速';
+    els['pb-rate'].title = `倍速，当前 ${formatRate(playbackRate)}`;
+  }
   pushPlayerBarState();
 }
 
@@ -4338,8 +4351,6 @@ function hideSubtitleOverlay() {
 
 function refreshSubtitleUi(target = subTarget) {
   const ctx = subCtx(target);
-  // 「在线字幕」入口：仅当该条目尚无可用字幕轨道时出现在控制栏（单路播放）
-  els['pb-sublive'].classList.toggle('hidden', !(playingId && ctx.entryVisible) || liveOn(target));
   pushPlayerBarState();
 
   const track = ctx.tracks.find((t) => t.id === ctx.reuseTrackId) || null;
@@ -4567,9 +4578,14 @@ async function syncPlayerPanels() {
   }
 }
 
-function openSubtitleMenu() {
+async function openSubtitleMenu() {
   refreshSubtitleUi(subTarget);
-  openFloatPanel('subtitle');
+  const ctx = subCtx(subTarget);
+  // 尚无可用字幕轨道时，打开面板就自动搜一次在线字幕（原「在线字幕」按钮的行为）。
+  // 已经有轨道则只打开面板，不自动搜索。
+  const shouldSearch = !liveOn(subTarget) && !!ctx.entryVisible && !(ctx.tracks && ctx.tracks.length);
+  await openFloatPanel('subtitle');
+  if (shouldSearch && floatPanelKind === 'subtitle') searchOnlineSubtitles('');
 }
 
 function closeSubtitleMenu() {
@@ -4834,11 +4850,6 @@ function bindSubtitleEvents() {
     subTarget = null;
     if (floatPanelKind === 'subtitle') closeSubtitleMenu();
     else openSubtitleMenu();
-  });
-  els['pb-sublive'].addEventListener('click', () => {
-    subTarget = null;
-    openSubtitleMenu();
-    searchOnlineSubtitles();
   });
   els['sm-close'].addEventListener('click', closeSubtitleMenu);
 
@@ -7089,7 +7100,7 @@ async function init() {
   els['pb-close'].addEventListener('click', closePlayer);
   els['pc-back'].addEventListener('click', closePlayer);
   // 播放器设置：快进时长 / 预览停留 / 预览声音
-  els['pb-settings'].addEventListener('click', togglePlayerSettings);
+  if (els['pb-more']) els['pb-more'].addEventListener('click', toggleMoreMenu);
   els['pset-close'].addEventListener('click', closePlayerSettings);
   els['pset-save'].addEventListener('click', savePlayerSettings);
   // 播放倍速：按钮开合独立悬浮层（0.5×–8×，面板在 overlay.html 里渲染）
@@ -7160,7 +7171,6 @@ async function init() {
   els['exit-cancel'].addEventListener('click', hideMultiExit);
   els['limit-select'].addEventListener('change', () => setLimit(els['limit-select'].value));
   els['concurrent-audio'].addEventListener('change', () => setConcurrentAudio(els['concurrent-audio'].checked));
-  els['pb-add-multi'].addEventListener('click', addToMulti);
   await loadLayouts();
 
   // 主机模式（Console）：入口按钮 / 顶栏入口 / 设置浮层 / 尺寸组 / 资源库搜索框

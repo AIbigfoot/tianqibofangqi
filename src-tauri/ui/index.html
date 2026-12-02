@@ -594,11 +594,9 @@
       </button>
       <input id="pb-seek" class="pb-seek" type="range" min="0" max="1000" step="1" value="0" />
       <div class="pb-time" id="pb-time">00:00 / 00:00</div>
-      <button id="pb-settings" class="pb-btn" title="播放器设置">设置</button>
-      <button id="pb-rate" class="pb-btn" title="播放倍速（0.5×–8×）">1×</button>
-      <button id="pb-subtitle" class="pb-btn" title="字幕菜单">字幕</button>
-      <button id="pb-sublive" class="pb-btn hidden" title="本片尚无字幕，可在线搜索字幕">在线字幕</button>
-      <button id="pb-add-multi" class="pb-btn" title="把当前影片加入多屏播放">加入多屏</button>
+      <button id="pb-subtitle" class="pb-btn" title="字幕">字幕</button>
+      <button id="pb-rate" class="pb-btn" title="倍速，当前 1×">倍速</button>
+      <button id="pb-more" class="pb-btn" title="更多">更多</button>
       <button id="pb-close" class="pb-btn" title="返回海报墙">返回</button>
     </div>
 
@@ -648,7 +646,7 @@
       <div id="sub-translation" class="sub-line translation hidden"></div>
     </div>
 
-    <!-- 字幕菜单：「字幕」入口常驻可用；「在线字幕」入口只在尚无可用字幕轨道时出现 -->
+    <!-- 字幕菜单的可见界面在 floatpanel.html。没有可用轨道时，打开「字幕」会自动搜一次在线字幕。 -->
     <div id="subtitle-menu" class="subtitle-menu hidden">
       <div class="sm-head">
         <span class="sm-title">字幕</span>
