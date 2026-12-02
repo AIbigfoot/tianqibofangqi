@@ -634,6 +634,7 @@ body { display: flex; flex-direction: column; }
   resize: vertical;
 }
 .online-url:focus { outline: none; border-color: var(--blue); }
+.online-site-url { height: 36px; min-height: 0; resize: none; }
 .modal-card .online-result { margin: 0 0 12px; font-size: 12px; color: var(--txt-dim); word-break: break-all; }
 
 /* 联网导入的页码范围：留空即只导入地址这一页 */
