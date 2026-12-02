@@ -388,6 +388,26 @@ impl SearchStore for DbStore {
             })
         })
     }
+
+    fn all_progress(&self) -> Result<BTreeMap<String, ProgressState>> {
+        self.with(|db| {
+            let rows = PlaybackRepo::list_all(db.conn()).map_err(port_err)?;
+            let mut out = BTreeMap::new();
+            for (item_id, progress, watched, updated_at) in rows {
+                out.insert(
+                    item_id,
+                    ProgressState {
+                        watched,
+                        has_progress: true,
+                        last_watched_at: Some(updated_at),
+                        position_ms: progress.position_ms,
+                        duration_ms: progress.duration_ms,
+                    },
+                );
+            }
+            Ok(out)
+        })
+    }
 }
 
 impl SubtitleStore for DbStore {

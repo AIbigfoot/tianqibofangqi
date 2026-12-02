@@ -295,6 +295,8 @@ unsafe extern "system" fn wnd_proc(hwnd: Hwnd, msg: u32, wp: usize, lp: isize) -
 /// 一个画面宿主子窗口。`Drop` 时销毁。
 pub struct HostWindow {
     hwnd: Hwnd,
+    /// 上次 `SetWindowPos` 的矩形。相同就跳过：拖动或连发的尺寸事件会让 mpv 反复重建画面。
+    placed: Mutex<Option<(i32, i32, i32, i32)>>,
 }
 
 impl HostWindow {
@@ -325,7 +327,10 @@ impl HostWindow {
         if hwnd.is_null() {
             return Err(PortError::Backend("创建画面宿主窗口失败".into()));
         }
-        Ok(Self { hwnd })
+        Ok(Self {
+            hwnd,
+            placed: Mutex::new(None),
+        })
     }
 
     /// 句柄的整数值，供 mpv `wid` 选项使用。
@@ -334,11 +339,22 @@ impl HostWindow {
     }
 
     /// 移动到指定矩形并显示（同时置顶，压住同级的 webview 子窗口）。
+    ///
+    /// 矩形与上次相同则直接返回。窗口缩放时系统会连发尺寸消息，每次都
+    /// `SetWindowPos` 会让 mpv 反复铺画面，看起来就是拖动窗口时一顿一顿。
     pub fn place(&self, x: i32, y: i32, width: i32, height: i32) {
         if width <= 0 || height <= 0 {
             self.hide();
             return;
         }
+        let next = (x, y, width, height);
+        if let Ok(placed) = self.placed.lock() {
+            if *placed == Some(next) {
+                return;
+            }
+        }
+        // 不要握着锁调用 SetWindowPos：它可能同步把尺寸消息派发回父窗口，
+        // 父窗口的处理里会再次 place，握锁就会死锁。
         unsafe {
             SetWindowPos(
                 self.hwnd,
@@ -349,6 +365,9 @@ impl HostWindow {
                 height,
                 SWP_NOACTIVATE | SWP_SHOWWINDOW,
             );
+        }
+        if let Ok(mut placed) = self.placed.lock() {
+            *placed = Some(next);
         }
     }
 
@@ -387,6 +406,10 @@ impl HostWindow {
     }
 
     pub fn hide(&self) {
+        // 清掉矩形缓存：下次用同一尺寸重新显示时必须再走一次 `SetWindowPos`（带 SWP_SHOWWINDOW）。
+        if let Ok(mut placed) = self.placed.lock() {
+            *placed = None;
+        }
         unsafe {
             ShowWindow(self.hwnd, SW_HIDE);
         }

@@ -273,6 +273,7 @@ function currentQuery() {
 }
 
 function renderGrid() {
+  if (coverObserver) coverObserver.disconnect();
   els.grid.replaceChildren();
   for (const item of items) {
     els.grid.appendChild(buildCard(item));
@@ -566,13 +567,92 @@ function renderEmpty() {
 /** 封面 data URL 缓存：同一条目只向后端取一次封面字节（后端也按「文件是否存在」跳过抓取）。 */
 const coverCache = new Map();
 
+/** 同时向后端要封面的上限。一次把整墙的图都编码进主线程，翻库时会明显卡顿。 */
+const COVER_CONCURRENCY = 3;
+let coverActive = 0;
+const coverWaiters = [];
+let coverObserver = null;
+
+function getCoverObserver() {
+  if (coverObserver || typeof IntersectionObserver !== 'function') return coverObserver;
+  coverObserver = new IntersectionObserver((entries) => {
+    for (const entry of entries) {
+      if (!entry.isIntersecting) continue;
+      const img = entry.target;
+      coverObserver.unobserve(img);
+      const itemId = img.dataset.coverId;
+      if (itemId) startCoverLoad(itemId, img, 0);
+    }
+  }, { rootMargin: '240px' });
+  return coverObserver;
+}
+
+function pumpCoverQueue() {
+  while (coverActive < COVER_CONCURRENCY && coverWaiters.length) {
+    const job = coverWaiters.shift();
+    if (job.img && job.attempt > 0 && !job.img.isConnected) continue;
+    coverActive += 1;
+    runCoverJob(job).finally(() => {
+      coverActive -= 1;
+      pumpCoverQueue();
+    });
+  }
+}
+
+function startCoverLoad(itemId, img, attempt) {
+  coverWaiters.push({ itemId, img, attempt });
+  pumpCoverQueue();
+}
+
+/** 详情页 / 系列条要的封面：走同一条队列，避免和海报墙抢主线程。 */
+function requestCover(itemId) {
+  const cached = coverCache.get(itemId);
+  if (cached) return Promise.resolve(cached);
+  return new Promise((resolve) => {
+    coverWaiters.push({ itemId, attempt: 0, resolve });
+    pumpCoverQueue();
+  });
+}
+
+async function runCoverJob(job) {
+  let src = '';
+  try {
+    src = await invoke('item_cover', { itemId: job.itemId });
+  } catch (err) {
+    src = '';
+  }
+  if (src) coverCache.set(job.itemId, src);
+  if (job.resolve) {
+    job.resolve(src || '');
+    return;
+  }
+  const img = job.img;
+  if (!img || !img.isConnected) return;
+  if (src) {
+    img.src = src;
+    fitCardToPoster(img);
+    // 主机模式环境底正展示该条目：封面刚到就立刻替换渐变兜底
+    if (consoleOn && consoleAmbientId === job.itemId) {
+      paintConsoleAmbient(consoleItemById(job.itemId), true);
+    }
+    return;
+  }
+  if (job.attempt + 1 >= 60) {
+    img.remove();
+    return;
+  }
+  const delay = Math.min(10000, 3000 + job.attempt * 2000);
+  setTimeout(() => {
+    if (img.isConnected) startCoverLoad(job.itemId, img, job.attempt + 1);
+  }, delay);
+}
+
 /**
  * 取真实封面并贴到海报位上；取不到（后端返回空串 / 命令失败）就移除图片、
- * 保留后端背景生成的占位图——封面属「尽力而为」，不影响卡片其它信息。
+ * 保留占位图——封面属「尽力而为」，不影响卡片其它信息。
  *
- * 后端 `item_cover` 现在**只读本地文件、不联网**（封面由导入后的一次后台任务从
- * 列表页卡片逐张下载），所以每张卡片可以各自独立重试、不必串行排队：请求本身很廉价，
- * 第一次没命中会顺手挂起一次「按源抓封面」，之后各卡片陆续能拿到。
+ * 后端只读本地文件。视口附近的卡片共用一条有限队列去取，没命中的会隔几秒再试，
+ * 给后台按源抓封面留出时间。
  */
 /**
  * 按封面真实比例塑造卡片外形。
@@ -617,50 +697,22 @@ function fitCardToPoster(img) {
 }
 
 function loadCover(itemId, img) {
-  (async () => {
-    const cached = coverCache.get(itemId);
-    if (cached) {
-      img.src = cached;
-      fitCardToPoster(img);
-      return;
-    }
-    // 后台按源抓封面是**串行**的（一次列表页 ≈ 每张 1~3s），整页几十张可能耗时两三分钟，
-    // 因此重试窗口要给足：最多 60 次 × 3s ≈ 180s，够后台把整页封面下完；命中即停。
-    // 注意：`buildCard` 先调用本函数、卡片随后才被 append 进 DOM，因此这里**不能**在
-    // 首次取值之前检查 `img.isConnected`——那会让每张卡片都直接早退、永不调用后端。
-    // 检查放到每次取值之后：只在真正要贴图 / 继续重试前判断卡片是否还在页面上。
-    for (let attempt = 0; attempt < 60; attempt += 1) {
-      let src = '';
-      try {
-        src = await invoke('item_cover', { itemId });
-      } catch (err) {
-        src = '';
-      }
-      if (src) {
-        if (img.isConnected) {
-          coverCache.set(itemId, src);
-          img.src = src;
-          fitCardToPoster(img);
-          // 主机模式环境底正展示该条目：封面刚到就立刻替换渐变兜底
-          if (consoleOn && consoleAmbientId === itemId) {
-            paintConsoleAmbient(consoleItemById(itemId), true);
-          }
-        }
-        return;
-      }
-      if (!img.isConnected) {
-        return; // 卡片已被重渲染 / 切走：放弃取值，等新卡片再取
-      }
-      await sleep(3000);
-    }
-    // 反复取不到：移除图片，保留占位图（封面属「尽力而为」）
-    img.remove();
-  })();
-}
-
-/** 等待若干毫秒（封面重试用）。 */
-function sleep(ms) {
-  return new Promise((resolve) => setTimeout(resolve, ms));
+  const cached = coverCache.get(itemId);
+  if (cached) {
+    img.src = cached;
+    fitCardToPoster(img);
+    return;
+  }
+  // 只给视口附近的卡片要图。整墙同时调用 `item_cover` 会把界面打卡。
+  // `buildCard` 可能在插入 DOM 之前就调用这里：IntersectionObserver 允许先观察，
+  // 插进页面并进入视口后再真正取值。
+  img.dataset.coverId = itemId;
+  const observer = getCoverObserver();
+  if (observer) {
+    observer.observe(img);
+    return;
+  }
+  startCoverLoad(itemId, img, 0);
 }
 
 function buildCard(item) {
@@ -1208,12 +1260,20 @@ async function play(itemId, startMs, item) {
   revealPlayerBar();
 }
 
+/** 上一拍心跳还没回来时不要再发一拍。命令堆在主线程上时，界面会越来越顿。 */
+let tickInFlight = false;
+
 /** 统一心跳：单路走 `tick`，多屏走 `multi_status`（两者都由后端顺带落库进度）。 */
 function startTick() {
   stopTick();
+  lastBarSig = '';
   tickTimer = setInterval(() => {
-    if (inMulti) multiTick();
-    else tick();
+    if (tickInFlight) return;
+    tickInFlight = true;
+    const job = inMulti ? multiTick() : tick();
+    Promise.resolve(job).finally(() => {
+      tickInFlight = false;
+    });
   }, 400);
 }
 
@@ -1370,12 +1430,14 @@ function hidePlayerBar() {
 
 function revealPlayerBar() {
   if (!playingId) return;
-  if (playerBarHidden) {
+  const wasHidden = playerBarHidden;
+  if (wasHidden) {
     playerBarHovered = false;
     showPlayerBar();
   }
   schedulePlayerBarHide();
-  updateSubtitleStage();
+  // 条已经在的时候，鼠标移动只需要续命，不必每次都改字幕位置
+  if (wasHidden) updateSubtitleStage();
 }
 
 function schedulePlayerBarHide() {
@@ -1400,17 +1462,37 @@ function schedulePlayerBarHide() {
   }, PLAYER_BAR_IDLE_MS);
 }
 
+/** 悬浮条上一次已经画过的状态。秒数和进度格都没变就不再跨窗口发事件。 */
+let lastBarSig = '';
+
 /** 把播放状态推给悬浮控制条（进度 / 暂停态 / 倍速 / 在线字幕入口）。 */
-function pushPlayerBarState() {
+function pushPlayerBarState(force) {
   if (!emit) return;
+  const title = els['pb-title'].textContent || '—';
+  const positionMs = lastPositionMs || 0;
+  const durationMs = currentDurationMs || 0;
+  const permille = durationMs > 0 ? Math.round((positionMs / durationMs) * 1000) : 0;
+  const sublive = !!(playingId && subCtx().entryVisible) && !liveOn(null);
+  const sig = [
+    title,
+    paused ? 1 : 0,
+    Math.floor(positionMs / 1000),
+    Math.floor(durationMs / 1000),
+    permille,
+    formatRate(playbackRate),
+    rateOverlayOpen ? 1 : 0,
+    sublive ? 1 : 0,
+  ].join('|');
+  if (!force && sig === lastBarSig) return;
+  lastBarSig = sig;
   emit('player-bar-state', {
-    title: els['pb-title'].textContent || '—',
+    title,
     paused,
-    positionMs: lastPositionMs,
-    durationMs: currentDurationMs,
+    positionMs,
+    durationMs,
     rate: formatRate(playbackRate),
     rateOpen: rateOverlayOpen,
-    sublive: !!(playingId && subCtx().entryVisible) && !liveOn(null),
+    sublive,
   }).catch(() => {});
 }
 
@@ -1503,8 +1585,8 @@ function handlePlayerBarAction(msg) {
       else schedulePlayerBarHide();
       break;
     case 'ready':
-      // 悬浮窗晚于本页加载完：主动要一次当前状态
-      pushPlayerBarState();
+      // 悬浮窗晚于本页加载完：主动要一次当前状态（即使数值没变也要推）
+      pushPlayerBarState(true);
       break;
     default:
       break;
@@ -2440,18 +2522,9 @@ async function loadSeriesPeers(itemId, seriesNames, seq) {
     if (peer.hasPoster) {
       const img = document.createElement('img');
       img.alt = peer.title || '';
-      const cached = coverCache.get(peer.itemId);
-      if (cached) {
-        img.src = cached;
-      } else {
-        invoke('item_cover', { itemId: peer.itemId })
-          .then((src) => {
-            if (!src) return;
-            coverCache.set(peer.itemId, src);
-            if (img.isConnected) img.src = src;
-          })
-          .catch(() => {});
-      }
+      requestCover(peer.itemId).then((src) => {
+        if (src && img.isConnected) img.src = src;
+      });
       cover.appendChild(img);
     }
     card.appendChild(cover);
@@ -2664,19 +2737,9 @@ async function loadDetail(itemId, seq) {
       els['detail-poster'].classList.toggle('portrait', ratio < 1);
     });
     els['detail-poster'].appendChild(img);
-    const cached = coverCache.get(itemId);
-    if (cached) {
-      img.src = cached;
-    } else {
-      invoke('item_cover', { itemId })
-        .then((src) => {
-          if (src && seq === detailSeq) {
-            coverCache.set(itemId, src);
-            img.src = src;
-          }
-        })
-        .catch(() => {});
-    }
+    requestCover(itemId).then((src) => {
+      if (src && seq === detailSeq) img.src = src;
+    });
   } else {
     els['detail-poster'].appendChild(el('div', 'detail-poster-empty', '暂无封面'));
   }
@@ -6187,6 +6250,7 @@ function consoleVisibleItems() {
 }
 
 function renderConsole() {
+  if (coverObserver) coverObserver.disconnect();
   const home = consoleScreen === 'home';
   els['c-screen-home'].classList.toggle('hidden', !home);
   els['c-screen-lib'].classList.toggle('hidden', home);
@@ -6688,10 +6752,8 @@ async function bindNativeEvents() {
   });
   // 悬浮控制条：条上操作一律转发回本页执行，状态由本页统一推送
   await listen('player-bar-action', (event) => handlePlayerBarAction(event && event.payload));
-  // 窗口尺寸变化后悬浮层要重新贴到右下角（位置由后端按主窗口换算）
-  window.addEventListener('resize', () => {
-    if (rateOverlayOpen) invoke('open_rate_overlay').catch(() => {});
-  });
+  // 窗口尺寸变化后悬浮层由后端按主窗口重贴，这里不再发一次开层命令
+  // （那会在拖动窗口时再做一遍摆放，和后端的几何刷新叠在一起）。
   // 原生画面窗口截获的方向键：焦点落在画面上时页面收不到 keydown，由后端转发虚拟键码
   const VK_TO_KEY = { 0x25: 'ArrowLeft', 0x26: 'ArrowUp', 0x27: 'ArrowRight', 0x28: 'ArrowDown' };
   await listen('player-key', (event) => {

@@ -68,6 +68,12 @@ pub trait SearchStore: Send + Sync {
 
     /// 某条目的进度事实。
     fn progress_state(&self, item_id: &ItemId) -> Result<ProgressState>;
+
+    /// 全库进度，一次读出。
+    ///
+    /// 海报墙要给每条结果附上进度，「最近观看」排序也要读它。逐条查询会在主线程上
+    /// 打出数千次往返，翻库时就能感觉到卡顿。
+    fn all_progress(&self) -> Result<BTreeMap<String, ProgressState>>;
 }
 
 /// 检索编排。
@@ -108,6 +114,12 @@ impl SearchService {
         };
 
         let all_tags = store.all_item_tags()?;
+        // 「最近观看」才需要进度；其它排序一次都不读进度表。
+        let progress = if query.sort == SortMode::LastWatched {
+            store.all_progress()?
+        } else {
+            BTreeMap::new()
+        };
         let mut decorated: Vec<(SortKey, SearchHit)> = Vec::new();
         for item in store.items()? {
             if let Some(hit) = &text_hit {
@@ -119,7 +131,7 @@ impl SearchService {
             if !matches_filters(&query.filters, &tags) {
                 continue;
             }
-            let key = sort_key(store, &item, query.sort)?;
+            let key = sort_key(&item, query.sort, progress.get(&item.id.0).copied());
             decorated.push((key, SearchHit { item, tags }));
         }
 
@@ -137,21 +149,21 @@ impl SearchService {
     }
 }
 
-/// 构造排序键。只有「最近观看」需要额外读进度，其余模式不产生多余查询。
-fn sort_key(store: &dyn SearchStore, item: &MediaItem, sort: SortMode) -> Result<SortKey> {
+/// 构造排序键。`progress` 只在「最近观看」时有值，其余模式不产生多余查询。
+fn sort_key(item: &MediaItem, sort: SortMode, progress: Option<ProgressState>) -> SortKey {
     let last_watched_at = if sort == SortMode::LastWatched {
-        store.progress_state(&item.id)?.last_watched_at
+        progress.and_then(|state| state.last_watched_at)
     } else {
         None
     };
-    Ok(SortKey {
+    SortKey {
         added_at: item.created_at.unwrap_or(0),
         title: item.title.clone(),
         year: item.year,
         rating: item.rating,
         duration_ms: item.duration_ms,
         last_watched_at,
-    })
+    }
 }
 
 /// Fisher–Yates 洗牌（xorshift 随机源）：随机排序每次查询都会得到新的顺序。
@@ -258,6 +270,10 @@ mod tests {
 
         fn progress_state(&self, item_id: &ItemId) -> Result<ProgressState> {
             Ok(self.progress.get(&item_id.0).copied().unwrap_or_default())
+        }
+
+        fn all_progress(&self) -> Result<BTreeMap<String, ProgressState>> {
+            Ok(self.progress.clone())
         }
     }
 

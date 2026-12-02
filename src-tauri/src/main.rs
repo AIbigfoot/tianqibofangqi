@@ -40,7 +40,7 @@ use cinema_app::import_service::{ImportService, ImportStore, ScanControl, ScanRe
 use cinema_app::metadata_service::{MetadataService, MetadataStore};
 use cinema_app::playback_service::{PlaybackService, PreviewRequest};
 use cinema_app::portability_service::PortabilityService;
-use cinema_app::progress_service::ProgressService;
+use cinema_app::progress_service::{ProgressService, ProgressStore};
 use cinema_app::search_service::{SearchQuery, SearchService, SearchStore};
 use cinema_domain::error::{PortError, Result as PortResult};
 use cinema_domain::model::{
@@ -74,6 +74,16 @@ use store::DbStore;
 
 /// 画面下方留给 webview 控制条的高度（与前端 CSS 一致）。
 const CONTROL_BAR_PX: i32 = 76;
+
+/// 播放进度落库间隔。
+///
+/// 心跳大约 400ms 一次，但每次落库都会重写「观看状态」派生标签并重建全文索引。
+/// 跟着心跳走会让数据库锁周期性卡住翻库、封面这些同样要拿锁的界面操作。
+/// 位置每 5 秒写一次；「已看 / 在看」只有跨过门槛才重写标签。
+const PROGRESS_SAVE_INTERVAL: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// 封面 data URL 的内存缓存上限。超过后丢掉一半，避免长会话把海报字节都堆在内存里。
+const COVER_CACHE_CAP: usize = 128;
 
 /// 同时播放上限在 `setting` 表中的键（PRD FR-06「路数上限」：默认 4，可调）。
 const KEY_MAX_SCREENS: &str = "multi_screen.max_screens";
@@ -141,6 +151,20 @@ struct ScreenSlot {
     stream_bytes: u64,
     /// 该格开始装载的时刻：用于判断「已显示但迟迟读不到媒体」，见 `check_slot_load_timeout`。
     opened_at: std::time::Instant,
+    /// 最近一次心跳读到的进度。界面只读这份快照，避免同一拍里反复向 mpv 要属性。
+    last_position_ms: i64,
+    last_duration_ms: Option<i64>,
+    last_ended: bool,
+    /// 上次把进度写入数据库的时刻，以及当时的「已看」结论。
+    progress_saved_at: Option<std::time::Instant>,
+    progress_saved_watched: Option<bool>,
+}
+
+/// 已编码封面。按文件名缓存，文件大小或修改时间变了就重新读。
+struct CachedCover {
+    modified_ms: u128,
+    len: u64,
+    data_url: String,
 }
 
 /// 应用状态：装配结果 + 播放期可变状态。
@@ -179,6 +203,8 @@ struct AppState {
     player_extra_reserve: AtomicI32,
     /// 当前播放倍速（1.0 为原速）。倍速面板在独立悬浮层里，需要跨窗口共享这一值。
     playback_rate: Mutex<f64>,
+    /// 封面 data URL 缓存（文件名 → 字节）。翻库时同一张图会被反复来取。
+    cover_cache: Mutex<std::collections::HashMap<String, CachedCover>>,
 }
 
 // ---------------------------------------------------------------------------
@@ -2041,7 +2067,12 @@ fn slot_ended(state: &AppState, slot: u32, core: &Arc<MpvPlayerCore>) -> bool {
 /// 常见于「下载中断的不完整文件」与「网络盘路径不可读」：mpv 不会报错，只是永远
 /// 没有画面，用户看到的就是一片黑。这里给出可读的故障提示，避免无从判断。
 /// 在线流（`stream`）不适用：下载中读不到时长是常态。
-fn check_slot_load_timeout(state: &AppState, slot: u32, core: &Arc<MpvPlayerCore>) {
+fn check_slot_load_timeout(
+    state: &AppState,
+    slot: u32,
+    position_ms: Option<i64>,
+    duration_ms: Option<i64>,
+) {
     const LOAD_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(12);
     let Some((elapsed, has_stream, has_fault)) = state.screens.lock().ok().and_then(|map| {
         map.get(&slot)
@@ -2052,7 +2083,7 @@ fn check_slot_load_timeout(state: &AppState, slot: u32, core: &Arc<MpvPlayerCore
     if has_stream || has_fault || elapsed < LOAD_TIMEOUT {
         return;
     }
-    if core.duration_ms().is_some() || core.position_ms().is_some() {
+    if duration_ms.is_some() || position_ms.is_some() {
         return;
     }
     diag(&format!("[播放] 第 {slot} 格装载超时（读不到时长与播放位置）"));
@@ -2091,13 +2122,69 @@ fn poll_screens(state: &AppState) {
         if let Some(stream) = slot_stream(state, slot) {
             nudge_online_slot(state, slot, &stream, &core);
         }
+        let position = core.position_ms();
+        let duration = core.duration_ms();
         // 本地文件迟迟读不出媒体信息：给出明确原因，而不是一直黑屏
-        check_slot_load_timeout(state, slot, &core);
+        check_slot_load_timeout(state, slot, position, duration);
+        let position_ms = position.unwrap_or(0);
+        let ended = slot_ended(state, slot, &core);
+        if let Ok(mut screens) = state.screens.lock() {
+            if let Some(entry) = screens.get_mut(&slot) {
+                entry.last_position_ms = position_ms;
+                entry.last_duration_ms = duration;
+                entry.last_ended = ended;
+            }
+        }
+        maybe_save_slot_progress(state, slot, position_ms, duration);
+    }
+}
 
-        if let Some(item_id) = slot_item(state, slot) {
-            let position = core.position_ms().unwrap_or(0);
-            let duration = core.duration_ms();
-            let _ = ProgressService::report(state.store.as_ref(), &item_id, position, duration);
+/// 把一格的播放位置落库，但不要跟着心跳的节奏走。
+///
+/// 过了记录门槛之后，每 5 秒写一次位置即可。观看状态标签和全文索引只在
+/// 「在看 / 已看」发生变化时重算——那一步比写一行进度贵得多，也是播放时
+/// 界面一顿一顿的主要原因。关闭播放时 `finish_slot_progress` 仍会立刻收尾。
+fn maybe_save_slot_progress(state: &AppState, slot: u32, position_ms: i64, duration_ms: Option<i64>) {
+    if !ResumePolicy::should_record(position_ms, duration_ms) {
+        return;
+    }
+    let watched = ResumePolicy::is_watched(position_ms, duration_ms);
+    let Some((item_id, watch_changed)) = state.screens.lock().ok().and_then(|screens| {
+        let entry = screens.get(&slot)?;
+        let interval_due = entry
+            .progress_saved_at
+            .map(|at| at.elapsed() >= PROGRESS_SAVE_INTERVAL)
+            .unwrap_or(true);
+        let watch_changed = entry.progress_saved_watched != Some(watched);
+        if !interval_due && !watch_changed {
+            return None;
+        }
+        Some((entry.item_id.clone(), watch_changed))
+    }) else {
+        return;
+    };
+
+    let wrote = if watch_changed {
+        // 标签变化才走完整上报（写进度 + 派生标签 + 重建索引）
+        ProgressService::report(state.store.as_ref(), &item_id, position_ms, duration_ms).unwrap_or(false)
+    } else {
+        ProgressStore::put(
+            state.store.as_ref(),
+            &item_id,
+            Progress {
+                position_ms,
+                duration_ms,
+            },
+        )
+        .is_ok()
+    };
+    if !wrote {
+        return;
+    }
+    if let Ok(mut screens) = state.screens.lock() {
+        if let Some(entry) = screens.get_mut(&slot) {
+            entry.progress_saved_at = Some(std::time::Instant::now());
+            entry.progress_saved_watched = Some(watched);
         }
     }
 }
@@ -2134,14 +2221,17 @@ fn multi_view(state: &AppState) -> MultiScreenView {
         let Some(entry) = entries.get(&slot) else {
             continue;
         };
-        let (playing, position_ms, duration_ms, ended) = match state.factory.screen(slot) {
-            Some(core) => (
+        // 进度用心跳写好的快照。这里再向 mpv 要一遍会在界面线程上卡住（多屏状态
+        // 以前就是同步命令），网络不稳时一次属性读取就能把整窗拖住。
+        let (playing, position_ms, duration_ms, ended) = if state.factory.screen(slot).is_some() {
+            (
                 true,
-                core.position_ms().unwrap_or(0),
-                core.duration_ms(),
-                slot_ended(state, slot, &core),
-            ),
-            None => (false, 0, None, false),
+                entry.last_position_ms,
+                entry.last_duration_ms,
+                entry.last_ended,
+            )
+        } else {
+            (false, 0, None, false)
         };
         slots.push(MultiSlotView {
             slot,
@@ -2826,8 +2916,19 @@ fn online_import(
 ///
 /// 抓取失败（站点不可达、yt-dlp 缺失、封面本就没有）一律返回空串——这不是错误。
 #[tauri::command]
-fn item_cover(state: State<'_, AppState>, item_id: String) -> std::result::Result<String, String> {
-    let (item, src) = load_item(&state, &item_id)?;
+async fn item_cover(app: AppHandle, item_id: String) -> std::result::Result<String, String> {
+    // 读文件和 base64 都在阻塞线程上做。这是同步命令时，翻开海报墙会在主线程上
+    // 连续编码几十张图，界面就会一卡一卡的。
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        item_cover_blocking(&state, &item_id)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+fn item_cover_blocking(state: &AppState, item_id: &str) -> std::result::Result<String, String> {
+    let (item, src) = load_item(state, item_id)?;
     let Some(poster) = item.poster_id.as_deref() else {
         return Ok(String::new());
     };
@@ -2836,16 +2937,51 @@ fn item_cover(state: State<'_, AppState>, item_id: String) -> std::result::Resul
         return Ok(String::new());
     }
     let path = poster_dir()?.join(poster);
-    if !path.is_file() {
-        // 后台按「源」补抓：本次返回空串，前端稍后重试
-        spawn_cover_fetch(&state, &src);
-        return Ok(String::new());
+    let meta = match std::fs::metadata(&path) {
+        Ok(meta) if meta.is_file() => meta,
+        _ => {
+            // 后台按「源」补抓：本次返回空串，前端稍后重试
+            spawn_cover_fetch(state, &src);
+            return Ok(String::new());
+        }
+    };
+    let modified_ms = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    let len = meta.len();
+    if let Ok(cache) = state.cover_cache.lock() {
+        if let Some(hit) = cache.get(poster) {
+            if hit.modified_ms == modified_ms && hit.len == len {
+                return Ok(hit.data_url.clone());
+            }
+        }
     }
     let bytes = match std::fs::read(&path) {
         Ok(bytes) => bytes,
         Err(_) => return Ok(String::new()),
     };
-    Ok(format!("data:image/jpeg;base64,{}", base64_encode(&bytes)))
+    let data_url = image_data_url(&bytes);
+    if let Ok(mut cache) = state.cover_cache.lock() {
+        if cache.len() >= COVER_CACHE_CAP {
+            let drop_n = cache.len() / 2;
+            let stale: Vec<String> = cache.keys().take(drop_n).cloned().collect();
+            for key in stale {
+                cache.remove(&key);
+            }
+        }
+        cache.insert(
+            poster.to_owned(),
+            CachedCover {
+                modified_ms,
+                len,
+                data_url: data_url.clone(),
+            },
+        );
+    }
+    Ok(data_url)
 }
 
 /// 在后台为某个在线源抓一遍列表页封面（同一源在途时只抓一次）。任何失败都静默忽略。
@@ -3837,8 +3973,21 @@ fn import_library(
 /// 组合筛选与排序全部由 L1 [`SearchService`] 走 L2 规则完成，
 /// 本函数只负责把结果翻译成界面视图。
 #[tauri::command]
-fn search_items(
-    state: State<'_, AppState>,
+async fn search_items(
+    app: AppHandle,
+    query: SearchQueryView,
+) -> std::result::Result<Vec<ItemView>, String> {
+    // 全库检索会扫条目、标签和进度。同步命令跑在主线程上，库一大翻页就会卡住。
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        search_items_blocking(&state, query)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+fn search_items_blocking(
+    state: &AppState,
     query: SearchQueryView,
 ) -> std::result::Result<Vec<ItemView>, String> {
     let hits = SearchService::search(
@@ -3851,7 +4000,7 @@ fn search_items(
     )
     .map_err(|e| e.reason().to_string())?;
 
-    // 缺失标记一次取全量，避免逐条目回查数据库
+    // 缺失标记与进度都一次取全量，避免逐条目回查数据库
     let missing: std::collections::BTreeSet<String> = {
         let db = state.db.lock().map_err(|_| "数据库锁不可用".to_string())?;
         MediaItemRepo::missing_ids(db.conn())
@@ -3860,19 +4009,19 @@ fn search_items(
             .map(|id| id.0)
             .collect()
     };
+    let progress = SearchStore::all_progress(state.store.as_ref())
+        .map_err(|e| e.reason().to_string())?;
 
     let mut out = Vec::with_capacity(hits.len());
     for hit in hits {
         let item = hit.item;
-        let progress = state
-            .store
-            .progress_state(&item.id)
-            .map_err(|e| e.reason().to_string())?;
-        // 续播文案的百分比同样出自 L2 规则，不在界面层另算一遍
+        let row = progress.get(item.id.as_str()).copied().unwrap_or_default();
+        // 续播文案的百分比同样出自 L2 规则，不在界面层另算一遍。
+        // 没有进度行时位置是 0，续播规则不会给出提示。
         let offer = ResumePolicy::resume_offer(
-            Some(Progress {
-                position_ms: progress.position_ms,
-                duration_ms: progress.duration_ms,
+            progress.get(item.id.as_str()).map(|_| Progress {
+                position_ms: row.position_ms,
+                duration_ms: row.duration_ms,
             }),
             item.duration_ms,
         );
@@ -3883,9 +4032,9 @@ fn search_items(
             id: item.id.as_str().to_string(),
             title: item.title,
             duration_ms: item.duration_ms,
-            position_ms: progress.position_ms,
+            position_ms: row.position_ms,
             resume_percent: offer.map(|o| o.percent),
-            watched: progress.watched,
+            watched: row.watched,
             missing: missing.contains(item.id.as_str()),
             has_poster,
         });
@@ -4181,6 +4330,11 @@ fn finish_open_player(
                 stream_retry_at: None,
                 stream_bytes: 0,
                 opened_at: std::time::Instant::now(),
+                last_position_ms: 0,
+                last_duration_ms: None,
+                last_ended: false,
+                progress_saved_at: None,
+                progress_saved_watched: None,
             },
         );
     }
@@ -4253,24 +4407,16 @@ fn tick_inner(state: &AppState) -> std::result::Result<PlaybackStatusView, Strin
     };
 
     if let Some(slot) = current_slot(state) {
-        if let Some(core) = state.factory.screen(slot) {
-            status.playing = true;
-            status.ended = slot_ended(state, slot, &core);
-            status.position_ms = core.position_ms().unwrap_or(0);
-            status.duration_ms = core.duration_ms();
-            // 在线源：装载成功前提示「正在准备」；下载失败时把原因交给界面弹一次
-            status.buffering = status.duration_ms.is_none()
-                && state
-                    .screens
-                    .lock()
-                    .ok()
-                    .and_then(|map| map.get(&slot).map(|entry| entry.stream.is_some()))
-                    .unwrap_or(false);
-            status.fault = state
-                .screens
-                .lock()
-                .ok()
-                .and_then(|map| map.get(&slot).and_then(|entry| entry.fault.clone()));
+        if state.factory.screen(slot).is_some() {
+            if let Some(entry) = state.screens.lock().ok().and_then(|map| map.get(&slot).cloned()) {
+                status.playing = true;
+                status.ended = entry.last_ended;
+                status.position_ms = entry.last_position_ms;
+                status.duration_ms = entry.last_duration_ms;
+                // 在线源：装载成功前提示「正在准备」；下载失败时把原因交给界面弹一次
+                status.buffering = status.duration_ms.is_none() && entry.stream.is_some();
+                status.fault = entry.fault;
+            }
         }
     }
 
@@ -4416,6 +4562,24 @@ const RATE_OVERLAY_LABEL: &str = "rate-overlay";
 const RATE_OVERLAY_W: f64 = 344.0;
 const RATE_OVERLAY_H: f64 = 236.0;
 
+/// 悬浮层是否正显示。窗口拖动时系统会连发移动事件；层藏着就什么都不用做。
+static PLAYER_BAR_SHOWN: AtomicBool = AtomicBool::new(false);
+static RATE_OVERLAY_SHOWN: AtomicBool = AtomicBool::new(false);
+
+/// 主窗口上一次用来摆悬浮层的几何。位置没变就不要再 `set_size` / `set_position`：
+/// WebView2 每次改尺寸都会重铺合成器，拖动窗口时这是明显的卡顿来源。
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct WindowGeom {
+    x: i32,
+    y: i32,
+    width: u32,
+    height: u32,
+}
+
+static LAST_MAIN_GEOM: Mutex<Option<WindowGeom>> = Mutex::new(None);
+static PLAYER_BAR_PLACED: Mutex<Option<WindowGeom>> = Mutex::new(None);
+static RATE_OVERLAY_PLACED: Mutex<Option<WindowGeom>> = Mutex::new(None);
+
 /// 打开「倍速」悬浮层。
 ///
 /// 画面是主窗口里的原生 mpv 子窗口，恒压在网页层之上；把面板做成**独立的透明窗口**
@@ -4431,6 +4595,7 @@ fn open_rate_overlay(app: AppHandle, state: State<'_, AppState>) -> std::result:
         })?;
     place_rate_overlay(&app, &win).map_err(|e| e.to_string())?;
     win.show().map_err(|e| e.to_string())?;
+    RATE_OVERLAY_SHOWN.store(true, Ordering::Release);
     let rate = state.playback_rate.lock().map(|r| *r).unwrap_or(1.0);
     let _ = app.emit_to("main", "rate-overlay-visible", true);
     let _ = win.emit("rate-overlay-show", rate);
@@ -4440,6 +4605,7 @@ fn open_rate_overlay(app: AppHandle, state: State<'_, AppState>) -> std::result:
 /// 收起倍速悬浮层（窗口保留，下次打开免去重建开销）。
 #[tauri::command]
 fn close_rate_overlay(app: AppHandle) {
+    RATE_OVERLAY_SHOWN.store(false, Ordering::Release);
     if let Some(win) = app.get_webview_window(RATE_OVERLAY_LABEL) {
         let _ = win.hide();
     }
@@ -4464,11 +4630,9 @@ fn place_rate_overlay(app: &AppHandle, win: &tauri::WebviewWindow) -> tauri::Res
     let height = (RATE_OVERLAY_H * scale).round() as u32;
     let margin = (12.0 * scale).round() as i32;
     let bar = (CONTROL_BAR_PX as f64 * scale).round() as i32;
-    win.set_size(tauri::PhysicalSize::new(width, height))?;
     let x = pos.x + size.width as i32 - width as i32 - margin;
     let y = pos.y + size.height as i32 - bar - height as i32 - margin;
-    win.set_position(tauri::PhysicalPosition::new(x, y))?;
-    Ok(())
+    place_overlay_if_moved(win, &RATE_OVERLAY_PLACED, x, y, width, height)
 }
 
 /// 播放控制条悬浮层的窗口标签（逻辑高度与主页面共用 `CONTROL_BAR_PX`）。
@@ -4508,6 +4672,7 @@ fn open_player_bar(app: AppHandle) -> std::result::Result<(), String> {
         diag(&format!("控制条显示失败: {e}"));
         e.to_string()
     })?;
+    PLAYER_BAR_SHOWN.store(true, Ordering::Release);
     Ok(())
 }
 
@@ -4568,6 +4733,7 @@ fn build_overlay_window(
 /// 收起控制条悬浮层（窗口保留，下次播放免去重建开销）。
 #[tauri::command]
 fn close_player_bar(app: AppHandle) {
+    PLAYER_BAR_SHOWN.store(false, Ordering::Release);
     if let Some(win) = app.get_webview_window(PLAYER_BAR_LABEL) {
         let _ = win.hide();
     }
@@ -4582,22 +4748,84 @@ fn place_player_bar(app: &AppHandle, win: &tauri::WebviewWindow) -> tauri::Resul
     let size = main.inner_size()?;
     let pos = main.inner_position()?;
     let height = (CONTROL_BAR_PX as f64 * scale).round() as u32;
-    win.set_size(tauri::PhysicalSize::new(size.width, height))?;
     let x = pos.x;
     let y = pos.y + size.height as i32 - height as i32;
-    win.set_position(tauri::PhysicalPosition::new(x, y))?;
+    place_overlay_if_moved(win, &PLAYER_BAR_PLACED, x, y, size.width, height)
+}
+
+/// 几何没变就跳过。尺寸变了才 `set_size`（这一步会让 WebView2 重铺），只是挪位置时只改坐标。
+fn place_overlay_if_moved(
+    win: &tauri::WebviewWindow,
+    slot: &Mutex<Option<WindowGeom>>,
+    x: i32,
+    y: i32,
+    width: u32,
+    height: u32,
+) -> tauri::Result<()> {
+    let next = WindowGeom {
+        x,
+        y,
+        width,
+        height,
+    };
+    let (size_changed, pos_changed) = {
+        let last = slot.lock().unwrap_or_else(|poison| poison.into_inner());
+        if *last == Some(next) {
+            return Ok(());
+        }
+        let size_changed = last
+            .map(|prev| prev.width != width || prev.height != height)
+            .unwrap_or(true);
+        let pos_changed = last.map(|prev| prev.x != x || prev.y != y).unwrap_or(true);
+        (size_changed, pos_changed)
+    };
+    // 锁要在改窗口之前放开：set_size / set_position 可能同步再派发一次移动事件。
+    if size_changed {
+        win.set_size(tauri::PhysicalSize::new(width, height))?;
+    }
+    if pos_changed {
+        win.set_position(tauri::PhysicalPosition::new(x, y))?;
+    }
+    *slot.lock().unwrap_or_else(|poison| poison.into_inner()) = Some(next);
     Ok(())
 }
 
 /// 主窗口尺寸或位置变化后，把已显示的悬浮层重新贴合（控制条贴底、倍速贴右下角）。
 fn refresh_overlay_geometry(app: &AppHandle) {
-    if let Some(win) = app.get_webview_window(PLAYER_BAR_LABEL) {
-        if win.is_visible().unwrap_or(false) {
+    let bar = PLAYER_BAR_SHOWN.load(Ordering::Acquire);
+    let rate = RATE_OVERLAY_SHOWN.load(Ordering::Acquire);
+    if !bar && !rate {
+        return;
+    }
+    let Some(main) = app.get_webview_window("main") else {
+        return;
+    };
+    let Ok(size) = main.inner_size() else {
+        return;
+    };
+    let Ok(pos) = main.inner_position() else {
+        return;
+    };
+    let geom = WindowGeom {
+        x: pos.x,
+        y: pos.y,
+        width: size.width,
+        height: size.height,
+    };
+    {
+        let mut last = LAST_MAIN_GEOM.lock().unwrap_or_else(|poison| poison.into_inner());
+        if *last == Some(geom) {
+            return;
+        }
+        *last = Some(geom);
+    }
+    if bar {
+        if let Some(win) = app.get_webview_window(PLAYER_BAR_LABEL) {
             let _ = place_player_bar(app, &win);
         }
     }
-    if let Some(win) = app.get_webview_window(RATE_OVERLAY_LABEL) {
-        if win.is_visible().unwrap_or(false) {
+    if rate {
+        if let Some(win) = app.get_webview_window(RATE_OVERLAY_LABEL) {
             let _ = place_rate_overlay(app, &win);
         }
     }
@@ -4607,6 +4835,7 @@ fn refresh_overlay_geometry(app: &AppHandle) {
 fn close_player(state: State<'_, AppState>, app: AppHandle) -> std::result::Result<(), String> {
     state.player_extra_reserve.store(0, Ordering::Relaxed);
     close_all_screens(&state);
+    PLAYER_BAR_SHOWN.store(false, Ordering::Release);
     if let Some(win) = app.get_webview_window(PLAYER_BAR_LABEL) {
         let _ = win.hide();
     }
@@ -4666,10 +4895,24 @@ fn multi_layouts() -> Vec<MultiLayoutView> {
 }
 
 /// 多屏整体状态（前端按固定节奏轮询）。
+///
+/// 与单路 `tick` 一样放到阻塞线程：轮询会读 mpv 并写进度，同步命令跑在主线程上时
+/// 一次卡住的属性读取就会让整个界面假死。上一拍还没结束就直接复用快照。
 #[tauri::command]
-fn multi_status(state: State<'_, AppState>) -> std::result::Result<MultiScreenView, String> {
-    poll_screens(&state);
-    Ok(multi_view(&state))
+async fn multi_status(app: AppHandle) -> std::result::Result<MultiScreenView, String> {
+    let busy = TICK_BUSY.swap(true, Ordering::AcqRel);
+    let result = tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        if !busy {
+            poll_screens(&state);
+        }
+        Ok(multi_view(&state))
+    })
+    .await;
+    if !busy {
+        TICK_BUSY.store(false, Ordering::Release);
+    }
+    result.map_err(|e| e.to_string())?
 }
 
 /// 切换布局。格位数不足以容纳已开启窗口时拒绝，由用户先移除窗口。
@@ -4812,6 +5055,11 @@ fn multi_open(
                 stream_retry_at: None,
                 stream_bytes: 0,
                 opened_at: std::time::Instant::now(),
+                last_position_ms: 0,
+                last_duration_ms: None,
+                last_ended: false,
+                progress_saved_at: None,
+                progress_saved_watched: None,
             },
         );
     }
@@ -6067,22 +6315,26 @@ fn series_peers(
 
 /// 读一张刮削截图（`<数据目录>/shots/<file_name>`），返回 data URL。
 #[tauri::command]
-fn item_screenshot(
-    state: State<'_, AppState>,
+async fn item_screenshot(
     item_id: String,
     file_name: String,
 ) -> std::result::Result<String, String> {
-    let _ = (state, item_id);
+    let _ = item_id;
     // 边界校验：文件名来自库内登记，不接受任何路径分隔
     if file_name.contains('/') || file_name.contains('\\') || file_name.contains("..") {
         return Ok(String::new());
     }
     let path = data_dir()?.join("shots").join(&file_name);
-    if !path.is_file() {
-        return Ok(String::new());
-    }
-    let bytes = std::fs::read(&path).map_err(|e| e.to_string())?;
-    Ok(image_data_url(&bytes))
+    // 读图与编码不占用主线程：详情页会一次要多张截图。
+    tauri::async_runtime::spawn_blocking(move || {
+        if !path.is_file() {
+            return Ok(String::new());
+        }
+        let bytes = std::fs::read(&path).map_err(|e| e.to_string())?;
+        Ok(image_data_url(&bytes))
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 /// 详情页截图的目标张数：不足时从视频里按随机时间抽帧补满。
@@ -6428,6 +6680,7 @@ fn main() {
                 scraping: Arc::new(Mutex::new(std::collections::HashSet::new())),
                 player_extra_reserve: AtomicI32::new(0),
                 playback_rate: Mutex::new(1.0),
+                cover_cache: Mutex::new(std::collections::HashMap::new()),
             });
 
             // 【启动自愈】上次退出时仍在 `running` 的刮削已不可能完成，复位为 `pending`，
