@@ -4314,28 +4314,41 @@ async function loadOnlineSubtitle(sub, row) {
 }
 
 /**
- * 单路播放时字幕面板需要的底部让位高度（CSS 像素）。
+ * 从窗口底边到某个已显示元素上沿的距离（CSS 像素），再留出一点空隙。
  *
- * 原生画面窗口恒压在 WebView 之上：字幕菜单 / 弹层若落在画面区域内就会被盖住，
- * 点击还会落到画面上触发暂停，表现为「控件区域卡死」。打开面板时让画面向上收，
- * 由后端把画面宿主缩到控制条 + 让位高度之上。
+ * 控制条是独立悬浮窗，原生画面默认铺满整个客户区，会从上方盖住网页层。
+ * 设置面板、字幕菜单都用 `bottom: 控制条高度` 贴在条的上方，底边并不贴着窗口底边。
+ * 若只按面板自身高度把画面向上收，画面底边就会横着切进面板上半部分。
+ */
+function spaceFromWindowBottom(node, margin) {
+  if (!node) return 0;
+  const rect = node.getBoundingClientRect();
+  if (rect.height <= 0) return 0;
+  return Math.ceil(window.innerHeight - rect.top + margin);
+}
+
+/**
+ * 单路播放时面板需要的底部让位高度（CSS 像素）。
+ *
+ * 原生画面窗口恒压在 WebView 之上：设置面板 / 字幕菜单若落在画面区域内就会被盖住，
+ * 点击还会落到画面上触发暂停。打开面板时让画面向上收，收到面板上沿之上。
  */
 function panelReserveCss() {
   if (!playingId || inMulti) return 0;
   let need = 0;
   if (!els['subtitle-menu'].classList.contains('hidden')) {
-    need = Math.max(need, els['subtitle-menu'].getBoundingClientRect().height + 20);
+    need = Math.max(need, spaceFromWindowBottom(els['subtitle-menu'], 8));
   }
   for (const id of ['subtitle-privacy', 'subtitle-failure', 'subtitle-external']) {
     if (els[id].classList.contains('hidden')) continue;
     const card = els[id].querySelector('.modal-card');
-    need = Math.max(need, (card ? card.getBoundingClientRect().height : 320) + 32);
+    // 这些弹层贴着控制条上沿，卡片上沿才是画面该停住的位置
+    need = Math.max(need, card ? spaceFromWindowBottom(card, 12) : PLAYER_BAR_H + 352);
   }
   // 实时字幕显示期间常驻让出一条：叠层贴在控制条上沿，否则两行字幕同样被画面盖住
   if (liveOn(null)) need = Math.max(need, 96);
-  // 播放器设置面板：同样落在画面区域内，需让位
   if (!els['player-settings'].classList.contains('hidden')) {
-    need = Math.max(need, els['player-settings'].getBoundingClientRect().height + 20);
+    need = Math.max(need, spaceFromWindowBottom(els['player-settings'], 8));
   }
   return Math.ceil(need);
 }
