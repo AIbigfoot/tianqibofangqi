@@ -701,6 +701,12 @@ function buildCard(item) {
 
   if (item.missing) {
     card.appendChild(flag('missing', '文件缺失'));
+  } else if (item.downloadState === 'downloading') {
+    card.appendChild(flag('downloading', '下载中'));
+  } else if (item.downloadState === 'downloaded') {
+    card.appendChild(flag('downloaded', '已下载'));
+  } else if (item.downloadState === 'online') {
+    card.appendChild(flag('online', '在线'));
   } else if (item.watched) {
     card.appendChild(flag('watched', '已看'));
   }
@@ -1149,12 +1155,16 @@ async function play(itemId, startMs, item) {
   applyView();
   // 连接提示层：在线条目解析要联网，断网 / 代理未开时后端会等到超时才返回，
   // 这段时间必须有「正在连接」和返回出口，不能只剩一片黑。
-  // 尚未下载完的条目是「边下边播」，文案要说清它为什么需要联网。
+  // 在线源点播放就是在线播放；本地源仍用原来的连接文案。
   const pending = downloads.get(itemId);
   const downloading = pending && (pending.state === 'queued' || pending.state === 'running');
+  const playingItem = item || items.find((entry) => entry.id === itemId);
+  const onlineItem = !!(playingItem && playingItem.downloadState);
   showConnecting(
-    downloading
-      ? '该片尚未下载完成，正在获取视频流（需要网络 / 代理）…'
+    onlineItem
+      ? (downloading
+        ? '正在在线播放（下载保存在后台进行，需要网络）…'
+        : '正在连接，在线播放…')
       : '正在连接播放源…',
   );
   // 兜底看门狗：后端命令万一被卡住，到点也要把用户送回海报墙
@@ -1239,7 +1249,7 @@ async function tick() {
   if (!status.playing) {
     return;
   }
-  // 在线源（边下边播）：取流失败必须让用户看见原因，而不是「进度条在、画面不来」。
+  // 在线播放：取流失败必须让用户看见原因，而不是「进度条在、画面不来」。
   // 用常驻错误层而不是 toast：画面本身黑着，toast 一闪而过等于没有提示。
   if (status.fault) {
     if (status.fault !== lastFault) {
@@ -2445,6 +2455,10 @@ function applyDownloadView(view) {
   if (view.state === 'done' && detailItem && view.itemId === detailItem.id) {
     detailDownloaded = true;
   }
+  syncManageLibraryDownload(view);
+  if (view.state === 'done' || view.state === 'skipped') {
+    scheduleManageCountRefresh();
+  }
   if (!downloadPanelClosed) {
     els['download-panel'].classList.remove('hidden');
   }
@@ -2537,7 +2551,7 @@ function renderDownloadPanel() {
   }
 }
 
-/** 详情页：联网条目显示「下载视频」，并按任务状态渲染按钮文案与行内进度。 */
+/** 详情页：在线条目显示「下载保存」，并按任务状态渲染按钮文案与行内进度。 */
 function syncDetailDownload() {
   const btn = els['detail-download'];
   const status = els['detail-download-status'];
@@ -2553,7 +2567,7 @@ function syncDetailDownload() {
   const view = downloads.get(detailItem.id);
   if (!view) {
     btn.disabled = false;
-    btn.textContent = '下载视频';
+    btn.textContent = '下载保存';
     status.classList.add('hidden');
     return;
   }
@@ -2570,7 +2584,7 @@ function syncDetailDownload() {
           ? '已下载'
           : view.state === 'failed'
             ? '重试下载'
-            : '下载视频';
+            : '下载保存';
   if (view.state === 'done' || waiting) {
     status.classList.add('hidden');
     return;
@@ -2613,7 +2627,7 @@ async function downloadCurrentItem() {
     }
   } catch (err) {
     els['detail-download'].disabled = false;
-    els['detail-download'].textContent = '下载视频';
+    els['detail-download'].textContent = '下载保存';
     showToast(String(err));
   }
 }
@@ -2874,7 +2888,7 @@ async function loadDetail(itemId, seq) {
     return;
   }
 
-  // 联网源条目：详情里额外提供「下载视频」入口与进度；已下载完成的不再显示
+  // 在线源条目：详情里提供「下载保存」；已经保存的不再显示按钮
   detailOnline = !!data.online;
   detailDownloaded = !!data.downloaded;
 
@@ -2884,6 +2898,11 @@ async function loadDetail(itemId, seq) {
   if (data.releaseDate) meta.push(`发行 ${data.releaseDate}`);
   if (data.durationMs) meta.push(`时长 ${formatTime(data.durationMs)}`);
   if (data.rating) meta.push(`评分 ${Number(data.rating).toFixed(1)}`);
+  if (detailOnline) {
+    const task = downloads.get(itemId);
+    const saving = task && (task.state === 'running' || task.state === 'queued' || task.state === 'paused');
+    meta.push(detailDownloaded ? '已下载' : saving ? '下载中' : '在线');
+  }
   els['detail-meta'].textContent = meta.join(' · ') || '暂无发行信息';
 
   if (data.hasPoster) {
@@ -3217,6 +3236,11 @@ const MANAGE_STATES = {
 
 let manageSources = [];        // 最近一次 list_sources 的结果
 let manageSelectedId = null;   // 右栏当前展示的源；重新渲染时优先保留
+/** 在线源片库筛选：all | online | downloaded | downloading。 */
+let manageLibraryFilter = 'all';
+/** 库管理里勾选、准备「下载保存」的条目。 */
+const manageLibrarySelected = new Set();
+let manageLibrarySeq = 0;
 /** 源 id → 元数据覆盖统计（后端一次聚合全部源）。 */
 const manageStats = new Map();
 
@@ -3289,6 +3313,8 @@ async function renderManageList() {
   }
   if (!manageSources.some((source) => source.id === manageSelectedId)) {
     manageSelectedId = manageSources.length ? manageSources[0].id : null;
+    manageLibraryFilter = 'all';
+    manageLibrarySelected.clear();
   }
   renderManageSidebar();
   renderManageDetail();
@@ -3340,6 +3366,11 @@ function renderManageSidebar() {
     top.append(dot, el('span', 'mi-name', source.name), el('span', 'mi-count', `${source.itemCount} 条`));
     row.appendChild(top);
     row.appendChild(el('span', 'mi-path', source.location));
+    if (source.kind === 'online_site') {
+      const bits = [`在线 ${source.onlineCount || 0}`, `已下载 ${source.downloadedCount || 0}`];
+      if (source.downloadingCount) bits.push(`下载中 ${source.downloadingCount}`);
+      row.appendChild(el('span', 'mi-status', bits.join(' · ')));
+    }
     if (state.tone === 'bad') {
       const err = el('span', 'mi-err', source.lastError || '最近一次扫描失败');
       err.title = source.lastError || '最近一次扫描失败';
@@ -3351,6 +3382,8 @@ function renderManageSidebar() {
         return;
       }
       manageSelectedId = source.id;
+      manageLibraryFilter = 'all';
+      manageLibrarySelected.clear();
       renderManageSidebar();
       renderManageDetail();
     });
@@ -3369,7 +3402,7 @@ function renderManageDetail() {
     empty.append(
       el('div', 'manage-empty-mark', '库'),
       el('div', 'manage-empty-title', '还没有媒体源'),
-      el('div', 'manage-empty-sub', '回到顶栏点「添加目录」，选择本机文件夹后会自动扫描入库。'),
+      el('div', 'manage-empty-sub', '回到顶栏点「添加目录」加入本机文件夹，或点「添加源」把网站列表加入片库。'),
     );
     box.appendChild(empty);
     return;
@@ -3386,8 +3419,9 @@ function renderManageDetail() {
   head.appendChild(pill);
   box.appendChild(head);
 
+  const online = source.kind === 'online_site';
   const path = el('div', 'md-path');
-  path.appendChild(el('span', 'md-path-label', '目录'));
+  path.appendChild(el('span', 'md-path-label', online ? '列表页' : '目录'));
   path.appendChild(el('span', 'md-path-text', source.location));
   box.appendChild(path);
 
@@ -3404,63 +3438,88 @@ function renderManageDetail() {
     card.append(el('div', 'md-fact-label', label), el('div', 'md-fact-value', value));
     return card;
   };
-  facts.append(
-    fact('条目数', String(source.itemCount)),
-    fact('合并目录', String(extraRoots.length)),
-  );
+  if (online) {
+    facts.append(
+      fact('在线', String(source.onlineCount || 0)),
+      fact('已下载', String(source.downloadedCount || 0)),
+      fact('下载中', String(source.downloadingCount || 0)),
+      fact('条目数', String(source.itemCount)),
+    );
+  } else {
+    facts.append(
+      fact('条目数', String(source.itemCount)),
+      fact('合并目录', String(extraRoots.length)),
+    );
+  }
   box.appendChild(facts);
 
   // 元数据覆盖：每个字段的「有 / 总数」、抓取状态分布与缺失清单
   box.appendChild(buildManageMetaSection(source));
 
-  // 合并目录：只登记不移动文件，每个可单独解除
-  const rootsSec = el('section', 'md-section');
-  const rootsHead = el('div', 'md-section-head');
-  rootsHead.append(
-    el('span', 'md-section-title', '合并目录'),
-    el('span', 'md-section-note', extraRoots.length ? '只登记路径，不移动文件' : '未合并其它目录'),
-  );
-  rootsSec.appendChild(rootsHead);
-  if (extraRoots.length) {
-    const roots = el('div', 'md-roots');
-    for (const extra of extraRoots) {
-      const row = el('div', 'md-root');
-      const text = el('span', 'md-root-text', extra);
-      text.title = extra;
-      const detach = el('button', 'md-root-x', '×');
-      detach.type = 'button';
-      detach.title = '取消该目录与本源的合并，并清除其已入库条目（不删除硬盘文件）';
-      detach.addEventListener('click', () => detachRoot(source, extra));
-      row.append(text, detach);
-      roots.appendChild(row);
+  // 合并目录只对本地源有意义：在线源的列表来自网站，不登记本地文件夹
+  if (!online) {
+    const rootsSec = el('section', 'md-section');
+    const rootsHead = el('div', 'md-section-head');
+    rootsHead.append(
+      el('span', 'md-section-title', '合并目录'),
+      el('span', 'md-section-note', extraRoots.length ? '只登记路径，不移动文件' : '未合并其它目录'),
+    );
+    rootsSec.appendChild(rootsHead);
+    if (extraRoots.length) {
+      const roots = el('div', 'md-roots');
+      for (const extra of extraRoots) {
+        const row = el('div', 'md-root');
+        const text = el('span', 'md-root-text', extra);
+        text.title = extra;
+        const detach = el('button', 'md-root-x', '×');
+        detach.type = 'button';
+        detach.title = '取消该目录与本源的合并，并清除其已入库条目（不删除硬盘文件）';
+        detach.addEventListener('click', () => detachRoot(source, extra));
+        row.append(text, detach);
+        roots.appendChild(row);
+      }
+      rootsSec.appendChild(roots);
     }
-    rootsSec.appendChild(roots);
+    box.appendChild(rootsSec);
   }
-  box.appendChild(rootsSec);
 
-  // 入库：扫描主目录与合并目录、合并新目录、登记单个视频文件
+  // 本地源：扫描目录。在线源：刷新列表页，只补标题和元数据
   const intakeSec = el('section', 'md-section');
-  intakeSec.appendChild(el('div', 'md-section-title', '入库'));
+  intakeSec.appendChild(el('div', 'md-section-title', online ? '片源' : '入库'));
   const intake = el('div', 'md-actions');
+  if (online) {
+    const refreshBtn = el('button', 'btn primary', '刷新源');
+    refreshBtn.type = 'button';
+    refreshBtn.title = '重新读取列表页，把新标题、封面和详情补进片库。不下载视频，也不改已有进度和已下载文件';
+    refreshBtn.addEventListener('click', () => refreshOnlineSource(source));
+    intake.appendChild(refreshBtn);
+  } else {
+    const scan = el('button', 'btn primary', '扫描新视频');
+    scan.type = 'button';
+    scan.title = '重新扫描该目录（含合并目录），把新增视频入库';
+    scan.addEventListener('click', () => rescanSource(source));
 
-  const scan = el('button', 'btn primary', '扫描新视频');
-  scan.type = 'button';
-  scan.title = '重新扫描该目录（含合并目录），把新增视频入库';
-  scan.addEventListener('click', () => rescanSource(source));
+    const merge = el('button', 'btn', '合并目录');
+    merge.type = 'button';
+    merge.title = '把另一个目录登记到本媒体源（只登记，不移动文件）';
+    merge.addEventListener('click', () => mergeDirectory(source));
 
-  const merge = el('button', 'btn', '合并目录');
-  merge.type = 'button';
-  merge.title = '把另一个目录登记到本媒体源（只登记，不移动文件）';
-  merge.addEventListener('click', () => mergeDirectory(source));
+    const addVideos = el('button', 'btn', '添加视频');
+    addVideos.type = 'button';
+    addVideos.title = '选择视频文件登记到本媒体源（只登记，不移动文件）';
+    addVideos.addEventListener('click', () => addVideosToSource(source));
 
-  const addVideos = el('button', 'btn', '添加视频');
-  addVideos.type = 'button';
-  addVideos.title = '选择视频文件登记到本媒体源（只登记，不移动文件）';
-  addVideos.addEventListener('click', () => addVideosToSource(source));
-
-  intake.append(scan, merge, addVideos);
+    intake.append(scan, merge, addVideos);
+  }
   intakeSec.appendChild(intake);
   box.appendChild(intakeSec);
+
+  if (online) {
+    const library = el('section', 'md-section md-library');
+    library.id = 'md-library';
+    box.appendChild(library);
+    void loadManageLibrary(source);
+  }
 
   // 维护：按番号补齐全源元数据
   const maintainSec = el('section', 'md-section');
@@ -3478,12 +3537,12 @@ function renderManageDetail() {
   fill.addEventListener('click', () => scrapeMissing(source.id));
   maintain.appendChild(fill);
 
-  // 联网导入的源：额外提供整源下载（已在下载目录里的条目会直接标记完成）
-  if (source.kind === 'online_site') {
-    const download = el('button', 'btn', '下载全部视频');
+  // 在线源：整源「下载保存」是明确动作，已在下载目录里的条目会直接标成已下载
+  if (online) {
+    const download = el('button', 'btn', '下载保存全部');
     download.type = 'button';
     download.disabled = !source.itemCount;
-    download.title = '把该源的全部视频下载到「视频下载目录」，已存在的跳过';
+    download.title = '把该源尚未保存的视频下载到「视频下载目录」，并标为已下载。已存在的跳过';
     download.addEventListener('click', () => downloadWholeSource(source));
     maintain.appendChild(download);
   }
@@ -3495,7 +3554,13 @@ function renderManageDetail() {
   const dangerText = el('div', 'md-danger-text');
   dangerText.append(
     el('div', 'md-danger-title', '清除该媒体源'),
-    el('div', 'md-danger-sub', '删除源登记与该源的全部条目记录（含进度、标签关联与搜索索引）。'),
+    el(
+      'div',
+      'md-danger-sub',
+      online
+        ? '删除源登记与该源的全部条目记录（含进度、标签关联与搜索索引）。已经下载保存的视频文件仍留在下载目录。'
+        : '删除源登记与该源的全部条目记录（含进度、标签关联与搜索索引）。',
+    ),
   );
   const clear = el('button', 'btn danger', '清除该源');
   clear.type = 'button';
@@ -3504,6 +3569,193 @@ function renderManageDetail() {
   clear.addEventListener('click', () => clearSource(source));
   danger.append(dangerText, clear);
   box.appendChild(danger);
+}
+
+const LIBRARY_STATE_TEXT = {
+  online: '在线',
+  downloaded: '已下载',
+  downloading: '下载中',
+};
+
+function libraryStateText(state) {
+  return LIBRARY_STATE_TEXT[state] || '在线';
+}
+
+/** 在线源片库：筛选在线 / 已下载 / 下载中，并按条或按勾选下载保存。 */
+async function loadManageLibrary(source) {
+  const host = document.getElementById('md-library');
+  if (!host || !source) {
+    return;
+  }
+  const seq = ++manageLibrarySeq;
+  host.replaceChildren();
+  const head = el('div', 'md-section-head');
+  head.append(
+    el('span', 'md-section-title', '片库'),
+    el('span', 'md-section-note', '点条目即可在线播放。下载保存才会留下文件并标为已下载'),
+  );
+  host.appendChild(head);
+
+  const filters = el('div', 'md-lib-filters');
+  const choices = [
+    ['all', '全部', source.itemCount || 0],
+    ['online', '在线', source.onlineCount || 0],
+    ['downloaded', '已下载', source.downloadedCount || 0],
+    ['downloading', '下载中', source.downloadingCount || 0],
+  ];
+  for (const [id, label, count] of choices) {
+    const chip = el('button', 'btn' + (manageLibraryFilter === id ? ' on' : ''), `${label} ${count}`);
+    chip.type = 'button';
+    chip.addEventListener('click', () => {
+      if (manageLibraryFilter === id) return;
+      manageLibraryFilter = id;
+      void loadManageLibrary(source);
+    });
+    filters.appendChild(chip);
+  }
+  host.appendChild(filters);
+
+  const actions = el('div', 'md-actions');
+  const saveSel = el('button', 'btn', '下载保存所选');
+  saveSel.type = 'button';
+  saveSel.disabled = manageLibrarySelected.size === 0;
+  saveSel.addEventListener('click', () => downloadSelectedItems(source));
+  actions.appendChild(saveSel);
+  host.appendChild(actions);
+
+  const list = el('div', 'md-lib-list');
+  list.appendChild(el('div', 'md-lib-note', '正在读取片库…'));
+  host.appendChild(list);
+
+  let data;
+  try {
+    data = await invoke('list_source_items', {
+      sourceId: source.id,
+      filter: manageLibraryFilter,
+    });
+  } catch (err) {
+    if (seq === manageLibrarySeq) {
+      list.replaceChildren(el('div', 'md-lib-note', String(err)));
+    }
+    return;
+  }
+  if (seq !== manageLibrarySeq || !document.getElementById('md-library')) {
+    return;
+  }
+  const items = Array.isArray(data && data.items) ? data.items : [];
+  list.replaceChildren();
+  if (!items.length) {
+    list.appendChild(el('div', 'md-lib-note', '这一档还没有条目'));
+    return;
+  }
+  if (data.truncated) {
+    host.insertBefore(
+      el('div', 'md-lib-note', `只列出最近更新的 ${items.length} 条，共 ${data.total} 条`),
+      list,
+    );
+  }
+  for (const item of items) {
+    list.appendChild(buildManageLibraryRow(source, item, saveSel));
+  }
+}
+
+function buildManageLibraryRow(source, item, saveSel) {
+  const row = el('div', 'md-lib-row');
+  row.dataset.id = item.id;
+  const saved = item.downloadState === 'downloaded';
+  const saving = item.downloadState === 'downloading';
+  const box = document.createElement('input');
+  box.type = 'checkbox';
+  box.checked = manageLibrarySelected.has(item.id);
+  box.disabled = saved || saving;
+  box.addEventListener('change', () => {
+    if (box.checked) manageLibrarySelected.add(item.id);
+    else manageLibrarySelected.delete(item.id);
+    if (saveSel) saveSel.disabled = manageLibrarySelected.size === 0;
+  });
+  const title = el('span', 'md-lib-title', item.title || item.id);
+  title.title = item.title || item.id;
+  const badge = el('span', `md-lib-badge ${item.downloadState || 'online'}`, libraryStateText(item.downloadState));
+  const save = el('button', 'btn md-lib-save', saved ? '已下载' : saving ? '下载中' : '下载保存');
+  save.type = 'button';
+  save.disabled = saved || saving;
+  save.addEventListener('click', () => downloadLibraryItem(source, item.id));
+  row.append(box, title, badge, save);
+  return row;
+}
+
+async function downloadLibraryItem(source, itemId) {
+  downloadPanelClosed = false;
+  els['download-panel'].classList.remove('hidden');
+  try {
+    const view = await invoke('start_online_download', { itemId });
+    downloadsPaused = false;
+    applyDownloadView(view);
+    if (view && view.state === 'done') {
+      showToast('该视频已下载保存');
+    } else {
+      showToast('已加入下载保存');
+    }
+    await loadManageLibrary(source);
+  } catch (err) {
+    showToast(String(err));
+  }
+}
+
+async function downloadSelectedItems(source) {
+  const ids = [...manageLibrarySelected];
+  if (!ids.length) {
+    showToast('请先勾选要保存的条目');
+    return;
+  }
+  downloadPanelClosed = false;
+  els['download-panel'].classList.remove('hidden');
+  showToast(`正在加入下载保存：${ids.length} 条`);
+  let queued = 0;
+  for (const itemId of ids) {
+    try {
+      const view = await invoke('start_online_download', { itemId });
+      downloadsPaused = false;
+      applyDownloadView(view);
+      queued += 1;
+    } catch (err) {
+      showToast(String(err));
+    }
+  }
+  manageLibrarySelected.clear();
+  showToast(queued ? `已加入下载保存：${queued} 条` : '没有可保存的条目');
+  await loadManageLibrary(source);
+}
+
+/** 重新读取在线源的列表页。只补新标题和元数据，不下载视频，也不清进度。 */
+async function refreshOnlineSource(source) {
+  if (!source || source.kind !== 'online_site') return;
+  if (sourceRefreshBusy) {
+    showToast('正在刷新源，请稍候');
+    return;
+  }
+  sourceRefreshBusy = true;
+  const before = source.itemCount || 0;
+  showToast('正在刷新源：只更新标题、封面与详情，不会下载视频', 6000);
+  try {
+    const report = await invoke('online_import', {
+      url: source.location,
+      startPage: null,
+      endPage: null,
+    });
+    coverCache.clear();
+    await refresh();
+    await reloadFilters();
+    await renderManageList();
+    const current = manageSources.find((item) => item.id === source.id);
+    const added = Math.max(0, ((current && current.itemCount) || 0) - before);
+    const extra = added ? `，新增 ${added} 条` : '，没有新条目';
+    showToast(`已刷新「${report.sourceName || source.name}」${extra}。观看进度和已下载文件都保留`);
+  } catch (err) {
+    showToast(String(err));
+  } finally {
+    sourceRefreshBusy = false;
+  }
 }
 
 /**
@@ -3901,9 +4153,85 @@ async function importLibrary() {
   }
 }
 
-// 联网导入（M7）：粘贴列表页 URL → 后端用 yt-dlp 枚举条目并缓存封面。
-// 支持多行：逐条提交，每条各自登记一个在线站点源；失败只提示该条，不影响其它条。
-// 页码留空 = 只导入地址这一页；填写范围则让后端自动翻页，同一搜索页只登记一个源。
+// 添加源：粘贴列表页 URL → 后端枚举标题与封面，不下载完整视频。
+// 支持多行：逐条提交，每条各自登记一个在线源；失败只提示该条，不影响其它条。
+// 页码留空 = 只读取地址这一页；填写范围则翻页，同一搜索页只登记一个源。
+let knownSources = [];
+let sourceRefreshBusy = false;
+let sourceRefreshCursor = 0;
+/** 空闲时轮流刷新一个在线源。间隔放长，避免和播放抢网络。 */
+const SOURCE_REFRESH_MS = 30 * 60 * 1000;
+let manageCountTimer = null;
+
+function syncManageLibraryDownload(view) {
+  const rows = document.querySelectorAll('#md-library .md-lib-row');
+  let row = null;
+  for (const node of rows) {
+    if (node.dataset.id === view.itemId) {
+      row = node;
+      break;
+    }
+  }
+  if (!row) return;
+  const saving = view.state === 'running' || view.state === 'queued' || view.state === 'paused';
+  const saved = view.state === 'done' || view.state === 'skipped';
+  const state = saved ? 'downloaded' : saving ? 'downloading' : 'online';
+  const badge = row.querySelector('.md-lib-badge');
+  if (badge) {
+    badge.className = `md-lib-badge ${state}`;
+    badge.textContent = libraryStateText(state);
+  }
+  const save = row.querySelector('.md-lib-save');
+  if (save) {
+    save.disabled = saved || saving;
+    save.textContent = saved ? '已下载' : saving ? '下载中' : '下载保存';
+  }
+  const box = row.querySelector('input');
+  if (box && (saved || saving)) {
+    box.disabled = true;
+    box.checked = false;
+    manageLibrarySelected.delete(view.itemId);
+  }
+}
+
+function scheduleManageCountRefresh() {
+  if (!els['manage-modal'] || els['manage-modal'].classList.contains('hidden')) return;
+  clearTimeout(manageCountTimer);
+  manageCountTimer = setTimeout(async () => {
+    await refresh();
+    if (!els['manage-modal'].classList.contains('hidden')) {
+      await renderManageList();
+    }
+  }, 900);
+}
+
+/** 空闲时刷新一个在线源，把新标题补进片库。播放中跳过，失败也不弹窗。 */
+async function refreshIdleOnlineSource() {
+  if (sourceRefreshBusy || playingId) return;
+  const online = knownSources.filter((source) => source.kind === 'online_site' && source.location);
+  if (!online.length) return;
+  const source = online[sourceRefreshCursor % online.length];
+  sourceRefreshCursor += 1;
+  sourceRefreshBusy = true;
+  const before = source.itemCount || 0;
+  try {
+    await invoke('online_import', { url: source.location, startPage: null, endPage: null });
+    coverCache.clear();
+    await refresh();
+    const current = knownSources.find((item) => item.id === source.id);
+    const added = Math.max(0, ((current && current.itemCount) || 0) - before);
+    if (added) {
+      showToast(`「${source.name}」新增 ${added} 条。观看进度和已下载文件都保留`);
+    }
+    if (els['manage-modal'] && !els['manage-modal'].classList.contains('hidden')) {
+      await renderManageList();
+    }
+  } catch (err) {
+    /* 自动刷新失败不打断使用 */
+  } finally {
+    sourceRefreshBusy = false;
+  }
+}
 function openOnlineModal() {
   els['online-modal'].classList.remove('hidden');
   els['online-result'].textContent = '';
@@ -3935,8 +4263,13 @@ async function onlineImport() {
     showToast('页码范围必须是正整数，或留空');
     return;
   }
+  if (sourceRefreshBusy) {
+    showToast('正在刷新源，请稍候');
+    return;
+  }
+  sourceRefreshBusy = true;
   els['online-import'].disabled = true;
-  els['online-result'].textContent = '正在导入，请稍候…';
+  els['online-result'].textContent = '正在读取列表页，不会下载视频…';
   let discovered = 0;
   let stored = 0;
   let pages = 0;
@@ -3957,7 +4290,7 @@ async function onlineImport() {
           `${report.sourceName}：${report.pages} 页，发现 ${report.discovered} 条，入库 ${report.stored} 条${failedNote}`;
       } catch (err) {
         failed += 1;
-        els['online-result'].textContent = `${url} 导入失败：${err}`;
+        els['online-result'].textContent = `${url} 添加失败：${err}`;
       }
     }
     // 条目、海报封面与源清单都发生了变化，整体刷新一次（refresh 内含统计与源清单）
@@ -3970,9 +4303,10 @@ async function onlineImport() {
         ? `；第 ${failedPages.join('、')} 页未导入成功`
         : '';
       hideOnlineModal();
-      showToast(`联网导入完成${pageNote}：发现 ${discovered} 条，入库 ${stored} 条${failNote}；字段、评论与截图正在后台补齐`);
+      showToast(`已添加源${pageNote}：发现 ${discovered} 条，入库 ${stored} 条${failNote}。未下载视频；字段、评论与截图正在后台补齐`);
     }
   } finally {
+    sourceRefreshBusy = false;
     els['online-import'].disabled = false;
   }
 }
@@ -3984,6 +4318,7 @@ async function refreshSources() {
   } catch (err) {
     return;
   }
+  knownSources = Array.isArray(sources) ? sources : [];
   els.sources.replaceChildren();
   if (!sources.length) {
     els.sources.textContent = '尚未添加媒体源';
@@ -4001,7 +4336,10 @@ async function refreshSources() {
     const merged = source.extraRoots && source.extraRoots.length
       ? ` · 合并 ${source.extraRoots.length} 个目录`
       : '';
-    node.textContent = `${source.name}（${source.location}）${merged}${suffix}`;
+    const saved = source.kind === 'online_site'
+      ? ` · 在线 ${source.onlineCount || 0} · 已下载 ${source.downloadedCount || 0}`
+      : '';
+    node.textContent = `${source.name}（${source.location}）${saved}${merged}${suffix}`;
     els.sources.appendChild(node);
   }
 }
@@ -7314,6 +7652,9 @@ async function init() {
   applyPosterSize('mid');
   await reloadFilters();
   await refresh();
+  setInterval(() => {
+    void refreshIdleOnlineSource();
+  }, SOURCE_REFRESH_MS);
   // 记忆用户上次的主机模式选择（默认关闭，硬约束 C6）
   try {
     if (localStorage.getItem('cinema.console') === '1') {

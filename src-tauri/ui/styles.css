@@ -300,6 +300,9 @@ body { display: flex; flex-direction: column; }
 }
 .flag.watched { background: rgba(76, 183, 130, 0.18); color: var(--green); border: 1px solid rgba(76, 183, 130, 0.4); }
 .flag.missing { background: rgba(217, 88, 74, 0.16); color: var(--red); border: 1px solid rgba(217, 88, 74, 0.4); }
+.flag.online { background: rgba(90, 160, 230, 0.18); color: #9ec9ff; border: 1px solid rgba(90, 160, 230, 0.45); }
+.flag.downloaded { background: rgba(76, 183, 130, 0.18); color: var(--green); border: 1px solid rgba(76, 183, 130, 0.4); }
+.flag.downloading { background: rgba(212, 168, 74, 0.18); color: var(--gold); border: 1px solid rgba(212, 168, 74, 0.45); }
 
 .card .progress {
   position: absolute; left: 0; right: 0; bottom: 0;
@@ -949,6 +952,10 @@ body { display: flex; flex-direction: column; }
   font-size: 10.5px; color: var(--txt-faint);
   white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
 }
+.mi-status {
+  font-size: 11px; color: var(--txt-dim);
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
 .mi-err {
   font-size: 10.5px; color: #e08b82;
   white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
@@ -1072,6 +1079,32 @@ body { display: flex; flex-direction: column; }
 .md-root-x:hover { border-color: rgba(217, 88, 74, 0.5); background: rgba(217, 88, 74, 0.12); color: var(--red); }
 
 .md-actions { display: flex; flex-wrap: wrap; gap: 8px; }
+.md-lib-filters { display: flex; flex-wrap: wrap; gap: 6px; }
+.md-lib-filters .on { border-color: rgba(212, 168, 74, 0.7); color: var(--gold); }
+.md-lib-note { font-size: 12px; color: var(--txt-faint); }
+.md-lib-list {
+  display: flex; flex-direction: column; gap: 4px;
+  max-height: 320px; overflow: auto;
+}
+.md-lib-row {
+  display: flex; align-items: center; gap: 8px;
+  min-height: 32px;
+}
+.md-lib-title {
+  flex: 1; min-width: 0;
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  font-size: 13px;
+}
+.md-lib-badge {
+  flex: none;
+  padding: 1px 7px;
+  border-radius: 999px;
+  font-size: 11px;
+}
+.md-lib-badge.online { color: #9ec9ff; border: 1px solid rgba(90, 160, 230, 0.45); }
+.md-lib-badge.downloaded { color: var(--green); border: 1px solid rgba(76, 183, 130, 0.4); }
+.md-lib-badge.downloading { color: var(--gold); border: 1px solid rgba(212, 168, 74, 0.45); }
+.md-lib-save { flex: none; }
 
 .btn.danger { border-color: rgba(217, 88, 74, 0.4); background: rgba(217, 88, 74, 0.12); color: #f0b3ac; }
 .btn.danger:hover { border-color: var(--red); background: rgba(217, 88, 74, 0.2); }

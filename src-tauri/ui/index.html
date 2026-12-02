@@ -15,7 +15,7 @@
           添加目录
         </button>
         <button id="data-btn" class="btn" title="导出 / 导入库（迁移到其它机器）">数据迁移</button>
-        <button id="online-btn" class="btn" title="粘贴列表页 URL，联网导入在线视频与封面">联网导入</button>
+        <button id="online-btn" class="btn" title="粘贴列表页地址，把网站加入片库。只保存标题和封面，不下载视频">添加源</button>
         <button id="manage-btn" class="btn" title="管理媒体源：扫描、合并目录、添加视频与清除（不删除硬盘文件）">库管理</button>
         <button id="storage-btn" class="btn" title="配置库信息（元数据）与视频下载的存储位置">存储</button>
         <button id="meta-btn" class="btn" title="配置元数据数据源（站点地址与 Cookie），并按需补齐元数据">元数据</button>
@@ -165,7 +165,7 @@
           <span class="manage-mark">库</span>
           <div class="manage-head-text">
             <h3>库管理</h3>
-            <div class="manage-sub">只改库内登记，不会移动或删除硬盘文件</div>
+            <div class="manage-sub">在线源可刷新、可单独下载保存。清除只删库内记录，不删硬盘上的视频文件</div>
           </div>
           <div class="grow"></div>
           <div id="manage-summary" class="manage-summary"></div>
@@ -257,14 +257,13 @@
       </div>
     </div>
 
-    <!-- 联网导入（M7）：粘贴视频列表页 / 搜索页 URL，由 yt-dlp 枚举条目并缓存封面。
-         条目只登记「详情页地址」，点击时才实时解析流地址交给 mpv。 -->
+    <!-- 添加源：粘贴视频列表页 / 搜索页 URL，同步标题、封面与详情，不下载完整视频。 -->
     <div id="online-modal" class="modal hidden">
       <div class="modal-card">
-        <h3>联网导入</h3>
+        <h3>添加源</h3>
         <p class="muted">
-          粘贴列表页 / 搜索页地址（每行一个），由 yt-dlp 解析出条目与封面：条目进入海报墙，
-          封面缓存在本机海报目录；点击条目即在线播放（播放时实时解析流地址）。
+          粘贴网站的列表页或搜索页地址（每行一个）。标题、封面、详情和截图会进片库，
+          方便像本地影片一样点开在线播放。这一步不会下载完整视频；想留下文件时，再单独点「下载保存」。
           需要把 yt-dlp.exe 放在主程序同目录（或加入系统 PATH）。
         </p>
         <textarea
@@ -297,11 +296,11 @@
               placeholder="留空"
             />
           </label>
-          <span class="online-pager-note">填页码范围会自动翻页导入；留空只导入地址这一页</span>
+          <span class="online-pager-note">填页码范围会按页加入同一个源；留空只读取地址这一页。不会下载视频</span>
         </div>
         <div id="online-result" class="online-result muted"></div>
         <div class="modal-actions">
-          <button id="online-import" class="btn primary">开始导入</button>
+          <button id="online-import" class="btn primary">添加源</button>
           <button id="online-cancel" class="btn ghost">关闭</button>
         </div>
       </div>
@@ -425,7 +424,7 @@
               <button id="detail-trailer" class="btn" disabled>播放预告片</button>
               <button id="detail-refresh" class="btn">从数据源更新</button>
               <button id="detail-enrich" class="btn" title="用 JavLibrary / hanime.tv 补全简介、发行日期、评分与标签，只填空白字段">补全资料</button>
-              <button id="detail-download" class="btn hidden">下载视频</button>
+              <button id="detail-download" class="btn hidden" title="把这一部保存到下载目录，并标为已下载。只是播放不会留下文件">下载保存</button>
             </div>
             <div id="detail-download-status" class="dl-inline hidden">
               <div class="dl-inline-bar"><div id="detail-download-fill"></div></div>
