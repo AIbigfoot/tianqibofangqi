@@ -123,8 +123,9 @@ let playerReserveCss = 0;
 // 控制条是独立的透明悬浮窗（playerbar.html），叠在原生画面之上；
 // 高度与后端 CONTROL_BAR_PX 一致，画面因此始终铺满整个客户区。
 const PLAYER_BAR_H = 76;
-// 控制条自动隐藏：播放中 3 秒无鼠标移动即收起
-const PLAYER_BAR_IDLE_MS = 3000;
+// 控制条自动隐藏：播放中停一会儿再淡出，暂停或指针停在条上时保持可见
+const PLAYER_BAR_IDLE_MS = 2500;
+const PLAYER_BAR_FADE_MS = 200;
 let playerBarHidden = false;
 let playerBarHideTimer = null;
 /** 指针停在悬浮控制条上时挂起自动隐藏，避免条在指针底下消失。 */
@@ -135,6 +136,7 @@ let playerBarHovered = false;
  * 收起动作之后的这些假事件，否则控制条刚收起就被叫回来，画面来回闪。
  */
 let playerBarWakeBlockUntil = 0;
+let playerBarFadeTimer = null;
 /** 已下发给后端的底部留出量（物理像素），避免重复调用。 */
 let playerSentReserve = 0;
 
@@ -1277,6 +1279,8 @@ const FORWARD_KEY = 'cinema.forwardSeconds';
 const PREVIEW_DELAY_KEY = 'cinema.previewDelaySeconds';
 const PREVIEW_SOUND_KEY = 'cinema.previewSound';
 
+const JUMP_SEEK_MS = 10000;
+
 function readNumberPref(key, fallback, min, max) {
   let value = fallback;
   try {
@@ -1297,7 +1301,7 @@ function readBoolPref(key, fallback) {
   }
 }
 
-let forwardSeconds = readNumberPref(FORWARD_KEY, 10, 1, 600);
+let forwardSeconds = readNumberPref(FORWARD_KEY, 5, 1, 600);
 let previewDelaySeconds = readNumberPref(PREVIEW_DELAY_KEY, 5, 1, 60);
 let previewSoundOn = readBoolPref(PREVIEW_SOUND_KEY, false);
 /** 正在显示的播放悬浮面板：settings / subtitle / privacy / failure / external。空表示已收起。 */
@@ -1440,6 +1444,7 @@ function closeFloatPanel() {
   if (was) {
     pushPlayerBarState();
     syncPlayerPanels();
+    schedulePlayerBarHide();
   }
 }
 
@@ -1521,16 +1526,33 @@ function handleFloatAction(msg) {
 
 function showPlayerBar() {
   playerBarHidden = false;
+  if (playerBarFadeTimer) {
+    clearTimeout(playerBarFadeTimer);
+    playerBarFadeTimer = null;
+  }
   if (invoke) {
     // 控制条是独立悬浮窗口：打不开时必须让用户看到原因，不能静默失败
-    invoke('open_player_bar').catch((err) => showToast(`控制条打开失败：${err}`));
+    invoke('open_player_bar')
+      .then(() => {
+        if (emit) emit('player-bar-visibility', true).catch(() => {});
+      })
+      .catch((err) => showToast(`控制条打开失败：${err}`));
+  } else if (emit) {
+    emit('player-bar-visibility', true).catch(() => {});
   }
   pushPlayerBarState();
 }
 
 function hidePlayerBar() {
+  if (playerBarHidden) return;
   playerBarHidden = true;
-  if (invoke) invoke('close_player_bar').catch(() => {});
+  // 先在悬浮窗里淡出，再真正隐藏窗口，避免硬切
+  if (emit) emit('player-bar-visibility', false).catch(() => {});
+  if (playerBarFadeTimer) clearTimeout(playerBarFadeTimer);
+  playerBarFadeTimer = setTimeout(() => {
+    playerBarFadeTimer = null;
+    if (playerBarHidden && invoke) invoke('close_player_bar').catch(() => {});
+  }, PLAYER_BAR_FADE_MS);
 }
 
 function revealPlayerBar() {
@@ -1547,11 +1569,13 @@ function schedulePlayerBarHide() {
   clearTimeout(playerBarHideTimer);
   playerBarHideTimer = null;
   if (!playingId || inMulti) return;
+  // 暂停时控制条留在画面上，和 YouTube 一样
+  if (paused) return;
   // 还在「连接中」：控制条是此刻唯一的播放页控制入口，不能自动收起
   if (!els['player-connecting'].classList.contains('hidden')) return;
   playerBarHideTimer = setTimeout(() => {
     playerBarHideTimer = null;
-    if (!playingId || inMulti) return;
+    if (!playingId || inMulti || paused) return;
     // 面板 / 倍速层还开着、或指针停在控制条上时保持可见，等这些前置条件消失后重新计时
     if (panelReserveCss() > 0 || playerBarHovered || rateOverlayOpen || floatPanelKind) {
       schedulePlayerBarHide();
@@ -1577,6 +1601,8 @@ function pushPlayerBarState() {
     rateOpen: rateOverlayOpen,
     subtitleOpen: floatPanelKind === 'subtitle' || floatPanelKind === 'privacy' || floatPanelKind === 'failure' || floatPanelKind === 'external',
     moreOpen: floatPanelKind === 'more',
+    volume: volumeLevel,
+    muted: volumeLevel <= 0,
   }).catch(() => {});
 }
 
@@ -1664,6 +1690,12 @@ function handlePlayerBarAction(msg) {
       if (currentDurationMs > 0) seekToMs(msg && msg.value);
       else seeking = false;
       break;
+    case 'volume':
+      setVolume(msg && msg.value, false);
+      break;
+    case 'mute':
+      toggleMute();
+      break;
     case 'awake':
       revealPlayerBar();
       break;
@@ -1696,31 +1728,46 @@ function readVolumePref() {
 }
 
 let volumeLevel = readVolumePref();
+let volumeBeforeMute = volumeLevel > 0 ? volumeLevel : 100;
 
-/** 调音量（↑↓ 每次 5%）。提示由后端用 mpv OSD 画在画面上 —— 页面层会被
- *  原生画面窗口盖住，所以这里不再自己画进度条。 */
-async function changeVolume(delta) {
-  if (!playingId) return;
-  const next = Math.max(0, Math.min(100, volumeLevel + Math.round(delta)));
-  volumeLevel = next;
+/** 调音量。键盘调节会在画面上出 OSD；拖动滑条时关掉，避免连着闪。 */
+async function setVolume(level, showOsd) {
+  if (!playingId && showOsd !== false) {
+    /* 未播放时仍记住音量，打开播放再下发 */
+  }
+  volumeLevel = Math.max(0, Math.min(100, Math.round(Number(level) || 0)));
+  if (volumeLevel > 0) volumeBeforeMute = volumeLevel;
   try {
     localStorage.setItem(VOLUME_KEY, String(volumeLevel));
   } catch (err) {
     /* 存储不可用时仅本次生效 */
   }
+  pushPlayerBarState();
+  if (!playingId) return;
   try {
-    const applied = await invoke('set_volume', { volume: volumeLevel });
+    const applied = await invoke('set_volume', { volume: volumeLevel, showOsd: showOsd !== false });
     if (typeof applied === 'number' && Number.isFinite(applied)) {
       volumeLevel = Math.round(applied);
+      if (volumeLevel > 0) volumeBeforeMute = volumeLevel;
       try {
         localStorage.setItem(VOLUME_KEY, String(volumeLevel));
       } catch (err) {
         /* 存储不可用时仅本次生效 */
       }
+      pushPlayerBarState();
     }
   } catch (err) {
     showToast(String(err));
   }
+}
+
+async function changeVolume(delta) {
+  await setVolume(volumeLevel + Math.round(delta), true);
+}
+
+function toggleMute() {
+  if (volumeLevel > 0) setVolume(0, true);
+  else setVolume(volumeBeforeMute > 0 ? volumeBeforeMute : 100, true);
 }
 
 // ---- 播放倍速：0.5×–8× 自由调节，本机记忆并在每次打开播放器时下发 ----
@@ -1795,20 +1842,36 @@ async function closeRateOverlay() {
   }
 }
 
-/** 播放页方向键的统一处理：← / → 快退快进，↑ / ↓ 调音量。
- *  页面与原生画面窗口（后端 `player-key` 转发）共用同一套逻辑，避免两处映射不一致。 */
+/** 播放页快捷键。页面与原生画面窗口（后端 `player-key` 转发）共用。
+ *  左右方向键 5 秒，J/L 为 10 秒；输入框里不抢键。 */
 function handlePlayerKey(key, target) {
   if (!playingId || inMulti) return false;
   if (isTypingTarget(target) || modalOpen()) return false;
-  const stepMs = Math.round(forwardSeconds * 1000);
+  const arrowMs = Math.round((Number(forwardSeconds) || 5) * 1000);
   switch (key) {
+    case ' ':
+    case 'k':
+    case 'K':
+      revealPlayerBar();
+      togglePause();
+      return true;
     case 'ArrowRight':
       revealPlayerBar();
-      seekBy(stepMs);
+      seekBy(arrowMs);
       return true;
     case 'ArrowLeft':
       revealPlayerBar();
-      seekBy(-stepMs);
+      seekBy(-arrowMs);
+      return true;
+    case 'l':
+    case 'L':
+      revealPlayerBar();
+      seekBy(JUMP_SEEK_MS);
+      return true;
+    case 'j':
+    case 'J':
+      revealPlayerBar();
+      seekBy(-JUMP_SEEK_MS);
       return true;
     case 'ArrowUp':
       revealPlayerBar();
@@ -1817,6 +1880,11 @@ function handlePlayerKey(key, target) {
     case 'ArrowDown':
       revealPlayerBar();
       changeVolume(-5);
+      return true;
+    case 'm':
+    case 'M':
+      revealPlayerBar();
+      toggleMute();
       return true;
     default:
       return false;
@@ -1841,6 +1909,7 @@ async function togglePause() {
   }
   paused = !paused;
   setPlayIcon(paused);
+  revealPlayerBar();
   try {
     await invoke('set_paused', { paused });
   } catch (err) {
@@ -6849,6 +6918,8 @@ async function bindNativeEvents() {
   await listen('rate-overlay-visible', (event) => {
     rateOverlayOpen = !!(event && event.payload);
     pushPlayerBarState();
+    if (rateOverlayOpen) revealPlayerBar();
+    else schedulePlayerBarHide();
   });
   // 悬浮控制条：条上操作一律转发回本页执行，状态由本页统一推送
   await listen('player-bar-action', (event) => handlePlayerBarAction(event && event.payload));
@@ -6858,7 +6929,17 @@ async function bindNativeEvents() {
     if (rateOverlayOpen) invoke('open_rate_overlay').catch(() => {});
   });
   // 原生画面窗口截获的方向键：焦点落在画面上时页面收不到 keydown，由后端转发虚拟键码
-  const VK_TO_KEY = { 0x25: 'ArrowLeft', 0x26: 'ArrowUp', 0x27: 'ArrowRight', 0x28: 'ArrowDown' };
+  const VK_TO_KEY = {
+    0x20: ' ',
+    0x25: 'ArrowLeft',
+    0x26: 'ArrowUp',
+    0x27: 'ArrowRight',
+    0x28: 'ArrowDown',
+    0x4A: 'j',
+    0x4B: 'k',
+    0x4C: 'l',
+    0x4D: 'm',
+  };
   await listen('player-key', (event) => {
     const key = VK_TO_KEY[Number(event && event.payload)];
     if (key) {
@@ -6886,16 +6967,8 @@ async function bindNativeEvents() {
   });
   await listen('player-click', () => {
     if (!playingId) return;
-    // 设置 / 字幕面板开着时，点画面只收起面板，不误触暂停
-    if (floatPanelKind) {
-      closeFloatPanel();
-      return;
-    }
-    // 控制条已收起时，点击画面只负责唤醒控制条，不误触暂停
-    if (playerBarHidden) {
-      revealPlayerBar();
-      return;
-    }
+    // 点在原生画面上：无论控制条是否收起，都切换暂停，并顺手把条叫出来
+    revealPlayerBar();
     togglePause();
   });
   await listen('player-move', () => {
@@ -7101,6 +7174,10 @@ async function init() {
   els['pc-back'].addEventListener('click', closePlayer);
   // 播放器设置：快进时长 / 预览停留 / 预览声音
   if (els['pb-more']) els['pb-more'].addEventListener('click', toggleMoreMenu);
+  const pbMute = document.getElementById('pb-mute');
+  const pbVolume = document.getElementById('pb-volume');
+  if (pbMute) pbMute.addEventListener('click', toggleMute);
+  if (pbVolume) pbVolume.addEventListener('input', () => setVolume(pbVolume.value, false));
   els['pset-close'].addEventListener('click', closePlayerSettings);
   els['pset-save'].addEventListener('click', savePlayerSettings);
   // 播放倍速：按钮开合独立悬浮层（0.5×–8×，面板在 overlay.html 里渲染）

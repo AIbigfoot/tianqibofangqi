@@ -4339,7 +4339,7 @@ fn seek(state: State<'_, AppState>, position_ms: i64) {
 
 /// 设置音量（0–100），返回真正生效的音量。
 #[tauri::command]
-fn set_volume(state: State<'_, AppState>, volume: f64) -> Option<f64> {
+fn set_volume(state: State<'_, AppState>, volume: f64, show_osd: Option<bool>) -> Option<f64> {
     let volume = volume.clamp(0.0, 100.0);
     println!("[播放] set_volume -> {volume}");
     if let Some(slot) = current_slot(&state) {
@@ -4351,15 +4351,17 @@ fn set_volume(state: State<'_, AppState>, volume: f64) -> Option<f64> {
     if let Some(core) = state.factory.preview() {
         core.command(PlayerCmd::SetVolume(volume));
     }
-    // 音量提示用 mpv 自己的 OSD：原生画面窗口压在 WebView 之上，页面层的提示看不见
-    let osd = volume_osd_text(volume);
-    if let Some(slot) = current_slot(&state) {
-        if let Some(core) = state.factory.screen(slot) {
+    // 拖动音量条时不要每动一下都弹 OSD；键盘调节仍显示。
+    if show_osd.unwrap_or(true) {
+        let osd = volume_osd_text(volume);
+        if let Some(slot) = current_slot(&state) {
+            if let Some(core) = state.factory.screen(slot) {
+                core.show_osd(&osd, 1200);
+            }
+        }
+        if let Some(core) = state.factory.preview() {
             core.show_osd(&osd, 1200);
         }
-    }
-    if let Some(core) = state.factory.preview() {
-        core.show_osd(&osd, 1200);
     }
     Some(volume)
 }
