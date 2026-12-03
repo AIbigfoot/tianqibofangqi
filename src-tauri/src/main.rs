@@ -32,7 +32,7 @@ use cinema_adapters::media_source::{
 use cinema_adapters::mpv::MpvProber;
 use cinema_adapters::thumbs;
 use cinema_adapters::online_site::{
-    DownloadRegistry, DownloadState, OnlineDetail, OnlineSiteProvider,
+    DownloadRegistry, DownloadState, OnlineDetail, OnlineSiteProvider, SeriesEpisode,
 };
 use cinema_adapters::player::MpvPlayerCore;
 use cinema_app::decode_quota::DecodeQuota;
@@ -63,7 +63,8 @@ use cinema_domain::tagging::{
 use cinema_infra::db::Database;
 use cinema_infra::now_ms;
 use cinema_infra::repo::{
-    CachedHighlight, CommentedItem, MediaItemRepo, MediaSourceRepo, MetadataRepo, SourceRootRepo,
+    CachedHighlight, CommentedItem, MediaItemRepo, MediaSourceRepo, MetadataRepo, PlaybackRepo,
+    SourceRootRepo,
 };
 use cinema_infra::subtitle_repo::SettingRepo;
 use cinema_infra::tag_repo::{DimensionRepo, ItemTagRepo, SearchIndexRepo, TagRepo};
@@ -264,6 +265,8 @@ struct ItemView {
     missing: bool,
     /// 有真实封面可展示（在线站点源抓到的封面；本地源一律为 false，由前端生成占位图）。
     has_poster: bool,
+    /// 目录卡片上的集数说明，例如「更新至18集」。
+    episode_note: Option<String>,
     /// 在线源条目的保存状态：`online` | `downloaded` | `downloading`。本地条目为 `None`。
     download_state: Option<String>,
 }
@@ -4048,6 +4051,7 @@ fn search_items(
             missing: missing.contains(item.id.as_str()),
             has_poster,
             download_state,
+            episode_note: episode_note_of(item.overview.as_deref()),
         });
     }
     Ok(out)
@@ -6234,6 +6238,118 @@ async fn scrape_missing(
     .map_err(|e| format!("批量刮削异常中止：{e}"))?
 }
 
+fn episode_note_of(overview: Option<&str>) -> Option<String> {
+    let text = overview?.trim();
+    if text.chars().count() <= 16 && text.contains('集') {
+        Some(text.to_owned())
+    } else {
+        None
+    }
+}
+
+fn episode_item_id(stable_key: &str) -> ItemId {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in stable_key.as_bytes() {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    ItemId(format!("it-{hash:016x}"))
+}
+
+/// 一部剧的一集。`item_id` 为空表示页面标明未解锁，不能播放。
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct EpisodeView {
+    item_id: Option<String>,
+    season: u32,
+    number: u32,
+    title: String,
+    unavailable: bool,
+    position_ms: i64,
+    watched: bool,
+}
+
+/// 读取一部剧的公开选集，并把可播放的各集登记成隐藏条目，方便按集记进度。
+///
+/// 单集可播放页返回空列表，海报墙和播放保持原样。
+#[tauri::command]
+fn series_outline(
+    state: State<'_, AppState>,
+    item_id: String,
+) -> std::result::Result<Vec<EpisodeView>, String> {
+    let (item, src) = load_item(&state, &item_id)?;
+    if src.kind != SourceKind::OnlineSite {
+        return Ok(Vec::new());
+    }
+    let page = item.url.clone().or(item.detail_url.clone()).unwrap_or_default();
+    if page.is_empty() {
+        return Ok(Vec::new());
+    }
+    let (Ok(ytdlp), Ok(covers), Ok(streams)) = (ytdlp_path(), poster_dir(), streams_dir()) else {
+        return Ok(Vec::new());
+    };
+    let provider = OnlineSiteProvider::new(ytdlp, covers, streams, Arc::clone(&state.downloads));
+    let episodes = provider
+        .series_episodes(&page)
+        .map_err(|err| err.reason().to_string())?;
+    if episodes.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut out = Vec::with_capacity(episodes.len());
+    let db = state.db.lock().map_err(|_| "数据库锁不可用".to_string())?;
+    for episode in episodes {
+        out.push(episode_view(&db, &item, &src, &episode)?);
+    }
+    Ok(out)
+}
+
+fn episode_view(
+    db: &cinema_infra::db::Database,
+    parent: &MediaItem,
+    src: &MediaSource,
+    episode: &SeriesEpisode,
+) -> std::result::Result<EpisodeView, String> {
+    if episode.unavailable {
+        return Ok(EpisodeView {
+            item_id: None,
+            season: episode.season,
+            number: episode.number,
+            title: episode.title.clone(),
+            unavailable: true,
+            position_ms: 0,
+            watched: false,
+        });
+    }
+    let stable_key = format!("{}|{}", src.id.as_str(), episode.url.trim_end_matches('/'));
+    let id = episode_item_id(&stable_key);
+    let title = if episode.title.starts_with('第') {
+        episode.title.clone()
+    } else {
+        format!("第{}集 {}", episode.number, episode.title)
+    };
+    let saved = MediaItemRepo::upsert_episode(
+        db.conn(),
+        &id,
+        &parent.id,
+        &src.id,
+        &stable_key,
+        &episode.url,
+        &title,
+    )
+    .map_err(|err| err.to_string())?;
+    let progress = PlaybackRepo::get(db.conn(), &saved).map_err(|err| err.to_string())?;
+    let watched = PlaybackRepo::is_watched(db.conn(), &saved).map_err(|err| err.to_string())?;
+    Ok(EpisodeView {
+        item_id: Some(saved.as_str().to_string()),
+        season: episode.season,
+        number: episode.number,
+        title,
+        unavailable: false,
+        position_ms: progress.map(|row| row.position_ms).unwrap_or(0),
+        watched,
+    })
+}
+
 /// 条目详情：元数据 + 截图 + 十条高赞短评 + 五类标签。
 #[tauri::command]
 fn item_detail(
@@ -6943,6 +7059,7 @@ fn main() {
             pause_online_downloads,
             resume_online_downloads,
             item_detail,
+            series_outline,
             series_peers,
             item_screenshot,
             fill_screenshots,

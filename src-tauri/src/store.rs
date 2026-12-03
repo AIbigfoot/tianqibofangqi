@@ -300,6 +300,7 @@ impl ImportStore for DbStore {
             item.url = candidate.url.clone();
             // 海报引用（在线站点源在发现时登记已缓存的封面文件名；本地源为 None）
             item.poster_id = candidate.poster_ref.clone();
+            item.overview = candidate.note.clone();
 
             let id = MediaItemRepo::upsert(conn, &item).map_err(port_err)?;
             MediaItemRepo::get(conn, &id)

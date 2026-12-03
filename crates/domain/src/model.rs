@@ -178,6 +178,8 @@ pub struct DiscoveredItem {
     /// 海报引用（`media_item.poster_id`）：本地目录源不用它（海报由
     /// 元数据源补齐），在线站点源用它登记**已缓存到海报目录下的文件名**。
     pub poster_ref: Option<String>,
+    /// 目录卡片上已经写明的集数，例如「更新至18集」。没有就不填。
+    pub note: Option<String>,
 }
 
 /// 一次 `discover` 的统计回执。
