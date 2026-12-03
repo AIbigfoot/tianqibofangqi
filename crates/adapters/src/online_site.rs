@@ -667,6 +667,12 @@ impl OnlineSiteProvider {
         Ok(pages)
     }
 
+    /// 读取一部剧的选集。单集可播放页返回空列表。
+    pub fn series_episodes(&self, page_url: &str) -> Result<Vec<SeriesEpisode>> {
+        let html = self.fetch_page_html(page_url)?;
+        Ok(parse_series_episodes(&html, page_url))
+    }
+
     /// 抓一遍列表页，把该页**每张卡片**的封面图下载到海报目录（已存在的跳过），
     /// 返回本次新落盘的张数。
     ///
@@ -1058,6 +1064,7 @@ impl OnlineSiteProvider {
                         .and_then(|v| v.as_str())
                         .map(|s| s.trim().to_owned())
                         .filter(|s| !s.is_empty()),
+                    note: None,
                     // 结构化枚举只给详情页地址，不带封面（封面由列表页卡片解析提供）
                     cover: None,
                 })
@@ -1196,6 +1203,7 @@ fn emit_cards(src: &MediaSource, sink: &dyn DiscoverSink, cards: Vec<ListingCard
             url: Some(card.detail.clone()),
             title_hint: card.title,
             poster_ref: Some(cover_file_name(&card.detail)),
+            note: card.note,
         };
         if sink.submit(candidate).is_ok() {
             stat.discovered += 1;
@@ -1210,6 +1218,8 @@ struct ListingCard {
     detail: String,
     /// 卡片标题文本（可能为空）。
     title: Option<String>,
+    /// 卡片上已经写明的集数，例如「更新至18集」。
+    note: Option<String>,
     /// 卡片封面图地址（站点 CDN 直链，可能为空）。
     ///
     /// 与 `detail` 同为绝对地址，但**可以指向其它主机**（封面常放在独立 CDN 上），
@@ -1276,6 +1286,7 @@ fn parse_cards(html: &str, listing_url: &str) -> Vec<ListingCard> {
         cards.push(ListingCard {
             detail,
             title: extract_title(inner),
+            note: episode_count_note(inner),
             // 封面是异站直链：绝对化即可，不能套用上面的同站过滤
             cover: first_img_src(inner).and_then(|src| resolve_href(&src, &origin)),
         });
@@ -1625,6 +1636,233 @@ fn normalize_dot_segments(path: &str) -> String {
         out.push(seg);
     }
     format!("/{}", out.join("/"))
+}
+
+/// 目录卡片里写着的集数，例如「更新至18集」。没有就返回空。
+fn episode_count_note(inner: &str) -> Option<String> {
+    let text = anchor_text(inner);
+    let at = text.find("更新至")?;
+    let rest = &text[at..];
+    let end = rest.find('集')?;
+    let phrase: String = rest[..=end + "集".len() - 1]
+        .chars()
+        .filter(|ch| !ch.is_whitespace())
+        .collect();
+    if phrase.chars().any(|ch| ch.is_ascii_digit()) {
+        Some(phrase)
+    } else {
+        None
+    }
+}
+
+/// 一部剧的一集。库里仍是一部一条；这一集只在选集时出现。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SeriesEpisode {
+    pub season: u32,
+    pub number: u32,
+    pub title: String,
+    pub url: String,
+    /// 页面标明需要付费或未解锁。不发起播放。
+    pub unavailable: bool,
+}
+
+/// 从剧集页解析选集。
+///
+/// 这一页自己就能播（已经有 m3u8 / mp4）时返回空，单集站点保持原样。
+/// 至少两集才当成一部剧，避免把「相关推荐」收成选集。
+pub fn parse_series_episodes(html: &str, page_url: &str) -> Vec<SeriesEpisode> {
+    if extract_media_url(html).is_some() || relative_media_url(html, page_url).is_some() {
+        return Vec::new();
+    }
+    let host = url_host(page_url);
+    let mut episodes = Vec::new();
+    let mut seen = HashSet::new();
+    let mut cursor = 0usize;
+    while let Some(open) = find_from(html, cursor, "<a") {
+        let is_anchor = html[open + 2..]
+            .chars()
+            .next()
+            .map(|ch| ch.is_whitespace() || ch == '>')
+            .unwrap_or(false);
+        if !is_anchor {
+            cursor = open + 2;
+            continue;
+        }
+        let Some(tag_len) = html[open..].find('>') else {
+            break;
+        };
+        let tag_end = open + tag_len;
+        let tag = &html[open..=tag_end.min(html.len() - 1)];
+        let Some(close_len) = html[tag_end..].find("</a>") else {
+            break;
+        };
+        let inner = &html[tag_end + 1..tag_end + close_len];
+        cursor = tag_end + close_len + "</a>".len();
+        let Some(href) = attr_value(tag, "href") else {
+            continue;
+        };
+        let Some(url) = resolve_page_href(&href, page_url) else {
+            continue;
+        };
+        if !host.is_empty() && url_host(&url) != host {
+            continue;
+        }
+        if normalize_url(&url) == normalize_url(page_url) {
+            continue;
+        }
+        let text = anchor_text(inner);
+        if is_watch_cta(&text)
+            && attr_value(tag, "data-episode-number").is_none()
+            && !class_has_episode(tag)
+        {
+            continue;
+        }
+        if !looks_like_episode(tag, &url, &text) {
+            continue;
+        }
+        let key = normalize_url(&url);
+        if !seen.insert(key) {
+            continue;
+        }
+        let season = season_number(&url).unwrap_or(1);
+        let number = episode_number(tag, &url, &text).unwrap_or(episodes.len() as u32 + 1);
+        let title = episode_title(tag, &text, number);
+        episodes.push(SeriesEpisode {
+            season,
+            number,
+            title,
+            url,
+            unavailable: episode_unavailable(tag),
+        });
+    }
+    episodes.sort_by(|a, b| a.season.cmp(&b.season).then(a.number.cmp(&b.number)));
+    if episodes.len() < 2 {
+        Vec::new()
+    } else {
+        episodes
+    }
+}
+
+fn is_watch_cta(text: &str) -> bool {
+    matches!(
+        text.trim(),
+        "立即观看" | "立即播放" | "播放" | "观看" | "play" | "watch" | "watch now"
+    )
+}
+
+fn class_has_episode(tag: &str) -> bool {
+    attr_value(tag, "class")
+        .unwrap_or_default()
+        .to_ascii_lowercase()
+        .split_whitespace()
+        .any(|part| part.contains("episode"))
+}
+
+fn looks_like_episode(tag: &str, url: &str, text: &str) -> bool {
+    if attr_value(tag, "data-episode-number").is_some() || attr_value(tag, "data-episode").is_some() {
+        return true;
+    }
+    let class = attr_value(tag, "class").unwrap_or_default().to_ascii_lowercase();
+    if class.split_whitespace().any(|part| part.contains("episode")) {
+        return true;
+    }
+    if episode_number_in_path(url).is_some() {
+        return true;
+    }
+    text_episode_number(text).is_some()
+}
+
+fn episode_unavailable(tag: &str) -> bool {
+    for name in ["data-paid", "data-locked", "data-vip"] {
+        if let Some(value) = attr_value(tag, name) {
+            let value = value.to_ascii_lowercase();
+            if value == "true" || value == "1" || value == "yes" {
+                return true;
+            }
+        }
+    }
+    let class = attr_value(tag, "class").unwrap_or_default().to_ascii_lowercase();
+    class.split_whitespace().any(|part| part == "paid" || part == "locked" || part == "vip")
+}
+
+fn episode_number(tag: &str, url: &str, text: &str) -> Option<u32> {
+    attr_value(tag, "data-episode-number")
+        .and_then(|value| value.parse().ok())
+        .or_else(|| episode_number_in_path(url))
+        .or_else(|| text_episode_number(text))
+}
+
+fn episode_number_in_path(url: &str) -> Option<u32> {
+    let path = url_path(url).to_ascii_lowercase();
+    for marker in ["episode-", "episode/", "ep-", "ep/"] {
+        if let Some(at) = path.find(marker) {
+            let rest = &path[at + marker.len()..];
+            let digits: String = rest.chars().take_while(|ch| ch.is_ascii_digit()).collect();
+            if let Ok(n) = digits.parse::<u32>() {
+                if n > 0 {
+                    return Some(n);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn text_episode_number(text: &str) -> Option<u32> {
+    let chars: Vec<char> = text.chars().collect();
+    let mut i = 0usize;
+    while i + 1 < chars.len() {
+        if chars[i] == '第' {
+            let mut j = i + 1;
+            while j < chars.len() && chars[j].is_whitespace() {
+                j += 1;
+            }
+            let start = j;
+            while j < chars.len() && chars[j].is_ascii_digit() {
+                j += 1;
+            }
+            if j > start && j < chars.len() && chars[j] == '集' {
+                let n: String = chars[start..j].iter().collect();
+                if let Ok(n) = n.parse::<u32>() {
+                    if n > 0 {
+                        return Some(n);
+                    }
+                }
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+fn season_number(url: &str) -> Option<u32> {
+    let path = url_path(url).to_ascii_lowercase();
+    for marker in ["season-", "season/"] {
+        if let Some(at) = path.find(marker) {
+            let rest = &path[at + marker.len()..];
+            let digits: String = rest.chars().take_while(|ch| ch.is_ascii_digit()).collect();
+            if let Ok(n) = digits.parse::<u32>() {
+                if n > 0 {
+                    return Some(n);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn episode_title(tag: &str, text: &str, number: u32) -> String {
+    if let Some(title) = attr_value(tag, "title") {
+        let title = decode_entities(title.trim());
+        if !title.is_empty() {
+            return title;
+        }
+    }
+    let text = text.trim();
+    if !text.is_empty() && text_episode_number(text).is_none() {
+        return text.to_owned();
+    }
+    format!("第{number}集")
 }
 
 /// 取锚点内第一张 `<img>` 的 `src`（卡片封面图地址）。
@@ -2926,6 +3164,50 @@ mod tests {
             provider.cookie_header("https://site.test/watch/1").as_deref(),
             Some("age_ok=1")
         );
+    }
+
+    #[test]
+    fn series_page_lists_episodes_and_skips_paid_ones() {
+        let html = r#"
+          <a class="watch-now" href="/dramas/demo/season-1/episode-1/">立即观看</a>
+          <a class="series-episode-link" data-episode-number="1" data-paid="false" title="开场" href="/dramas/demo/season-1/episode-1/"><span>01</span>开场</a>
+          <a class="series-episode-link" data-episode-number="2" data-paid="true" title="付费集" href="/dramas/demo/season-1/episode-2/">02</a>
+          <a class="series-episode-link" data-episode-number="1" data-paid="false" title="第二季" href="/dramas/demo/season-2/episode-1/">第二季</a>
+        "#;
+        let episodes = parse_series_episodes(html, "https://site.test/dramas/demo/");
+        assert_eq!(episodes.len(), 3);
+        assert_eq!(episodes[0].season, 1);
+        assert_eq!(episodes[0].number, 1);
+        assert_eq!(episodes[0].title, "开场");
+        assert!(!episodes[0].unavailable);
+        assert_eq!(episodes[0].url, "https://site.test/dramas/demo/season-1/episode-1/");
+        assert!(episodes[1].unavailable);
+        assert_eq!(episodes[2].season, 2);
+    }
+
+    #[test]
+    fn playable_page_is_not_treated_as_a_series() {
+        let html = r#"
+          <video src="https://site.test/media/demo/master.m3u8"></video>
+          <a class="series-episode-link" data-episode-number="1" href="/dramas/demo/season-1/episode-1/">1</a>
+          <a class="series-episode-link" data-episode-number="2" href="/dramas/demo/season-1/episode-2/">2</a>
+        "#;
+        assert!(parse_series_episodes(html, "https://site.test/dramas/demo/season-1/episode-1/").is_empty());
+    }
+
+    #[test]
+    fn catalog_card_keeps_episode_count_note() {
+        let html = r#"
+          <a href="https://site.test/dramas/demo/">
+            <img src="/p/1.jpg" alt="海报">
+            <p class="drama-card-title">示例短剧</p>
+            <span>更新至5集</span>
+          </a>
+        "#;
+        let cards = parse_cards(html, "https://site.test/dramas/");
+        assert_eq!(cards.len(), 1);
+        assert_eq!(cards[0].title.as_deref(), Some("示例短剧"));
+        assert_eq!(cards[0].note.as_deref(), Some("更新至5集"));
     }
 
     #[test]
