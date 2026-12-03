@@ -185,6 +185,60 @@ pub trait ProcessRunner: Send + Sync {
     fn spawn(&self, program: &Path, args: &[String], log: &Path) -> Result<Box<dyn DownloadHandle>>;
 }
 
+/// 一次同站 JSON POST 的结果。cookie 只记录站点自己 `Set-Cookie` 的内容。
+pub(crate) struct JsonReply {
+    status: u16,
+    body: String,
+    set_cookies: Vec<String>,
+}
+
+/// 站点公开的空 JSON POST。用来领取账户和播放凭证，不伪造 cookie。
+pub(crate) trait SiteJsonPost: Send + Sync {
+    fn post_empty_json(&self, url: &str, cookie: &str, referer: &str) -> Result<JsonReply>;
+}
+
+struct UreqJsonPost;
+
+impl SiteJsonPost for UreqJsonPost {
+    fn post_empty_json(&self, url: &str, cookie: &str, referer: &str) -> Result<JsonReply> {
+        let origin = url_origin(referer);
+        let agent = ureq::AgentBuilder::new()
+            .timeout(Duration::from_secs(20))
+            .redirects(0)
+            .build();
+        let mut req = agent
+            .post(url)
+            .set("Content-Type", "application/json")
+            .set("Accept", "application/json")
+            .set("Referer", referer);
+        if !origin.is_empty() {
+            req = req.set("Origin", &origin);
+        }
+        if !cookie.is_empty() {
+            req = req.set("Cookie", cookie);
+        }
+        let response = match req.send_string("{}") {
+            Ok(response) => response,
+            Err(ureq::Error::Status(_, response)) => response,
+            Err(err) => {
+                return Err(PortError::Backend(format!("播放接口不可用：{err}")));
+            }
+        };
+        let status = response.status();
+        let set_cookies = response
+            .all("set-cookie")
+            .into_iter()
+            .map(str::to_owned)
+            .collect();
+        let body = response.into_string().unwrap_or_default();
+        Ok(JsonReply {
+            status,
+            body,
+            set_cookies,
+        })
+    }
+}
+
 /// 真实实现：拉起子进程并带超时收集 stdout/stderr。
 ///
 /// **为何不用 `Command::output()`**：它内部会阻塞等待子进程退出，没有超时机制；
@@ -436,6 +490,8 @@ pub struct OnlineSiteProvider {
     downloads: Arc<DownloadRegistry>,
     /// 进程运行器（真实实现或单测替身）。
     runner: Arc<dyn ProcessRunner>,
+    /// 站点公开的 JSON POST（账户引导、播放凭证）。单测注入替身，不连真实站点。
+    json_post: Arc<dyn SiteJsonPost>,
     /// 本次提供者生命周期内已经抓到的页面。添加源会先走一遍列表再交给 `discover`，
     /// 同一页不重复联网。
     pages: Mutex<HashMap<String, String>>,
@@ -496,8 +552,15 @@ impl OnlineSiteProvider {
             streams,
             downloads,
             runner,
+            json_post: Arc::new(UreqJsonPost),
             pages: Mutex::new(HashMap::new()),
         }
+    }
+
+    /// 单测替换 JSON POST。
+    pub(crate) fn with_json_post(mut self, json_post: Arc<dyn SiteJsonPost>) -> Self {
+        self.json_post = json_post;
+        self
     }
 
     fn cached_page(&self, url: &str) -> Option<String> {
@@ -544,14 +607,16 @@ impl OnlineSiteProvider {
         let mut pairs = Vec::new();
         for line in text.lines() {
             let line = line.trim();
-            if line.is_empty() || line.starts_with('#') {
+            if line.is_empty() || (line.starts_with('#') && !line.starts_with("#HttpOnly_")) {
                 continue;
             }
             let cols: Vec<&str> = line.split('\t').collect();
             if cols.len() < 7 {
                 continue;
             }
-            let domain = cols[0].trim_start_matches('.');
+            let domain = cols[0]
+                .trim_start_matches("#HttpOnly_")
+                .trim_start_matches('.');
             if host != domain && !host.ends_with(&format!(".{domain}")) {
                 continue;
             }
@@ -584,6 +649,94 @@ impl OnlineSiteProvider {
             headers.push(("Cookie".to_owned(), cookie));
         }
         headers
+    }
+
+    fn remember_set_cookies(&self, page_url: &str, headers: &[String]) {
+        let Some(path) = self.cookie_jar(page_url) else {
+            return;
+        };
+        let host = url_host(page_url);
+        let mut lines: Vec<String> = std::fs::read_to_string(&path)
+            .unwrap_or_default()
+            .lines()
+            .map(str::to_owned)
+            .filter(|line| !line.trim().is_empty())
+            .collect();
+        if lines.is_empty() || !lines[0].starts_with("# Netscape") {
+            lines.insert(0, "# Netscape HTTP Cookie File".to_owned());
+        }
+        for header in headers {
+            let Some(row) = netscape_from_set_cookie(header, &host) else {
+                continue;
+            };
+            let name = row.split('\t').nth(5).unwrap_or("");
+            lines.retain(|line| {
+                let cookie_row = line.starts_with("#HttpOnly_") || !line.starts_with('#');
+                !cookie_row || line.split('\t').nth(5).unwrap_or("") != name
+            });
+            lines.push(row);
+        }
+        let _ = std::fs::write(path, lines.join("\n") + "\n");
+    }
+
+    /// 向站点公开的播放接口要一个可播地址，并把站点发回的 cookie 写入本站 cookie 文件。
+    ///
+    /// 返回 `Ok(None)` 表示这个站没有该接口（404），调用方可以继续用页面里的直链。
+    /// 401 会先做一次账户引导再重试。402 或明确的锁定文案直接失败，不退回裸地址。
+    fn official_playback_url(&self, page_url: &str, video_id: &str) -> Result<Option<String>> {
+        let origin = url_origin(page_url);
+        if origin.is_empty() || video_id.is_empty() {
+            return Ok(None);
+        }
+        if !self.cookie_header(page_url).unwrap_or_default().contains("account") {
+            let bootstrap = format!("{origin}/api/account/bootstrap");
+            if let Ok(reply) = self.json_post.post_empty_json(
+                &bootstrap,
+                &self.cookie_header(page_url).unwrap_or_default(),
+                page_url,
+            ) {
+                if reply.status < 400 {
+                    self.remember_set_cookies(page_url, &reply.set_cookies);
+                }
+            }
+        }
+        let playback = format!("{origin}/api/playback/{video_id}?mode=native&startup=1");
+        let mut reply = self.json_post.post_empty_json(
+            &playback,
+            &self.cookie_header(page_url).unwrap_or_default(),
+            page_url,
+        )?;
+        if reply.status == 404 {
+            return Ok(None);
+        }
+        if reply.status == 401 {
+            let bootstrap = format!("{origin}/api/account/bootstrap");
+            if let Ok(boot) = self.json_post.post_empty_json(
+                &bootstrap,
+                &self.cookie_header(page_url).unwrap_or_default(),
+                page_url,
+            ) {
+                if boot.status < 400 {
+                    self.remember_set_cookies(page_url, &boot.set_cookies);
+                }
+            }
+            reply = self.json_post.post_empty_json(
+                &playback,
+                &self.cookie_header(page_url).unwrap_or_default(),
+                page_url,
+            )?;
+        }
+        self.remember_set_cookies(page_url, &reply.set_cookies);
+        if reply.status == 402 || playback_locked(&reply.body) {
+            return Err(PortError::Backend("这一集未解锁".into()));
+        }
+        if reply.status >= 400 {
+            return Err(PortError::Backend(playback_error_text(reply.status, &reply.body)));
+        }
+        match playback_media_url(&reply.body, &origin) {
+            Some(url) => Ok(Some(url)),
+            None => Err(PortError::Backend("播放接口没有返回可播放地址".into())),
+        }
     }
 
     /// 从用户粘贴的任意站内地址出发，找出要导入的列表页。
@@ -1151,13 +1304,25 @@ impl MediaSourceProvider for OnlineSiteProvider {
             });
         }
 
-        // 未缓存：先从详情页 HTML 里提取可直出的媒体地址。
-        //
-        // 站点把片源写在 `<script> const source = '…master.m3u8…'` 里时，yt-dlp 的
-        // generic 提取器不解析 JS 变量，会以 `Unsupported URL` 退出（日志一片空白）。
-        // 而 mpv 内置 ffmpeg，能直接播 HLS：拿到直链就交给它，省掉「先落盘再播」。
+        // 未缓存：先看页面是不是「要先向站点要播放地址」的播放器。
+        // 页面里的 master.m3u8 有时只是占位，不带播放凭证会 403。
+        // 站点若在播放器上给出 data-video，并且同站 `/api/playback/{id}` 肯发地址，
+        // 就用它返回的地址，并把站点写回的 cookie 交给播放器。
         if let Ok(html) = self.fetch_page_html(detail) {
-            if let Some(media) = extract_media_url(&html).or_else(|| relative_media_url(&html, detail)) {
+            if let Some(video_id) = player_video_id(&html) {
+                match self.official_playback_url(detail, &video_id) {
+                    Ok(Some(media)) => {
+                        return Ok(PlayableRef {
+                            location: media,
+                            headers: self.media_headers_for(detail),
+                        });
+                    }
+                    Ok(None) => {}
+                    Err(err) => return Err(err),
+                }
+            }
+            if let Some(media) = extract_media_url(&html).or_else(|| relative_media_url(&html, detail))
+            {
                 return Ok(PlayableRef {
                     location: media,
                     headers: self.media_headers_for(detail),
@@ -2576,6 +2741,119 @@ fn stream_file_name(url: &str) -> String {
     format!("online-{:016x}.mp4", fnv1a_64(url))
 }
 
+/// 播放器节点上的 `data-video`。没有这个节点就不是「先向站点要地址」的页面。
+fn player_video_id(html: &str) -> Option<String> {
+    let lower = html.to_ascii_lowercase();
+    let mut from = 0usize;
+    while let Some(rel) = lower[from..]
+        .find("id=\"player\"")
+        .or_else(|| lower[from..].find("id='player'"))
+    {
+        let at = from + rel;
+        let start = html[..at].rfind('<').unwrap_or(at);
+        let end = html[at..]
+            .find('>')
+            .map(|i| at + i)
+            .unwrap_or(html.len().saturating_sub(1));
+        let tag = &html[start..=end.min(html.len() - 1)];
+        if let Some(id) = attr_value(tag, "data-video") {
+            let id = id.trim();
+            if !id.is_empty()
+                && id
+                    .chars()
+                    .all(|ch| ch.is_ascii_hexdigit() || ch == '-')
+            {
+                return Some(id.to_owned());
+            }
+        }
+        from = at + 8;
+    }
+    None
+}
+
+fn playback_media_url(body: &str, origin: &str) -> Option<String> {
+    let value: serde_json::Value = serde_json::from_str(body).ok()?;
+    let url = value.get("url")?.as_str()?.trim();
+    if url.is_empty() {
+        return None;
+    }
+    if url.starts_with("http://") || url.starts_with("https://") {
+        Some(url.to_owned())
+    } else {
+        resolve_page_href(url, &format!("{origin}/"))
+    }
+}
+
+fn playback_locked(body: &str) -> bool {
+    body.contains("未解锁") || body.contains("需要付费") || body.contains("付费")
+}
+
+fn playback_error_text(status: u16, body: &str) -> String {
+    if let Ok(value) = serde_json::from_str::<serde_json::Value>(body) {
+        if let Some(message) = value.get("error").and_then(|item| item.as_str()) {
+            let message = message.trim();
+            if !message.is_empty() {
+                return message.to_owned();
+            }
+        }
+    }
+    if status == 402 {
+        "这一集未解锁".to_owned()
+    } else if status == 401 {
+        "播放凭证无效，请重试".to_owned()
+    } else {
+        format!("播放地址获取失败（{status}）")
+    }
+}
+
+fn netscape_from_set_cookie(header: &str, host: &str) -> Option<String> {
+    let mut parts = header.split(';');
+    let pair = parts.next()?.trim();
+    let (name, value) = pair.split_once('=')?;
+    let name = name.trim();
+    let value = value.trim();
+    if name.is_empty() || name.starts_with('$') {
+        return None;
+    }
+    let mut path = "/".to_owned();
+    let mut secure = false;
+    let mut http_only = false;
+    let mut max_age: Option<i64> = None;
+    let mut domain = host.to_owned();
+    for attr in parts {
+        let attr = attr.trim();
+        if attr.eq_ignore_ascii_case("secure") {
+            secure = true;
+        } else if attr.eq_ignore_ascii_case("httponly") {
+            http_only = true;
+        } else if let Some((key, val)) = attr.split_once('=') {
+            let val = val.trim().trim_matches('"');
+            if key.trim().eq_ignore_ascii_case("path") && !val.is_empty() {
+                path = val.to_owned();
+            } else if key.trim().eq_ignore_ascii_case("domain") && !val.is_empty() {
+                domain = val.trim_start_matches('.').to_owned();
+            } else if key.trim().eq_ignore_ascii_case("max-age") {
+                max_age = val.parse().ok();
+            }
+        }
+    }
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    let expiry = match max_age {
+        Some(age) if age > 0 => now + age,
+        _ => 0,
+    };
+    let domain = if http_only {
+        format!("#HttpOnly_{domain}")
+    } else {
+        domain
+    };
+    let secure = if secure { "TRUE" } else { "FALSE" };
+    Some(format!("{domain}\tFALSE\t{path}\t{secure}\t{expiry}\t{name}\t{value}"))
+}
+
 /// 详情页里可直接播放的媒体地址：先 HLS（`.m3u8`），再直链视频（`.mp4`）。
 ///
 /// 站点的播放器由 `<script>` 初始化（`const source = '…m3u8…'`），yt-dlp 的 generic
@@ -2689,11 +2967,41 @@ fn fnv1a_64(text: &str) -> u64 {
 mod tests {
     use super::*;
 
+    use std::collections::VecDeque;
     use std::sync::atomic::AtomicBool;
 
     /// 一段「JPEG 头正确」的最小字节串：`fetch_cover_image` 只校验前三字节 magic，
     /// 因此不必造一张真图。
     const JPEG_BYTES: [u8; 4] = [0xff, 0xd8, 0xff, 0xe0];
+
+    struct ScriptedJsonPost {
+        replies: Mutex<VecDeque<JsonReply>>,
+        calls: Mutex<Vec<String>>,
+    }
+
+    impl ScriptedJsonPost {
+        fn new(replies: Vec<JsonReply>) -> Self {
+            Self {
+                replies: Mutex::new(replies.into()),
+                calls: Mutex::new(Vec::new()),
+            }
+        }
+
+        fn calls(&self) -> Vec<String> {
+            self.calls.lock().expect("锁不可中毒").clone()
+        }
+    }
+
+    impl SiteJsonPost for ScriptedJsonPost {
+        fn post_empty_json(&self, url: &str, _cookie: &str, _referer: &str) -> Result<JsonReply> {
+            self.calls.lock().expect("锁不可中毒").push(url.to_owned());
+            self.replies
+                .lock()
+                .expect("锁不可中毒")
+                .pop_front()
+                .ok_or_else(|| PortError::Backend("没有预设的 JSON 响应".into()))
+        }
+    }
 
     /// 替身运行器的一次「调用结局」：直接返回文本，或模拟 `--write-pages`
     /// 把页面写进工作目录后以失败退出，或模拟下载直链图片把字节写到 `-o` 路径。
@@ -3208,6 +3516,66 @@ mod tests {
         assert_eq!(cards.len(), 1);
         assert_eq!(cards[0].title.as_deref(), Some("示例短剧"));
         assert_eq!(cards[0].note.as_deref(), Some("更新至5集"));
+    }
+
+    #[test]
+    fn official_playback_url_replaces_bare_playlist_and_keeps_site_cookies() {
+        let html = r#"
+          <section id="player" data-video="ef200f18-d930-4d22-b482-49bb325d60a3" data-price="0"></section>
+          <script type="application/ld+json">{"contentUrl":"https://site.test/media/bare/master.m3u8"}</script>
+        "#;
+        let post = Arc::new(ScriptedJsonPost::new(vec![
+            JsonReply {
+                status: 200,
+                body: "{}".into(),
+                set_cookies: vec!["eden_account=guest; Path=/; Secure; HttpOnly".into()],
+            },
+            JsonReply {
+                status: 200,
+                body: r#"{"url":"https://site.test/media/ef200f18/ver/master.m3u8","expires_at":"soon"}"#.into(),
+                set_cookies: vec![
+                    "eden_play_ef200f18=tok; Path=/media/ef200f18/; Max-Age=900; Secure; HttpOnly".into(),
+                ],
+            },
+        ]));
+        let runner = Arc::new(FakeRunner::new(vec![FakeOut::Dump(html.into())]));
+        let covers = unique_dir("playback-cookies");
+        let provider = provider(runner, covers.clone()).with_json_post(post.clone());
+        let opened = provider.open(&online_item("https://site.test/dramas/demo/season-1/episode-1/")).expect("应拿到播放接口返回的地址");
+        assert_eq!(opened.location, "https://site.test/media/ef200f18/ver/master.m3u8");
+        assert!(opened.location.contains("bare").eq(&false));
+        let cookie = opened.headers.iter().find(|(k, _)| k == "Cookie").map(|(_, v)| v.as_str());
+        assert!(cookie.unwrap_or("").contains("eden_account=guest"), "账户 cookie 要交给播放器");
+        assert!(cookie.unwrap_or("").contains("eden_play_ef200f18=tok"), "播放 cookie 要交给播放器");
+        let calls = post.calls();
+        assert!(calls.iter().any(|url| url.ends_with("/api/account/bootstrap")));
+        assert!(calls.iter().any(|url| url.contains("/api/playback/ef200f18-d930-4d22-b482-49bb325d60a3")));
+        assert!(covers.join("site-cookies").join("site.test.txt").is_file());
+    }
+
+    #[test]
+    fn locked_playback_response_does_not_fall_back_to_the_bare_url() {
+        let html = r#"<section id="player" data-video="aaaaaaaa-1111-2222-3333-444444444444" data-paid="true"></section>
+          <script>{"contentUrl":"https://site.test/media/paid/master.m3u8"}</script>"#;
+        let post = Arc::new(ScriptedJsonPost::new(vec![
+            JsonReply { status: 200, body: "{}".into(), set_cookies: vec!["eden_account=guest; Path=/".into()] },
+            JsonReply { status: 402, body: r#"{"error":"这一集未解锁"}"#.into(), set_cookies: vec![] },
+        ]));
+        let runner = Arc::new(FakeRunner::new(vec![FakeOut::Dump(html.into())]));
+        let provider = provider(runner, unique_dir("playback-locked")).with_json_post(post);
+        let err = provider.open(&online_item("https://site.test/watch/paid")).expect_err("付费集不能播放");
+        assert!(err.reason().contains("未解锁"), "{}", err.reason());
+    }
+
+    #[test]
+    fn page_without_player_id_still_uses_the_direct_media_url() {
+        let html = r#"<script>const source = 'https://cdn.test/show/master.m3u8';</script>"#;
+        let runner = Arc::new(FakeRunner::new(vec![FakeOut::Dump(html.into())]));
+        let post = Arc::new(ScriptedJsonPost::new(vec![]));
+        let provider = provider(runner, unique_dir("direct-still")).with_json_post(post.clone());
+        let opened = provider.open(&online_item("https://site.test/watch/1")).expect("直链站点仍可播");
+        assert_eq!(opened.location, "https://cdn.test/show/master.m3u8");
+        assert!(post.calls().is_empty());
     }
 
     #[test]
