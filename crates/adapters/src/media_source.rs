@@ -162,6 +162,7 @@ impl MediaSourceProvider for DirectUrlProvider {
             url: Some(src.location.clone()),
             title_hint: None,
             poster_ref: None,
+            note: None,
         };
         if sink.submit(candidate).is_ok() {
             stat.discovered = 1;
@@ -315,6 +316,7 @@ impl MediaSourceProvider for FileListProvider {
                     .and_then(|s| s.to_str())
                     .map(str::to_owned),
                 poster_ref: None,
+                note: None,
             };
             if sink.submit(candidate).is_ok() {
                 stat.discovered += 1;
@@ -455,6 +457,7 @@ fn discover_video_tree(
                 url: None,
                 title_hint,
                 poster_ref: None,
+                note: None,
             };
             if sink.submit(candidate).is_ok() {
                 stat.discovered += 1;
