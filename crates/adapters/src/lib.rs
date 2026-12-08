@@ -9,6 +9,7 @@ pub mod downloader;
 pub mod enrichment;
 pub mod javdb;
 pub mod llm;
+pub mod media_server;
 pub mod media_source;
 pub mod metadata;
 pub mod mpv;

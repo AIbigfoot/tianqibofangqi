@@ -611,18 +611,25 @@ pub(crate) fn prepare_open_player(
     item_id: &str,
 ) -> std::result::Result<OpenPrepared, String> {
     let (item, src) = load_item(state, item_id)?;
-    // WebDAV / 云盘挂载源：直接携带加密 Basic Auth 请求头流式直出给 libmpv，零落盘秒开
+    // WebDAV / 云盘 / Emby / Jellyfin 挂载源：自动携带加密凭证流式直出给 libmpv，零落盘秒开
     if src.kind == SourceKind::CloudDrive {
         let url = item
             .url
             .clone()
             .filter(|u| !u.trim().is_empty())
             .ok_or_else(|| "云盘条目缺少远程地址".to_string())?;
-        let cfg = {
+        let (emby_token, cfg) = {
             let db = state.db.lock().map_err(|_| "数据库锁不可用".to_string())?;
-            crate::commands::ecosystem::load_webdav_config(&db, &src)
+            (
+                crate::commands::ecosystem::load_media_server_token(&db, &src),
+                crate::commands::ecosystem::load_webdav_config(&db, &src),
+            )
         };
-        let ref_ = cinema_adapters::webdav::playable_ref_for_webdav(&url, Some(&cfg));
+        let ref_ = if emby_token.is_some() {
+            cinema_adapters::media_server::playable_ref_for_media_server(&url, emby_token.as_deref())
+        } else {
+            cinema_adapters::webdav::playable_ref_for_webdav(&url, Some(&cfg))
+        };
         return Ok(OpenPrepared {
             item,
             ref_,

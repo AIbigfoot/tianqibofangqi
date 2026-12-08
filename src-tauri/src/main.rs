@@ -408,6 +408,7 @@ fn main() {
             cinema_doctor_report,
             cinema_doctor_clear_thumbs,
             add_webdav_source,
+            add_media_server_source,
             nfo_import_local,
             nfo_export_local,
             library_find_duplicates,

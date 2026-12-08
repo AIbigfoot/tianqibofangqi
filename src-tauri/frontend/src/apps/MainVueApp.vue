@@ -19,6 +19,7 @@ import SettingsCenterModal from '@/components/SettingsCenterModal.vue';
 import CommandPaletteModal from '@/components/CommandPaletteModal.vue';
 import DownloadHubModal from '@/components/DownloadHubModal.vue';
 import FilmDetailModal from '@/components/FilmDetailModal.vue';
+import LibraryManageModal from '@/components/LibraryManageModal.vue';
 import ContinueWatchingStrip from '@/components/ContinueWatchingStrip.vue';
 import FolderBrowserView from '@/components/FolderBrowserView.vue';
 import SlidingSegmented from '@/components/SlidingSegmented.vue';
@@ -80,6 +81,7 @@ const settingsModalOpen = computed(() => activeDockView.value === 'settings');
 const privacyModalOpen = ref(false);
 const doctorModalOpen = ref(false);
 const paletteModalOpen = ref(false);
+const manageModalOpen = ref(false);
 const detailModalItem = ref<ItemView | null>(null);
 const viewMode = ref<'wall' | 'folder'>('wall');
 
@@ -249,6 +251,7 @@ function switchDockView(action: DockAction) {
   paletteModalOpen.value = false;
   privacyModalOpen.value = false;
   doctorModalOpen.value = false;
+  manageModalOpen.value = false;
   detailModalItem.value = null;
   const closedLegacy = window.__CINEMA_LEGACY_ACTIONS__?.closeLegacyModals?.() ?? false;
 
@@ -303,8 +306,8 @@ function handleCommandAction(action: string, ev?: MouseEvent) {
       clickProxy('online-btn');
       break;
     case 'manage-sources':
-      switchDockView('library');
-      clickProxy('manage-btn');
+      activeDockView.value = 'library';
+      manageModalOpen.value = true;
       break;
     case 'storage':
       switchDockView('library');
@@ -368,6 +371,10 @@ function onGlobalKeyDown(ev: KeyboardEvent) {
     }
     if (detailModalItem.value) {
       detailModalItem.value = null;
+      return;
+    }
+    if (manageModalOpen.value) {
+      manageModalOpen.value = false;
       return;
     }
     if (window.__CINEMA_LEGACY_ACTIONS__?.closeLegacyModals?.()) {
@@ -915,6 +922,16 @@ onBeforeUnmount(() => {
     :visible="aiHubModalOpen"
     @close="switchDockView('library')"
     @apply-search-results="onApplyAiSearch"
+    @toast="showLocalToast"
+  />
+
+  <!-- Vue 3 统一片库管理模态框（彻底取代遗留 DOM #manage-modal） -->
+  <LibraryManageModal
+    :visible="manageModalOpen"
+    @close="manageModalOpen = false"
+    @add-folder="handleCommandAction('add-folder')"
+    @open-eco="switchDockView('eco')"
+    @library-changed="onEcoLibraryChanged"
     @toast="showLocalToast"
   />
 

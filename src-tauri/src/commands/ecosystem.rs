@@ -15,6 +15,7 @@ use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Manager, State};
 
 use cinema_adapters::downloader::{self, DownloaderConfig};
+use cinema_adapters::media_server::{self, MediaServerConfig};
 use cinema_adapters::nfo::{self, NfoMetadata};
 use cinema_adapters::source_plugin::{self, SourcePlugin};
 use cinema_adapters::universal_scraper::{self, UniversalScrapeCandidate};
@@ -46,6 +47,22 @@ pub(crate) fn webdav_pass_key(source_id: &str) -> String {
     format!("webdav.pass.{source_id}")
 }
 
+pub(crate) fn media_server_token_key(source_id: &str) -> String {
+    format!("media_server.token.{source_id}")
+}
+
+pub(crate) fn load_media_server_token(
+    db: &cinema_infra::db::Database,
+    src: &MediaSource,
+) -> Option<String> {
+    let tok = privacy::read_secret(db, &media_server_token_key(src.id.as_str()));
+    if tok.trim().is_empty() {
+        None
+    } else {
+        Some(tok)
+    }
+}
+
 pub(crate) fn load_webdav_config(
     db: &cinema_infra::db::Database,
     src: &MediaSource,
@@ -73,6 +90,116 @@ pub(crate) struct WebDavImportReportView {
     pub(crate) source_name: String,
     pub(crate) discovered: usize,
     pub(crate) stored: usize,
+}
+
+/// 直连 Emby / Jellyfin 媒体服务器：零刮削同步电影/剧集元数据与海报，并支持 libmpv 零落盘秒播。
+#[tauri::command]
+pub(crate) async fn add_media_server_source(
+    state: State<'_, AppState>,
+    kind: String,
+    name: String,
+    endpoint: String,
+    username: String,
+    password: String,
+    api_key: String,
+) -> std::result::Result<WebDavImportReportView, String> {
+    let clean_url = endpoint.trim().trim_end_matches('/').to_owned();
+    if !clean_url.starts_with("http://") && !clean_url.starts_with("https://") {
+        return Err("服务器地址必须以 http:// 或 https:// 开头".into());
+    }
+    let cfg = MediaServerConfig {
+        kind: kind.trim().to_owned(),
+        endpoint: clean_url.clone(),
+        username: username.trim().to_owned(),
+        password,
+        api_key: api_key.trim().to_owned(),
+    };
+    let posters = poster_dir()?;
+    let (auth, fetched) = tauri::async_runtime::spawn_blocking(move || {
+        let auth = media_server::authenticate(&cfg).map_err(|e| e.reason().to_owned())?;
+        let items = media_server::fetch_library_items(&cfg.endpoint, &auth, 1500)
+            .map_err(|e| e.reason().to_owned())?;
+        // 同步前 120 张海报到本地海报缓存（其余可按需补拉，保证导入丝滑不卡顿）
+        for item in items.iter().take(120) {
+            if let Some(purl) = item.poster_url.as_deref() {
+                let item_id = stable_hash_id(&format!("emby:{}:{}", cfg.endpoint, item.remote_id));
+                let dest = posters.join(format!("{}.jpg", item_id.as_str()));
+                if !dest.exists() {
+                    let _ = media_server::download_poster_to(purl, &auth.access_token, &dest);
+                }
+            }
+        }
+        Ok::<_, String>((auth, items))
+    })
+    .await
+    .map_err(|e| format!("Emby/Jellyfin 同步任务异常：{e}"))??;
+
+    let clean_name = if name.trim().is_empty() {
+        format!("{} · {}", if kind.eq_ignore_ascii_case("emby") { "Emby" } else { "Jellyfin" }, auth.server_name)
+    } else {
+        name.trim().to_owned()
+    };
+    let sid = source_id_for(&format!("mediaserver:{clean_url}"));
+    let src = MediaSource {
+        id: sid.clone(),
+        kind: SourceKind::CloudDrive,
+        name: clean_name.clone(),
+        location: clean_url.clone(),
+        exclude_rules: None,
+        state: SourceState::Idle,
+        last_scan_at: Some(cinema_infra::now_ms()),
+    };
+
+    let posters_check = poster_dir()?;
+    let mut stored = 0usize;
+    {
+        let db = state.db.lock().map_err(|_| "数据库锁不可用".to_string())?;
+        MediaSourceRepo::upsert(db.conn(), &src).map_err(|e| e.to_string())?;
+        privacy::write_secret(&db, &media_server_token_key(sid.as_str()), &auth.access_token)?;
+
+        for entry in &fetched {
+            let stable_key = format!("emby:{clean_url}:{}", entry.remote_id);
+            let item_id = stable_hash_id(&stable_key);
+            let mut item = MediaItem::pending_fill(item_id.clone(), sid.clone(), entry.title.clone());
+            item.stable_key = stable_key;
+            item.url = Some(entry.stream_url.clone());
+            item.rel_path = entry.path.clone();
+            item.year = entry.year;
+            item.overview = entry.overview.clone();
+            item.rating = entry.rating;
+            item.duration_ms = entry.duration_ms;
+            if posters_check.join(format!("{}.jpg", item_id.as_str())).exists() {
+                item.poster_id = Some(format!("{}.jpg", item_id.as_str()));
+            }
+            if MediaItemRepo::upsert(db.conn(), &item).is_ok() {
+                stored += 1;
+                let id_ref = item_id;
+                if !entry.genres.is_empty() {
+                    let _ = ItemTagRepo::replace_derived(db.conn(), &id_ref, DIM_CATEGORY, &entry.genres);
+                }
+                if !entry.studios.is_empty() {
+                    let _ = ItemTagRepo::replace_derived(db.conn(), &id_ref, DIM_MAKER, &entry.studios);
+                }
+                if !entry.directors.is_empty() {
+                    let _ = ItemTagRepo::replace_derived(db.conn(), &id_ref, DIM_DIRECTOR, &entry.directors);
+                }
+                if !entry.actors.is_empty() {
+                    let _ = ItemTagRepo::replace_derived(db.conn(), &id_ref, DIM_ACTOR, &entry.actors);
+                }
+                if let Some(series) = entry.series_name.as_deref() {
+                    let _ = ItemTagRepo::replace_derived(db.conn(), &id_ref, DIM_SERIES, &[series.to_owned()]);
+                }
+                let _ = SearchIndexRepo::reindex_item(db.conn(), &id_ref);
+            }
+        }
+    }
+
+    Ok(WebDavImportReportView {
+        source_id: sid.0,
+        source_name: clean_name,
+        discovered: fetched.len(),
+        stored,
+    })
 }
 
 #[tauri::command]

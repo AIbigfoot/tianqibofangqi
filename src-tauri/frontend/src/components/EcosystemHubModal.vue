@@ -32,7 +32,15 @@ const ecoTabOptions = [
   { value: 'plugins', label: '插件与订阅追更' },
 ];
 
-// Tab 1: WebDAV + NFO
+// Tab 1: Emby/Jellyfin + WebDAV + NFO
+const msKind = ref<'jellyfin' | 'emby'>('jellyfin');
+const msName = ref('');
+const msEndpoint = ref('');
+const msApiKey = ref('');
+const msUser = ref('');
+const msPass = ref('');
+const msBusy = ref(false);
+
 const davName = ref('');
 const davUrl = ref('');
 const davUser = ref('');
@@ -106,6 +114,32 @@ watch(
     if (open) void loadOverview();
   },
 );
+
+async function connectMediaServer() {
+  if (!msEndpoint.value.trim()) {
+    emit('toast', '请填写 Emby / Jellyfin 服务器地址（如 http://192.168.1.10:8096）');
+    return;
+  }
+  msBusy.value = true;
+  try {
+    const r = await ecoApi.addMediaServerSource(
+      msKind.value,
+      msName.value,
+      msEndpoint.value,
+      msUser.value,
+      msPass.value,
+      msApiKey.value,
+    );
+    emit('toast', `已直连「${r.sourceName}」：同步 ${r.stored}/${r.discovered} 部影片与海报（支持零落盘秒播）`);
+    msPass.value = '';
+    msApiKey.value = '';
+    emit('libraryChanged');
+  } catch (err) {
+    emit('toast', String(err));
+  } finally {
+    msBusy.value = false;
+  }
+}
 
 async function connectWebDav() {
   if (!davUrl.value.trim() || davBusy.value) return;
@@ -342,8 +376,33 @@ async function removeSub(id: string) {
           @update:model-value="(v) => (activeTab = v as TabId)"
         />
 
-        <!-- Tab 1: WebDAV + NFO -->
+        <!-- Tab 1: Emby/Jellyfin + WebDAV + NFO -->
         <div v-if="activeTab === 'vfs'" class="eco-body">
+          <div class="eco-box">
+            <div class="eco-row-head" style="margin-bottom: 6px">
+              <span class="eco-title">🎬 Emby / Jellyfin 媒体服务器原生直连（零刮削秒同步）</span>
+              <select v-model="msKind" class="select" style="height: 28px !important">
+                <option value="jellyfin">Jellyfin</option>
+                <option value="emby">Emby</option>
+              </select>
+            </div>
+            <p class="muted" style="font-size: 12px; margin: 0 0 8px">
+              支持 API Key（推荐，后台仪表盘生成）或账号密码直连，自动同步海报/评分/演职员并直出 libmpv 叠加 GPU 双语字幕与超分。
+            </p>
+            <div class="pin-grid">
+              <input v-model="msName" class="dir-input" type="text" placeholder="显示名称（选填，如 客厅 Jellyfin）" style="margin: 0" />
+              <input v-model="msEndpoint" class="dir-input" type="text" placeholder="服务器地址（如 http://192.168.1.10:8096）" style="margin: 0" />
+              <input v-model="msApiKey" class="dir-input" type="password" placeholder="API Key（填此项可免填账号密码）" style="margin: 0" />
+              <input v-model="msUser" class="dir-input" type="text" placeholder="用户名（未填 API Key 时使用）" style="margin: 0" />
+              <input v-model="msPass" class="dir-input" type="password" placeholder="密码（加密存系统凭据，未填 API Key 时使用）" style="margin: 0; grid-column: 1 / -1" />
+            </div>
+            <div class="storage-actions" style="margin-top: 8px">
+              <button class="btn primary" type="button" :disabled="msBusy" @click="connectMediaServer">
+                {{ msBusy ? '正在同步 Emby/Jellyfin 媒体库…' : '直连并同步媒体库' }}
+              </button>
+            </div>
+          </div>
+
           <div class="eco-box">
             <div class="eco-title">挂载 WebDAV / NAS / AList / CloudDrive2</div>
             <div class="pin-grid" style="margin-top: 8px">
