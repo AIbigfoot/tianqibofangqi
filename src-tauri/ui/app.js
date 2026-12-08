@@ -48,7 +48,6 @@ const els = {};
   'data-modal', 'data-path', 'data-export', 'data-import', 'data-cancel',
   'scan-overlay', 'scan-title', 'scan-bar-fill', 'scan-detail', 'scan-current', 'scan-cancel',
   'online-modal', 'online-url', 'online-import', 'online-cancel', 'online-result',
-  'online-start-page', 'online-end-page',
   'searchbar', 'search-input', 'filter-toggle', 'tag-back', 'multi-toggle', 'sort-select', 'size-group', 'filter-bar', 'dims',
   'library', 'source-nav', 'source-nav-list', 'wall', 'empty', 'grid', 'sources',
   'select-bar', 'select-count', 'select-all', 'select-enter', 'select-remove', 'select-cancel',
@@ -3764,11 +3763,7 @@ async function refreshOnlineSource(source) {
   const before = source.itemCount || 0;
   showToast('正在刷新源：只更新标题、封面与详情，不会下载视频', 6000);
   try {
-    const report = await invoke('online_import', {
-      url: source.location,
-      startPage: null,
-      endPage: null,
-    });
+    const report = await invoke('online_import', { url: source.location });
     coverCache.clear();
     await refresh();
     await reloadFilters();
@@ -4241,7 +4236,7 @@ async function refreshIdleOnlineSource() {
   sourceRefreshBusy = true;
   const before = source.itemCount || 0;
   try {
-    await invoke('online_import', { url: source.location, startPage: null, endPage: null });
+    await invoke('online_import', { url: source.location });
     coverCache.clear();
     await refresh();
     const current = knownSources.find((item) => item.id === source.id);
@@ -4268,25 +4263,14 @@ function hideOnlineModal() {
   els['online-modal'].classList.add('hidden');
 }
 
-function readPageInput(id) {
-  const raw = els[id].value.trim();
-  if (!raw) return null;
-  return /^\d+$/.test(raw) ? Number(raw) : NaN;
-}
-
 async function onlineImport() {
-  const urls = els['online-url'].value
-    .split('\n')
-    .map((line) => line.trim())
-    .filter(Boolean);
-  if (!urls.length) {
-    showToast('请粘贴列表页地址（每行一个）');
+  const url = els['online-url'].value.trim();
+  if (!url) {
+    showToast('请粘贴网站地址');
     return;
   }
-  const startPage = readPageInput('online-start-page');
-  const endPage = readPageInput('online-end-page');
-  if (Number.isNaN(startPage) || Number.isNaN(endPage)) {
-    showToast('页码范围必须是正整数，或留空');
+  if (/\s/.test(url) || (url.match(/https?:\/\//g) || []).length > 1) {
+    showToast('一次只添加一个网站');
     return;
   }
   if (sourceRefreshBusy) {
@@ -4295,42 +4279,18 @@ async function onlineImport() {
   }
   sourceRefreshBusy = true;
   els['online-import'].disabled = true;
-  els['online-result'].textContent = '正在读取列表页，不会下载视频…';
-  let discovered = 0;
-  let stored = 0;
-  let pages = 0;
-  let failed = 0;
-  const failedPages = [];
+  els['online-result'].textContent = '正在解析网站并翻页，不会下载视频…';
   try {
-    for (const url of urls) {
-      try {
-        const report = await invoke('online_import', { url, startPage, endPage });
-        discovered += report.discovered;
-        stored += report.stored;
-        pages += report.pages;
-        failedPages.push(...report.failedPages);
-        const failedNote = report.failedPages.length
-          ? `，第 ${report.failedPages.join('、')} 页失败`
-          : '';
-        els['online-result'].textContent =
-          `${report.sourceName}：${report.pages} 页，发现 ${report.discovered} 条，入库 ${report.stored} 条${failedNote}`;
-      } catch (err) {
-        failed += 1;
-        els['online-result'].textContent = `${url} 添加失败：${err}`;
-      }
-    }
-    // 条目、海报封面与源清单都发生了变化，整体刷新一次（refresh 内含统计与源清单）
+    const report = await invoke('online_import', { url });
+    els['online-result'].textContent =
+      `${report.sourceName}：自动读取 ${report.pages} 页，发现 ${report.discovered} 条，入库 ${report.stored} 条`;
     coverCache.clear();
     await refresh();
     await reloadFilters();
-    if (!failed) {
-      const pageNote = pages > 1 ? `（共 ${pages} 页）` : '';
-      const failNote = failedPages.length
-        ? `；第 ${failedPages.join('、')} 页未导入成功`
-        : '';
-      hideOnlineModal();
-      showToast(`已添加源${pageNote}：发现 ${discovered} 条，入库 ${stored} 条${failNote}。未下载视频；字段、评论与截图正在后台补齐`);
-    }
+    hideOnlineModal();
+    showToast(`已添加源「${report.sourceName}」：自动读取 ${report.pages} 页，发现 ${report.discovered} 条，入库 ${report.stored} 条。未下载视频；字段、评论与截图正在后台补齐`);
+  } catch (err) {
+    els['online-result'].textContent = `添加失败：${err}`;
   } finally {
     sourceRefreshBusy = false;
     els['online-import'].disabled = false;
@@ -7636,6 +7596,9 @@ async function init() {
   // 联网导入（M7）：粘贴列表页 URL，逐条交给 yt-dlp
   els['online-btn'].addEventListener('click', openOnlineModal);
   els['online-import'].addEventListener('click', onlineImport);
+  els['online-url'].addEventListener('keydown', (event) => {
+    if (event.key === 'Enter') onlineImport();
+  });
   els['online-cancel'].addEventListener('click', hideOnlineModal);
   // 悬停预览开关：经典顶栏与主机模式设置浮层共用同一条命令与提示
   els['preview-toggle'].addEventListener('change', () => {
