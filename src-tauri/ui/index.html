@@ -4,84 +4,42 @@
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <title>AI智能家庭影院</title>
+    <script>
+      (function () {
+        try {
+          var m = localStorage.getItem('cinema_theme_mode_v1') || 'light';
+          var t = m === 'auto'
+            ? (window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light')
+            : m;
+          document.documentElement.setAttribute('data-theme', t === 'dark' ? 'dark' : 'light');
+          document.documentElement.style.colorScheme = t === 'dark' ? 'dark' : 'light';
+        } catch (_) {
+          document.documentElement.setAttribute('data-theme', 'light');
+        }
+      })();
+    </script>
     <link rel="stylesheet" href="styles.css" />
   </head>
   <body>
-    <!-- M1：海报墙 + 悬停预览 + 播放页。自包含静态页，不依赖网络与构建步骤。 -->
-    <header id="topbar" class="topbar">
-      <div class="brand"><span class="mark">AI</span><span class="name">AI智能家庭影院</span></div>
-      <div class="adder">
-        <button id="add-btn" class="btn primary" title="选择本机文件夹，确认后自动扫描该目录入库">
-          添加目录
-        </button>
-        <button id="data-btn" class="btn" title="导出 / 导入库（迁移到其它机器）">数据迁移</button>
-        <button id="online-btn" class="btn" title="粘贴网站地址，自动解析目录和封面。不会下载完整视频">添加源</button>
-        <button id="manage-btn" class="btn" title="管理媒体源：扫描、合并目录、添加视频与清除（不删除硬盘文件）">库管理</button>
-        <button id="storage-btn" class="btn" title="配置库信息（元数据）与视频下载的存储位置">存储</button>
-        <button id="meta-btn" class="btn" title="配置元数据数据源（站点地址与 Cookie），并按需补齐元数据">元数据</button>
-        <button id="ai-hub-btn" class="btn primary" title="AI 影院大脑：GPU 实时字幕模型、自然语言搜片、标签归一与多引擎检索">✨ AI 大脑</button>
-        <button id="eco-btn" class="btn" title="生态中心：WebDAV/NAS、.nfo 互通、去重重命名、qBittorrent/油猴与站点插件">🌐 生态</button>
-        <button id="doctor-btn" class="btn" title="影院体检面板：一键自检 libmpv、GPU 硬解、数据库、代理与 AI 状态">🩺 体检</button>
-        <button id="privacy-btn" class="btn" title="全局老板键、PIN 应用锁与 GPU 硬件解码设置">安全与解码</button>
+    <!-- 隐藏遗留动作代理节点：确保 app.js 事件与模式切换 100% 兼容且视觉零干扰 -->
+    <div id="topbar" class="sr-hidden-proxies" aria-hidden="true">
+      <button id="add-btn" type="button"></button>
+      <button id="data-btn" type="button"></button>
+      <button id="online-btn" type="button"></button>
+      <button id="manage-btn" type="button"></button>
+      <button id="storage-btn" type="button"></button>
+      <button id="meta-btn" type="button"></button>
+      <button id="doctor-btn" type="button"></button>
+      <button id="privacy-btn" type="button"></button>
+      <input id="preview-toggle" type="checkbox" checked />
+      <div id="size-group">
+        <button class="seg-btn" data-size="large" type="button"></button>
+        <button class="seg-btn on" data-size="mid" type="button"></button>
+        <button class="seg-btn" data-size="small" type="button"></button>
       </div>
-      <button id="console-btn" class="btn" title="主机模式：大屏 + 键盘导航（F10 切换）">主机模式</button>
-      <label class="switch" title="关闭后悬停只显示信息层，不自动播放预览">
-        <input id="preview-toggle" type="checkbox" checked />
-        <span>悬停预览</span>
-      </label>
-      <div id="stats" class="stats">—</div>
-    </header>
-
-    <!-- 检索区（FR-02 / FR-03）：搜索框 + 已选标签条 + 排序 + 海报尺寸 -->
-    <section id="searchbar" class="searchbar">
-      <input
-        id="search-input"
-        class="search-input"
-        type="text"
-        spellcheck="false"
-        placeholder="搜索标题 / 简介 / 标签名"
-      />
-      <button id="filter-toggle" class="btn" title="展开或收起维度标签面板">标签筛选</button>
-      <button id="tag-back" class="btn ghost hidden" title="回到打开标签前的页面">← 返回</button>
-      <button id="multi-toggle" class="btn" title="勾选影片：2 部以上可进入多屏播放，或批量清除入库记录">多选</button>
-      <div class="grow"></div>
-      <label class="field">
-        <span>排序</span>
-        <select id="sort-select" class="select">
-          <option value="recent_added">最近添加</option>
-          <option value="title">标题</option>
-          <option value="year">年份</option>
-          <option value="rating">评分</option>
-          <option value="duration">时长</option>
-          <option value="last_watched">最近观看</option>
-          <option value="random">随机打乱</option>
-        </select>
-      </label>
-      <div class="seg" id="size-group" role="group" aria-label="海报尺寸">
-        <button class="seg-btn" data-size="large">大</button>
-        <button class="seg-btn on" data-size="mid">中</button>
-        <button class="seg-btn" data-size="small">小</button>
-      </div>
-    </section>
-
-    <!-- 已选标签条：显示当前生效的标签，可单个移除或一键清空 -->
-    <div id="filter-bar" class="filter-bar hidden"></div>
-
-    <!-- 维度标签面板：维度与取值全部来自后端配置，新增维度无需改前端 -->
-    <div id="dims" class="dims hidden"></div>
-
-    <!-- 多选条（FR-06 进入方式 / 批量清除）：2 部以上可进入多屏，任意数量可清除入库记录 -->
-    <div id="select-bar" class="select-bar hidden">
-      <span id="select-count" class="sb-count">已选 0 部</span>
-      <span class="sb-hint">选择 2 部以上影片，点「进入多屏」；「清除所选」只删库内记录，不删视频文件</span>
-      <div class="grow"></div>
-      <button id="select-all" class="btn">全选</button>
-      <button id="select-enter" class="btn primary" disabled>进入多屏</button>
-      <button id="select-remove" class="btn" disabled>清除所选</button>
-      <button id="select-cancel" class="btn ghost">取消</button>
     </div>
 
-    <!-- 多屏布局条（FR-06）：布局格位、同时播放上限、浏览库、退出 -->
+    <!-- 多屏布局条（FR-06）：进入多屏舞台时独立显示在顶部 -->
     <div id="multi-bar" class="multi-bar hidden">
       <span class="mb-title">多屏播放</span>
       <div id="layout-bar" class="layoutbar" role="group" aria-label="多屏布局"></div>
@@ -100,18 +58,123 @@
       <button id="exit-multi" class="btn">退出多屏</button>
     </div>
 
-    <div id="library" class="library">
+    <!-- 极简主壳层（方案 A）：左侧可折叠毛玻璃边栏 + 右侧单行悬浮搜索顶栏 + 沉浸海报画廊 -->
+    <div id="library" class="library app-shell">
       <aside id="source-nav" class="source-nav" aria-label="按来源浏览">
-        <div class="source-nav-title">片库</div>
-        <div id="source-nav-list" class="source-nav-list"></div>
-      </aside>
-      <main id="wall" class="wall">
-        <div id="empty" class="empty">
-          <div class="empty-title">还没有内容</div>
-          <div class="empty-sub">在上方点「添加目录」选择文件夹，确认后会自动扫描该目录入库。</div>
+        <div class="rail-brand">
+          <div class="rail-brand-left">
+            <span class="rail-mark">AI</span>
+            <span class="rail-title">AI Cinema</span>
+          </div>
         </div>
-        <div id="grid" class="grid"></div>
-      </main>
+
+        <div class="rail-section-head">
+          <span class="rail-section-label">片库来源</span>
+          <div id="vue-rail-add-mount"></div>
+        </div>
+        <div id="source-nav-list" class="source-nav-list"></div>
+
+        <div class="rail-footer">
+          <button
+            id="ai-hub-btn"
+            class="rail-nav-btn"
+            type="button"
+            title="AI 影院大脑：GPU 实时字幕、自然语言、以图搜片与手机遥控"
+          >
+            <span class="rail-icon">✨</span>
+            <span>AI 大脑</span>
+            <span class="rail-badge">v1</span>
+          </button>
+          <button
+            id="eco-btn"
+            class="rail-nav-btn"
+            type="button"
+            title="生态中心：WebDAV/NAS、NFO 互通、去重重命名与插件订阅"
+          >
+            <span class="rail-icon">🌐</span>
+            <span>生态中心</span>
+          </button>
+          <div id="vue-rail-settings-mount"></div>
+          <div id="stats" class="rail-stats">—</div>
+        </div>
+      </aside>
+
+      <div class="main-pane">
+        <!-- 单行 54px 极简悬浮毛玻璃顶栏 -->
+        <header id="searchbar" class="minimal-topbar">
+          <div id="vue-topbar-left-mount"></div>
+
+          <div class="search-shell">
+            <span class="search-ico" aria-hidden="true">
+              <svg viewBox="0 0 20 20" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.8">
+                <circle cx="9" cy="9" r="6" />
+                <path d="M13.8 13.8L17.5 17.5" stroke-linecap="round" />
+              </svg>
+            </span>
+            <input
+              id="search-input"
+              class="search-input"
+              type="text"
+              spellcheck="false"
+              placeholder="搜索片名、番号或标签..."
+            />
+            <div id="vue-search-kbd-mount"></div>
+          </div>
+
+          <button id="filter-toggle" class="icon-pill-btn" type="button" title="展开或收起维度标签筛选">
+            <span>筛选</span>
+          </button>
+          <button id="tag-back" class="icon-pill-btn hidden" type="button" title="回到打开标签前的页面">
+            <span>← 返回</span>
+          </button>
+          <button id="multi-toggle" class="icon-pill-btn" type="button" title="多选影片进入多屏播放或批量管理">
+            <span>多选</span>
+          </button>
+
+          <div class="grow"></div>
+
+          <select id="sort-select" class="select" aria-label="排序方式" title="排序方式">
+            <option value="recent_added">最近添加</option>
+            <option value="title">标题</option>
+            <option value="year">年份</option>
+            <option value="rating">评分</option>
+            <option value="duration">时长</option>
+            <option value="last_watched">最近观看</option>
+            <option value="random">随机打乱</option>
+          </select>
+
+          <div id="vue-topbar-right-mount" style="display:flex;align-items:center;gap:6px;"></div>
+
+          <button id="console-btn" class="icon-pill-btn" type="button" title="主机大屏模式（F10 切换）">
+            <span>📺</span>
+          </button>
+        </header>
+
+        <!-- 已选标签条：显示当前生效的标签，可单个移除或一键清空 -->
+        <div id="filter-bar" class="filter-bar hidden"></div>
+
+        <!-- 维度标签面板：维度与取值全部来自后端配置，新增维度无需改前端 -->
+        <div id="dims" class="dims hidden"></div>
+
+        <!-- 多选条（FR-06 进入方式 / 批量清除）：2 部以上可进入多屏，任意数量可清除入库记录 -->
+        <div id="select-bar" class="select-bar hidden">
+          <span id="select-count" class="sb-count">已选 0 部</span>
+          <span class="sb-hint">选择 2 部以上影片点「进入多屏」；「清除所选」只删记录不删文件</span>
+          <div class="grow"></div>
+          <button id="select-all" class="btn">全选</button>
+          <button id="select-enter" class="btn primary" disabled>进入多屏</button>
+          <button id="select-remove" class="btn" disabled>清除所选</button>
+          <button id="select-cancel" class="btn ghost">取消</button>
+        </div>
+
+        <main id="wall" class="wall">
+          <div id="empty" class="empty">
+            <div class="empty-title">还没有内容</div>
+            <div class="empty-sub">点击左侧栏「+」或按 Ctrl+K 添加本机影片目录、WebDAV 云盘或在线站点源。</div>
+          </div>
+          <div id="grid" class="grid"></div>
+        </main>
+      </div>
     </div>
 
     <!-- 多屏格位舞台：每格由原生画面窗口覆盖 .screen-area，格内控制条留在下方可交互 -->

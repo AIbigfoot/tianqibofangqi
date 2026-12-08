@@ -1,19 +1,37 @@
-/* 影院 M1：海报墙 + 播放控制条。深色影院风，全部离线可用（占位海报为 CSS 渐变）。 */
+/* 影院基础样式：默认经典极简白，支持 [data-theme="dark"] 影院暗夜与离线使用 */
 
-:root {
-  --bg: #0d1017;
-  --bg-soft: #141924;
-  --bg-card: #1a2130;
-  --line: #252d3d;
-  --line-soft: #1e2534;
-  --txt: #e6e9f0;
-  --txt-dim: #9aa3b5;
-  --txt-faint: #6c7688;
-  --gold: #e0a94b;
-  --blue: #4a90d9;
-  --green: #4cb782;
-  --red: #d9584a;
+:root,
+:root[data-theme="light"] {
+  --bg: #f5f5f7;
+  --bg-soft: rgba(255, 255, 255, 0.8);
+  --bg-card: #ffffff;
+  --line: rgba(15, 23, 42, 0.11);
+  --line-soft: rgba(15, 23, 42, 0.065);
+  --txt: #1d1d1f;
+  --txt-dim: #5e636e;
+  --txt-faint: #86868b;
+  --gold: #d98218;
+  --blue: #0071e3;
+  --green: #16a34a;
+  --red: #dc2626;
   /* 播放控制条高度：与后端 CONTROL_BAR_PX（物理像素）保持一致，单位 CSS 像素 */
+  --bar-h: 76px;
+  color-scheme: light;
+}
+
+:root[data-theme="dark"] {
+  --bg: #0b0c10;
+  --bg-soft: #141924;
+  --bg-card: #151822;
+  --line: rgba(255, 255, 255, 0.11);
+  --line-soft: rgba(255, 255, 255, 0.065);
+  --txt: #f2f4f8;
+  --txt-dim: #9aa3b5;
+  --txt-faint: #6c768a;
+  --gold: #f5b942;
+  --blue: #5e9bff;
+  --green: #4ade80;
+  --red: #f87171;
   --bar-h: 76px;
   color-scheme: dark;
 }
@@ -2198,8 +2216,8 @@ body.selecting .card.selected .pick {
   display: flex;
   align-items: center;
   justify-content: center;
-  background: rgba(8, 10, 16, 0.92);
-  backdrop-filter: blur(28px);
+  background: var(--bg-modal-backdrop, rgba(8, 10, 16, 0.92));
+  backdrop-filter: blur(28px) saturate(150%);
 }
 
 .pin-lock-overlay.hidden {
@@ -2209,10 +2227,11 @@ body.selecting .card.selected .pick {
 .pin-lock-card {
   width: 340px;
   padding: 28px 24px;
-  border-radius: 16px;
-  background: rgba(24, 28, 38, 0.94);
-  border: 1px solid rgba(255, 255, 255, 0.12);
-  box-shadow: 0 24px 64px rgba(0, 0, 0, 0.65);
+  border-radius: 18px;
+  background: var(--cinema-glass-bg, rgba(24, 28, 38, 0.94));
+  border: 1px solid var(--cinema-glass-border, rgba(255, 255, 255, 0.12));
+  box-shadow: var(--cinema-shadow-modal, 0 24px 64px rgba(0, 0, 0, 0.65));
+  color: var(--txt);
   text-align: center;
 }
 

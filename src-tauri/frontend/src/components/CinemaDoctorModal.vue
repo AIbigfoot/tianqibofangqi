@@ -141,19 +141,19 @@ function handleAction(action: string | null) {
   display: flex;
   align-items: center;
   gap: 12px;
-  padding: 10px 12px;
-  border-radius: 10px;
-  background: rgba(255, 255, 255, 0.04);
-  border: 1px solid rgba(255, 255, 255, 0.08);
+  padding: 11px 13px;
+  border-radius: 12px;
+  background: var(--bg-pill);
+  border: 1px solid var(--line-soft);
 }
 .doc-row.ok {
-  border-color: rgba(34, 197, 94, 0.28);
+  border-color: rgba(22, 163, 74, 0.28);
 }
 .doc-row.warn {
-  border-color: rgba(245, 158, 11, 0.35);
+  border-color: rgba(217, 130, 24, 0.35);
 }
 .doc-row.error {
-  border-color: rgba(239, 68, 68, 0.45);
+  border-color: rgba(220, 38, 38, 0.42);
 }
 .doc-dot {
   width: 24px;
@@ -167,16 +167,16 @@ function handleAction(action: string | null) {
   flex: none;
 }
 .doc-row.ok .doc-dot {
-  background: rgba(34, 197, 94, 0.22);
-  color: #86efac;
+  background: rgba(22, 163, 74, 0.16);
+  color: var(--green);
 }
 .doc-row.warn .doc-dot {
-  background: rgba(245, 158, 11, 0.22);
-  color: #fcd34d;
+  background: rgba(217, 130, 24, 0.16);
+  color: var(--gold);
 }
 .doc-row.error .doc-dot {
-  background: rgba(239, 68, 68, 0.24);
-  color: #fca5a5;
+  background: rgba(220, 38, 38, 0.16);
+  color: var(--red);
 }
 .doc-info {
   flex: 1;
@@ -185,19 +185,19 @@ function handleAction(action: string | null) {
 .doc-title {
   font-size: 13px;
   font-weight: 600;
-  color: #eef2ff;
+  color: var(--txt);
 }
 .doc-detail {
   margin-top: 2px;
   font-size: 11px;
-  color: rgba(205, 216, 236, 0.68);
+  color: var(--txt-faint);
 }
 .doc-foot {
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 10px;
-  padding-top: 8px;
-  border-top: 1px solid rgba(255, 255, 255, 0.08);
+  padding-top: 10px;
+  border-top: 1px solid var(--line-soft);
 }
 </style>
