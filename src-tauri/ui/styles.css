@@ -461,7 +461,7 @@ body { display: flex; flex-direction: column; }
    拿不到画面，此时必须有「正在连接」与返回出口，不能只剩一片黑。 */
 .player-connecting {
   position: fixed; inset: 0;
-  z-index: 10;
+  z-index: 55;
   display: flex; flex-direction: column;
   align-items: center; justify-content: center;
   gap: 14px;
@@ -620,10 +620,17 @@ body { display: flex; flex-direction: column; }
 /* ---------- 弹层与提示 ---------- */
 
 .modal {
-  position: absolute; inset: 0;
+  position: fixed; inset: 0;
   display: grid; place-items: center;
-  background: rgba(4, 6, 10, 0.68);
+  padding: 16px 16px 84px;
+  box-sizing: border-box;
+  background: rgba(4, 6, 10, 0.62);
+  backdrop-filter: blur(6px);
   z-index: 20;
+}
+.modal.modal-top {
+  padding: 16px;
+  z-index: 60;
 }
 .modal-card {
   width: 360px; max-width: 84vw;

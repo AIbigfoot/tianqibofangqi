@@ -62,7 +62,7 @@ function handleAction(action: string | null) {
 
 <template>
   <Transition name="cinema-modal">
-    <div v-if="visible" class="modal" @click.self="emit('close')">
+    <div v-if="visible" class="modal modal-top" @click.self="emit('close')">
       <div class="modal-card doc-card">
         <div class="doc-head">
           <div>

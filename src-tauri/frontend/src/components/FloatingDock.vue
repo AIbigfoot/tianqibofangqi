@@ -1,48 +1,81 @@
 <script setup lang="ts">
-import { onBeforeUnmount, onMounted, ref } from 'vue';
+import { nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue';
 import TactileIcon, { type IconName } from '@/components/TactileIcon.vue';
 
 export type DockAction = 'library' | 'ai' | 'download' | 'eco' | 'settings';
 
-defineProps<{
-  activeId?: DockAction;
-  downloadCount?: number;
-}>();
+const props = withDefaults(
+  defineProps<{
+    activeId?: DockAction;
+    downloadCount?: number;
+  }>(),
+  {
+    activeId: 'library',
+    downloadCount: 0,
+  },
+);
 
 const emit = defineEmits<{
   select: [action: DockAction];
 }>();
 
 const dockItems: Array<{ id: DockAction; icon: IconName; label: string; tip: string }> = [
-  { id: 'library', icon: 'library', label: '片库', tip: '回到顶部 / 浏览全部海报画廊' },
-  { id: 'ai', icon: 'sparkles', label: 'AI 大脑', tip: 'GPU 实时字幕 · 自然语言 · 以图搜片 · 手机遥控' },
-  { id: 'download', icon: 'download', label: '下载中心', tip: '磁链 · .torrent 种子 · ed2k · HTTP 下载与边下边播' },
-  { id: 'eco', icon: 'globe', label: '生态', tip: 'WebDAV / NAS · NFO 互通 · 去重重命名 · 站点插件' },
-  { id: 'settings', icon: 'settings', label: '设置', tip: '外观皮肤 · 片库管理 · 存储迁移 · 安全与体检 (Ctrl+,)' },
+  { id: 'library', icon: 'library', label: '片库', tip: '海报画廊 (Ctrl+1)' },
+  { id: 'ai', icon: 'sparkles', label: 'AI 大脑', tip: 'GPU 实时字幕 · 自然语言 · 以图搜片 · 手机遥控 (Ctrl+2)' },
+  { id: 'download', icon: 'download', label: '下载中心', tip: '磁链 · .torrent 种子 · ed2k · HTTP 下载与边下边播 (Ctrl+3)' },
+  { id: 'eco', icon: 'globe', label: '生态', tip: 'WebDAV / NAS · NFO 互通 · 去重重命名 · 站点插件 (Ctrl+4)' },
+  { id: 'settings', icon: 'settings', label: '设置', tip: '外观皮肤 · 片库管理 · 存储迁移 · 安全与体检 (Ctrl+5)' },
 ];
 
 const barRef = ref<HTMLElement | null>(null);
-const gliderX = ref(0);
-const gliderW = ref(0);
-const gliderVisible = ref(false);
+const btnEls = ref<Record<string, HTMLElement | null>>({});
+
+// 常驻水银激活胶囊（始终精确跟随当前 activeId 视图，实现原生 Tab Bar 切换手感）
+const activeX = ref(0);
+const activeW = ref(0);
+const activeReady = ref(false);
+
+// 悬停预览胶囊
+const hoverX = ref(0);
+const hoverW = ref(0);
+const hoverVisible = ref(false);
+
 const receded = ref(false);
 
 let lastScrollTop = 0;
 let scrollEl: HTMLElement | null = null;
+let ro: ResizeObserver | null = null;
+
+function setBtnRef(id: DockAction, el: unknown) {
+  btnEls.value[id] = el instanceof HTMLElement ? el : null;
+}
+
+function syncActivePill() {
+  const target = btnEls.value[props.activeId];
+  if (!target) return;
+  activeX.value = target.offsetLeft;
+  activeW.value = target.offsetWidth;
+  activeReady.value = true;
+}
 
 function onBtnEnter(ev: MouseEvent) {
   const btn = ev.currentTarget as HTMLElement | null;
   if (!btn || !barRef.value) return;
-  gliderX.value = btn.offsetLeft;
-  gliderW.value = btn.offsetWidth;
-  gliderVisible.value = true;
+  hoverX.value = btn.offsetLeft;
+  hoverW.value = btn.offsetWidth;
+  hoverVisible.value = true;
 }
 
 function onBarLeave() {
-  gliderVisible.value = false;
+  hoverVisible.value = false;
 }
 
 function onWallScroll() {
+  // 处于功能视图（非片库）时保持 Dock 完整常亮，方便随时切换其他视图
+  if (props.activeId !== 'library') {
+    receded.value = false;
+    return;
+  }
   if (!scrollEl) return;
   const st = scrollEl.scrollTop;
   if (st > lastScrollTop + 18 && st > 120) {
@@ -53,35 +86,65 @@ function onWallScroll() {
   lastScrollTop = st;
 }
 
-onMounted(() => {
+watch(
+  () => props.activeId,
+  async (next) => {
+    if (next !== 'library') {
+      receded.value = false;
+    }
+    await nextTick();
+    syncActivePill();
+  },
+);
+
+onMounted(async () => {
   scrollEl = document.getElementById('wall');
   scrollEl?.addEventListener('scroll', onWallScroll, { passive: true });
+  await nextTick();
+  syncActivePill();
+  if (barRef.value && typeof ResizeObserver !== 'undefined') {
+    ro = new ResizeObserver(() => syncActivePill());
+    ro.observe(barRef.value);
+  }
 });
 
 onBeforeUnmount(() => {
   scrollEl?.removeEventListener('scroll', onWallScroll);
+  ro?.disconnect();
 });
 </script>
 
 <template>
   <div
     class="dock-zone"
-    :class="{ receded }"
+    :class="{ receded: receded && activeId === 'library' }"
     @mouseenter="receded = false"
   >
     <nav
       ref="barRef"
       class="dock-pill"
-      aria-label="主功能导航"
+      role="tablist"
+      aria-label="主视图切换栏"
       @mouseleave="onBarLeave"
     >
-      <!-- 水银滑移高亮胶囊背板（Vercel / Apple Dock 质感） -->
+      <!-- 悬停轻雾预览层 -->
       <span
-        class="dock-glider"
+        class="dock-hover-glider"
         :style="{
-          opacity: gliderVisible ? 1 : 0,
-          width: `${gliderW}px`,
-          transform: `translate3d(${gliderX}px, 0, 0)`,
+          opacity: hoverVisible ? 1 : 0,
+          width: `${hoverW}px`,
+          transform: `translate3d(${hoverX}px, 0, 0)`,
+        }"
+        aria-hidden="true"
+      />
+
+      <!-- 常驻激活视图滑块（切换 A → B → A 时丝滑水银滑动） -->
+      <span
+        v-if="activeReady"
+        class="dock-active-glider"
+        :style="{
+          width: `${activeW}px`,
+          transform: `translate3d(${activeX}px, 0, 0)`,
         }"
         aria-hidden="true"
       />
@@ -89,7 +152,10 @@ onBeforeUnmount(() => {
       <button
         v-for="item in dockItems"
         :key="item.id"
+        :ref="(el) => setBtnRef(item.id, el)"
         type="button"
+        role="tab"
+        :aria-selected="activeId === item.id"
         class="dock-btn"
         :class="{ active: activeId === item.id }"
         :title="item.tip"
@@ -112,10 +178,10 @@ onBeforeUnmount(() => {
 .dock-zone {
   position: fixed;
   left: 50%;
-  bottom: 18px;
+  bottom: 16px;
   transform: translateX(-50%);
   z-index: 45;
-  padding: 10px 14px 4px;
+  padding: 8px 12px 4px;
   transition:
     transform 0.36s cubic-bezier(0.22, 1, 0.36, 1),
     opacity 0.3s ease;
@@ -145,7 +211,7 @@ onBeforeUnmount(() => {
   -webkit-backdrop-filter: blur(26px) saturate(180%);
 }
 
-.dock-glider {
+.dock-hover-glider {
   position: absolute;
   top: 5px;
   bottom: 5px;
@@ -155,14 +221,30 @@ onBeforeUnmount(() => {
   pointer-events: none;
   z-index: 0;
   transition:
-    transform 0.3s cubic-bezier(0.32, 1.25, 0.48, 1),
-    width 0.28s cubic-bezier(0.32, 1.25, 0.48, 1),
-    opacity 0.18s ease;
+    transform 0.28s cubic-bezier(0.32, 1.22, 0.48, 1),
+    width 0.26s cubic-bezier(0.32, 1.22, 0.48, 1),
+    opacity 0.16s ease;
+}
+
+.dock-active-glider {
+  position: absolute;
+  top: 5px;
+  bottom: 5px;
+  left: 0;
+  border-radius: 999px;
+  background: var(--blue-soft);
+  border: 1px solid color-mix(in srgb, var(--blue) 28%, transparent);
+  box-shadow: 0 2px 10px color-mix(in srgb, var(--blue) 18%, transparent);
+  pointer-events: none;
+  z-index: 1;
+  transition:
+    transform 0.34s cubic-bezier(0.32, 1.24, 0.48, 1),
+    width 0.3s cubic-bezier(0.32, 1.24, 0.48, 1);
 }
 
 .dock-btn {
   position: relative;
-  z-index: 1;
+  z-index: 2;
   height: 38px;
   padding: 0 14px;
   border: none;

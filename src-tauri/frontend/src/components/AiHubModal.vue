@@ -684,7 +684,7 @@ onBeforeUnmount(() => {
 <style scoped>
 .ai-hub-card {
   width: min(760px, 92vw);
-  max-height: 86vh;
+  max-height: calc(100vh - 108px);
   display: flex;
   flex-direction: column;
   gap: 12px;

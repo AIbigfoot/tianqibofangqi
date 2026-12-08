@@ -197,7 +197,7 @@ function run(id: string) {
 
 <template>
   <Transition name="cinema-modal">
-    <div v-if="visible" class="modal palette-overlay" @click.self="emit('close')">
+    <div v-if="visible" class="modal modal-top palette-overlay" @click.self="emit('close')">
       <div class="modal-card palette-card" @keydown="onKeyDown">
         <div class="palette-head">
           <span class="palette-ico">⌘</span>

@@ -146,9 +146,18 @@ pub(crate) fn slot_stream(state: &AppState, slot: u32) -> Option<PathBuf> {
 }
 
 pub(crate) fn set_slot_fault(state: &AppState, slot: u32, fault: Option<String>) {
+    let has_fault = fault.is_some();
     if let Ok(mut screens) = state.screens.lock() {
         if let Some(entry) = screens.get_mut(&slot) {
             entry.fault = fault;
+        }
+    }
+    // 故障发生时立刻隐藏原生 Win32 画面子窗口，避免其盖在 HTML 错误页之上吞掉「返回海报墙」点击
+    if has_fault && slot == 0 {
+        if let Ok(hosts) = state.hosts.lock() {
+            if let Some(host) = hosts.screens.get(&0) {
+                host.hide();
+            }
         }
     }
 }
@@ -343,25 +352,36 @@ pub(crate) fn slot_ended(state: &AppState, slot: u32, core: &Arc<MpvPlayerCore>)
 /// 没有画面，用户看到的就是一片黑。这里给出可读的故障提示，避免无从判断。
 /// 在线流（`stream`）不适用：下载中读不到时长是常态。
 pub(crate) fn check_slot_load_timeout(state: &AppState, slot: u32, core: &Arc<MpvPlayerCore>) {
-    const LOAD_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(12);
-    let Some((elapsed, has_stream, has_fault)) = state.screens.lock().ok().and_then(|map| {
-        map.get(&slot)
-            .map(|entry| (entry.opened_at.elapsed(), entry.stream.is_some(), entry.fault.is_some()))
+    let Some((elapsed, has_stream, has_fault, is_bt_stream)) = state.screens.lock().ok().and_then(|map| {
+        map.get(&slot).map(|entry| {
+            (
+                entry.opened_at.elapsed(),
+                entry.stream.is_some(),
+                entry.fault.is_some(),
+                entry.item_id.as_str().starts_with("bt-stream-"),
+            )
+        })
     }) else {
         return;
     };
-    if has_stream || has_fault || elapsed < LOAD_TIMEOUT {
+    let timeout = if is_bt_stream {
+        std::time::Duration::from_secs(45)
+    } else {
+        std::time::Duration::from_secs(12)
+    };
+    if has_stream || has_fault || elapsed < timeout {
         return;
     }
     if core.duration_ms().is_some() || core.position_ms().is_some() {
         return;
     }
     diag(&format!("[播放] 第 {slot} 格装载超时（读不到时长与播放位置）"));
-    set_slot_fault(
-        state,
-        slot,
-        Some("无法打开该视频：文件可能不完整（下载中断）或所在路径不可访问".to_string()),
-    );
+    let msg = if is_bt_stream {
+        "边下边播缓冲超时：当前 BT 节点速度较慢，建议在下载中心稍作缓冲后再试".to_string()
+    } else {
+        "无法打开该视频：文件可能不完整（下载中断）或所在路径不可访问".to_string()
+    };
+    set_slot_fault(state, slot, Some(msg));
 }
 
 /// 心跳轮询：按格拉取事件（故障 / 缓冲互不影响），并把每格进度按条目维度落库。
@@ -1248,10 +1268,28 @@ pub(crate) fn refresh_overlay_geometry(app: &AppHandle) {
     }
 }
 
+/// 立即隐藏原生画面宿主子窗口（错误提示页显示时调用，确保页面按钮可点击不被截获）。
 #[tauri::command]
-pub(crate) fn close_player(state: State<'_, AppState>, app: AppHandle) -> std::result::Result<(), String> {
-    state.player_extra_reserve.store(0, Ordering::Relaxed);
-    close_all_screens(&state);
+pub(crate) fn hide_player_host(state: State<'_, AppState>) {
+    if let Ok(hosts) = state.hosts.lock() {
+        for host in hosts.screens.values() {
+            host.hide();
+        }
+    }
+}
+
+#[tauri::command]
+pub(crate) async fn close_player(app: AppHandle) -> std::result::Result<(), String> {
+    {
+        let state = app.state::<AppState>();
+        state.player_extra_reserve.store(0, Ordering::Relaxed);
+        // 第一时间隐藏所有原生画面窗口与悬浮窗，让用户瞬间回到海报墙，绝不因 mpv HTTP 流卡住主线程
+        if let Ok(hosts) = state.hosts.lock() {
+            for host in hosts.screens.values() {
+                host.hide();
+            }
+        };
+    }
     if let Some(win) = app.get_webview_window(PLAYER_BAR_LABEL) {
         let _ = win.hide();
     }
@@ -1261,6 +1299,13 @@ pub(crate) fn close_player(state: State<'_, AppState>, app: AppHandle) -> std::r
     if let Some(win) = app.get_webview_window(RATE_OVERLAY_LABEL) {
         let _ = win.hide();
     }
+    // 异步在后台线程销毁 libmpv 与流下载连接，避免慢速网络流阻塞返回按钮
+    let app_bg = app.clone();
+    let _ = tauri::async_runtime::spawn_blocking(move || {
+        let state = app_bg.state::<AppState>();
+        close_all_screens(&state);
+    })
+    .await;
     Ok(())
 }
 
