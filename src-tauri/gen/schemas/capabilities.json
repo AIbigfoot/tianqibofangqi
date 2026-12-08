@@ -1,1 +1,1 @@
-{"default":{"identifier":"default","description":"M0 骨架的默认权限集：仅核心能力","local":true,"windows":["main","rate-overlay","player-bar-overlay"],"permissions":["core:default","dialog:default"]}}
+{"default":{"identifier":"default","description":"M0 骨架的默认权限集：仅核心能力","local":true,"windows":["main","rate-overlay","player-bar-overlay","float-panel"],"permissions":["core:default","dialog:default"]}}

@@ -74,6 +74,11 @@ pub const MIGRATIONS: &[Migration] = &[
         name: "0009_source_roots",
         sql: include_str!("../../migrations/0009_source_roots.sql"),
     },
+    Migration {
+        version: 10,
+        name: "0010_episode_parent",
+        sql: include_str!("../../migrations/0010_episode_parent.sql"),
+    },
 ];
 
 /// 旧库自愈：`0003_metadata` 曾被改写成最终形态，但已登记 version=3 的库不会重跑，

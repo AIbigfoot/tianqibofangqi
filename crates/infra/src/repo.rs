@@ -388,6 +388,48 @@ impl MediaItemRepo {
         Ok(ItemId(id))
     }
 
+    /// 把一集登记在某部剧下面。片库列表不展示它，进度按这一集的 id 保存。
+    ///
+    /// 再次刷新只更新标题和地址，不碰观看进度。
+    pub fn upsert_episode(
+        conn: &Connection,
+        id: &ItemId,
+        parent_id: &ItemId,
+        source_id: &SourceId,
+        stable_key: &str,
+        url: &str,
+        title: &str,
+    ) -> Result<ItemId> {
+        let ts = now_ms();
+        let saved: String = conn.query_row(
+            "INSERT INTO media_item (
+                 id, source_id, stable_key, rel_path, url, title, year, duration_ms, rating,
+                 overview, poster_id, size_bytes, mtime, identify_state, meta_state, field_locks,
+                 missing_at, created_at, updated_at, parent_id
+             ) VALUES (?1, ?2, ?3, NULL, ?4, ?5, NULL, NULL, NULL,
+                       NULL, NULL, NULL, NULL, 'pending', 'pending_fill', NULL,
+                       NULL, ?6, ?6, ?7)
+             ON CONFLICT(stable_key) DO UPDATE SET
+                 url = excluded.url,
+                 title = excluded.title,
+                 parent_id = excluded.parent_id,
+                 missing_at = NULL,
+                 updated_at = excluded.updated_at
+             RETURNING id",
+            params![
+                id.as_str(),
+                source_id.as_str(),
+                stable_key,
+                url,
+                title,
+                ts,
+                parent_id.as_str()
+            ],
+            |row| row.get(0),
+        )?;
+        Ok(ItemId(saved))
+    }
+
     pub fn get(conn: &Connection, id: &ItemId) -> Result<Option<MediaItem>> {
         let found = conn
             .query_row(
@@ -403,11 +445,11 @@ impl MediaItemRepo {
     pub fn list(conn: &Connection, source_id: Option<&SourceId>) -> Result<Vec<MediaItem>> {
         let (sql, args): (String, Vec<String>) = match source_id {
             Some(id) => (
-                format!("SELECT {ITEM_COLUMNS} FROM media_item WHERE source_id = ?1 ORDER BY id"),
+                format!("SELECT {ITEM_COLUMNS} FROM media_item WHERE source_id = ?1 AND parent_id IS NULL ORDER BY id"),
                 vec![id.0.clone()],
             ),
             None => (
-                format!("SELECT {ITEM_COLUMNS} FROM media_item ORDER BY id"),
+                format!("SELECT {ITEM_COLUMNS} FROM media_item WHERE parent_id IS NULL ORDER BY id"),
                 Vec::new(),
             ),
         };
@@ -611,18 +653,86 @@ impl MediaItemRepo {
     }
 
     pub fn count(conn: &Connection) -> Result<u64> {
-        let n: i64 = conn.query_row("SELECT count(*) FROM media_item", params![], |row| row.get(0))?;
+        let n: i64 = conn.query_row(
+            "SELECT count(*) FROM media_item WHERE parent_id IS NULL",
+            params![],
+            |row| row.get(0),
+        )?;
         Ok(n as u64)
     }
 
     /// 某源下的条目数（「库管理」列源时展示，也让用户判断清除的影响面）。
     pub fn count_by_source(conn: &Connection, source_id: &SourceId) -> Result<u64> {
         let n: i64 = conn.query_row(
-            "SELECT count(*) FROM media_item WHERE source_id = ?1",
+            "SELECT count(*) FROM media_item WHERE source_id = ?1 AND parent_id IS NULL",
             params![source_id.as_str()],
             |row| row.get(0),
         )?;
         Ok(n as u64)
+    }
+
+    /// 某源最近更新的条目（id, 标题），供库管理列出。刷新源只追加/合并，不改这条查询的语义。
+    pub fn recent_titles(
+        conn: &Connection,
+        source_id: &SourceId,
+        limit: u32,
+    ) -> Result<Vec<(String, String)>> {
+        let mut stmt = conn.prepare(
+            "SELECT id, title FROM media_item
+             WHERE source_id = ?1 AND parent_id IS NULL
+             ORDER BY updated_at DESC
+             LIMIT ?2",
+        )?;
+        let rows = stmt.query_map(params![source_id.as_str(), limit], |row| {
+            Ok((row.get(0)?, row.get(1)?))
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    /// 某源里「带 / 不带」指定标签取值的最近条目。
+    ///
+    /// 维度与取值都是参数：库管理用它区分「已下载」和「仍在线」，仓储本身不写死取值。
+    pub fn recent_titles_by_tag(
+        conn: &Connection,
+        source_id: &SourceId,
+        dimension_id: &str,
+        tag_name: &str,
+        present: bool,
+        limit: u32,
+    ) -> Result<Vec<(String, String)>> {
+        let sql = if present {
+            "SELECT m.id, m.title FROM media_item m
+             WHERE m.source_id = ?1 AND m.parent_id IS NULL AND EXISTS (
+               SELECT 1 FROM item_tag it
+               JOIN tag t ON t.id = it.tag_id
+               WHERE it.item_id = m.id AND t.dimension_id = ?2 AND t.name = ?3
+             )
+             ORDER BY m.updated_at DESC
+             LIMIT ?4"
+        } else {
+            "SELECT m.id, m.title FROM media_item m
+             WHERE m.source_id = ?1 AND m.parent_id IS NULL AND NOT EXISTS (
+               SELECT 1 FROM item_tag it
+               JOIN tag t ON t.id = it.tag_id
+               WHERE it.item_id = m.id AND t.dimension_id = ?2 AND t.name = ?3
+             )
+             ORDER BY m.updated_at DESC
+             LIMIT ?4"
+        };
+        let mut stmt = conn.prepare(sql)?;
+        let rows = stmt.query_map(
+            params![source_id.as_str(), dimension_id, tag_name, limit],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
     }
 
     /// 批量移除条目，返回实际删除的条数。
@@ -1403,6 +1513,43 @@ mod tests {
         let stored = MediaItemRepo::get(db.conn(), &first).unwrap().unwrap();
         assert_eq!(stored.title, "第一部", "重复扫描不得覆盖既有标题");
         assert_eq!(stored.rel_path.as_deref(), Some("a/c.mp4"), "路径应跟随文件更新");
+    }
+
+    /// 刷新在线源会再次 UPSERT 同一稳定键。进度和「已下载」标签必须留在原条目上。
+    #[test]
+    fn rescan_keeps_progress_and_named_tag() {
+        use cinema_domain::ports::tag_dimension::TagDimensionDef;
+        use cinema_domain::tagging::{DIM_DOWNLOAD, DOWNLOAD_DONE};
+
+        use crate::tag_repo::{DimensionRepo, ItemTagRepo, TagOrigin, TagRepo};
+
+        let db = db();
+        MediaSourceRepo::upsert(db.conn(), &sample_source()).expect("写入源");
+        DimensionRepo::seed(db.conn(), &TagDimensionDef::builtin_defaults()).expect("播种维度");
+        let id = MediaItemRepo::upsert(db.conn(), &sample_item("src-1|https://ex/a", "第一部"))
+            .expect("首次入库");
+        PlaybackRepo::put(
+            db.conn(),
+            &id,
+            Progress {
+                position_ms: 12_000,
+                duration_ms: Some(90_000),
+            },
+        )
+        .expect("写入进度");
+        let tag_id = TagRepo::ensure(db.conn(), DIM_DOWNLOAD, DOWNLOAD_DONE, &[]).expect("建标签");
+        ItemTagRepo::set(db.conn(), &id, &tag_id, TagOrigin::Derived, false).expect("标已下载");
+
+        let again = MediaItemRepo::upsert(db.conn(), &sample_item("src-1|https://ex/a", "刷新后的标题"))
+            .expect("刷新合并");
+        assert_eq!(again, id, "刷新必须复用原条目");
+        let progress = PlaybackRepo::get(db.conn(), &id).expect("读进度").expect("进度还在");
+        assert_eq!(progress.position_ms, 12_000);
+        let tagged = ItemTagRepo::item_ids_named(db.conn(), DIM_DOWNLOAD, DOWNLOAD_DONE).expect("读标签");
+        assert_eq!(tagged, vec![id.as_str().to_string()]);
+        let counts =
+            ItemTagRepo::counts_named_by_source(db.conn(), DIM_DOWNLOAD, DOWNLOAD_DONE).expect("计数");
+        assert_eq!(counts, vec![("src-1".to_string(), 1)]);
     }
 
     #[test]
