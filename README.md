@@ -78,7 +78,7 @@ powershell -ExecutionPolicy Bypass -File scripts/dev-sandbox.ps1 -Run
 - [x] **Step 2 (v0.3.0)**：后端 Command 模块化拆解 + 前端现代化（Vue 3 + TypeScript + Vite + `@tanstack/vue-virtual` 虚拟滚动海报墙）
 - [x] **Step 3 (v0.4.0)**：真·端侧 GPU 实时双语 AI 字幕（Whisper.cpp Vulkan/CUDA 热驻服务 / SenseVoice + 模型管理器 + `.srt/.ass` 双语导出）+ AI 自然语言搜片 + 翻译与同义标签归一 + 代理多引擎联网搜索
 - [x] **Step 4 (v0.5.0)**：内置 GLSL 画质预设（Anime4K / CAS / HDR / 暗部提亮）+ 实时 EQ/旋转/A-B循环/高清截图、进度条 WebP 雪碧图预览、时间点书签（v11）、F10 手柄原生适配与 Cinema Doctor 体检面板
-- [ ] **Step 5 (v0.8.0)**：WebDAV / SMB 云盘与 NAS、`.nfo` 双向兼容、qBittorrent/油猴联动、内置登录窗取 Cookie、在线站点插件引擎 + 本地流式代理
+- [x] **Step 5 (v0.8.0)**：WebDAV/NAS 云盘源、Kodi/Emby 标准 `.nfo` 双向互通、去重与 Dry-Run 安全重命名工作台、qBittorrent/Aria2 下载闭环与油猴脚本、Bangumi/TMDB 多源刮削 + 内置登录窗、声明式站点插件引擎 + 本地 Range 流式代理 + 追更订阅（v12）
 - [ ] **Step 6 (v1.0.0)**：`sqlite-vec` + CLIP 以图搜帧、AI 高能进度条、`cinema-server`（NAS / 手机 PWA 串流与大屏遥控器）
 
 ---

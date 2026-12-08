@@ -4,6 +4,7 @@
 
 mod commands;
 mod host_window;
+mod local_proxy;
 mod player;
 mod privacy;
 mod protocol;
@@ -31,6 +32,7 @@ pub(crate) use state::AppState;
 
 use commands::ai::*;
 use commands::cinema_pro::*;
+use commands::ecosystem::*;
 use commands::library::*;
 use commands::multi::*;
 use commands::online::*;
@@ -193,6 +195,8 @@ fn main() {
             } else {
                 println!("[老板键] 已注册全局快捷键：{boss_shortcut}");
             }
+            // 启动 127.0.0.1 本地流式代理与油猴脚本 RPC 服务
+            let _ = local_proxy::start_local_proxy(app.handle().clone());
 
             // 【启动自愈】上次退出时仍在 `running` 的刮削已不可能完成，复位为 `pending`，
             // 否则这些条目永远不会再被「补齐元数据」选中。
@@ -395,6 +399,30 @@ fn main() {
             get_timeline_sprite,
             cinema_doctor_report,
             cinema_doctor_clear_thumbs,
+            add_webdav_source,
+            nfo_import_local,
+            nfo_export_local,
+            library_find_duplicates,
+            library_rename_preview,
+            library_rename_apply,
+            library_rename_rollback,
+            downloader_settings,
+            save_downloader_settings,
+            downloader_push,
+            downloader_tasks,
+            userscript_info,
+            save_tmdb_api_key,
+            universal_scrape_search,
+            open_site_login_window,
+            plugin_list,
+            plugin_template,
+            plugin_save,
+            plugin_delete,
+            plugin_discover,
+            plugin_resolve_proxy_stream,
+            subscription_list,
+            subscription_add,
+            subscription_delete,
             privacy_status,
             privacy_set_pin,
             privacy_verify_pin,

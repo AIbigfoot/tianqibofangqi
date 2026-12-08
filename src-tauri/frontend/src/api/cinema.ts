@@ -335,3 +335,156 @@ export const proApi = {
   doctorReport: () => tauriInvoke<CinemaDoctorReportView>('cinema_doctor_report'),
   doctorClearThumbs: () => tauriInvoke<number>('cinema_doctor_clear_thumbs'),
 };
+
+
+// ---- Step 5：生态扩展（WebDAV / NFO / 资产治理 / 下载器 / 多源刮削 / 插件与订阅） ----
+
+export interface WebDavImportReportView {
+  sourceId: string;
+  sourceName: string;
+  discovered: number;
+  stored: number;
+}
+
+export interface NfoSyncReportView {
+  scanned: number;
+  updated: number;
+  postersImported: number;
+}
+
+export interface DuplicateEntryView {
+  id: string;
+  title: string;
+  code: string | null;
+  durationMs: number | null;
+  sizeBytes: number | null;
+  location: string;
+}
+
+export interface DuplicateGroupView {
+  key: string;
+  reason: string;
+  items: DuplicateEntryView[];
+}
+
+export interface RenameOpView {
+  itemId: string;
+  fromPath: string;
+  toPath: string;
+  newRelPath: string;
+  conflict: string | null;
+}
+
+export interface DownloaderSettingsView {
+  kind: string;
+  endpoint: string;
+  username: string;
+  hasSecret: boolean;
+  savePath: string;
+}
+
+export interface RemoteTaskView {
+  id: string;
+  name: string;
+  progressPct: number;
+  state: string;
+  speedBps: number;
+}
+
+export interface UserscriptInfoView {
+  port: number;
+  token: string;
+  script: string;
+}
+
+export interface UniversalCandidateView {
+  provider: string;
+  externalId: string;
+  title: string;
+  originalTitle: string | null;
+  year: number | null;
+  releaseDate: string | null;
+  rating: number | null;
+  overview: string;
+  posterUrl: string | null;
+  tags: string[];
+}
+
+export interface SourcePluginView {
+  id: string;
+  name: string;
+  version: string;
+  baseUrl: string;
+  hasRankings: boolean;
+  hasSearch: boolean;
+}
+
+export interface PluginFeedItemView {
+  pluginId: string;
+  title: string;
+  detailUrl: string;
+  coverUrl: string | null;
+}
+
+export interface SubscriptionView {
+  id: string;
+  kind: string;
+  name: string;
+  query: string;
+  pluginId: string | null;
+  lastCheckedAt: number | null;
+  lastCount: number;
+}
+
+export const ecoApi = {
+  addWebDavSource: (name: string, url: string, username: string, password: string) =>
+    tauriInvoke<WebDavImportReportView>('add_webdav_source', { name, url, username, password }),
+
+  nfoImportLocal: (sourceId: string | null = null) =>
+    tauriInvoke<NfoSyncReportView>('nfo_import_local', { sourceId }),
+  nfoExportLocal: (sourceId: string | null = null) =>
+    tauriInvoke<NfoSyncReportView>('nfo_export_local', { sourceId }),
+
+  findDuplicates: () => tauriInvoke<DuplicateGroupView[]>('library_find_duplicates'),
+  renamePreview: (sourceId: string, template: string) =>
+    tauriInvoke<RenameOpView[]>('library_rename_preview', { sourceId, template }),
+  renameApply: (ops: RenameOpView[]) => tauriInvoke<number>('library_rename_apply', { ops }),
+  renameRollback: () => tauriInvoke<number>('library_rename_rollback'),
+
+  downloaderSettings: () => tauriInvoke<DownloaderSettingsView>('downloader_settings'),
+  saveDownloaderSettings: (
+    kind: string,
+    endpoint: string,
+    username: string,
+    secret: string,
+    savePath: string,
+  ) =>
+    tauriInvoke<DownloaderSettingsView>('save_downloader_settings', {
+      kind,
+      endpoint,
+      username,
+      secret,
+      savePath,
+    }),
+  downloaderPush: (uri: string, category: string | null = null) =>
+    tauriInvoke<string>('downloader_push', { uri, category }),
+  downloaderTasks: () => tauriInvoke<RemoteTaskView[]>('downloader_tasks'),
+  userscriptInfo: () => tauriInvoke<UserscriptInfoView>('userscript_info'),
+
+  saveTmdbKey: (apiKey: string) => tauriInvoke<boolean>('save_tmdb_api_key', { apiKey }),
+  universalSearch: (provider: 'bangumi' | 'tmdb', query: string) =>
+    tauriInvoke<UniversalCandidateView[]>('universal_scrape_search', { provider, query }),
+  openSiteLogin: (url: string) => tauriInvoke<void>('open_site_login_window', { url }),
+
+  pluginList: () => tauriInvoke<SourcePluginView[]>('plugin_list'),
+  pluginTemplate: () => tauriInvoke<string>('plugin_template'),
+  pluginSave: (rawJson: string) => tauriInvoke<SourcePluginView>('plugin_save', { rawJson }),
+  pluginDelete: (pluginId: string) => tauriInvoke<void>('plugin_delete', { pluginId }),
+  pluginDiscover: (pluginId: string, query: string | null = null) =>
+    tauriInvoke<PluginFeedItemView[]>('plugin_discover', { pluginId, query }),
+
+  subscriptionList: () => tauriInvoke<SubscriptionView[]>('subscription_list'),
+  subscriptionAdd: (kind: string, name: string, query: string, pluginId: string | null = null) =>
+    tauriInvoke<SubscriptionView>('subscription_add', { kind, name, query, pluginId }),
+  subscriptionDelete: (id: string) => tauriInvoke<number>('subscription_delete', { id }),
+};

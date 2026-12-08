@@ -5,18 +5,23 @@
 //! 增加类型并注册，不必改动 L2。
 
 pub mod asr_models;
+pub mod downloader;
 pub mod enrichment;
 pub mod javdb;
 pub mod llm;
 pub mod media_source;
 pub mod metadata;
 pub mod mpv;
+pub mod nfo;
 pub mod online_site;
 pub mod player;
 pub mod shaders;
+pub mod source_plugin;
 pub mod subtitle;
 pub mod subtitle_proto;
 pub mod tag_dimension;
 pub mod thumbs;
+pub mod universal_scraper;
+pub mod webdav;
 pub mod websearch;
 pub mod xunlei_subtitle;
