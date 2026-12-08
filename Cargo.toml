@@ -5,6 +5,7 @@ members = [
     "crates/adapters",
     "crates/app",
     "crates/infra",
+    "crates/server",
 ]
 
 # src-tauri 是独立包（自带 [workspace]），不并入此 workspace，避免 `cargo test` 连带构建桌面端依赖。
@@ -17,3 +18,4 @@ cinema-domain = { path = "crates/domain" }
 cinema-adapters = { path = "crates/adapters" }
 cinema-app = { path = "crates/app" }
 cinema-infra = { path = "crates/infra" }
+cinema-server = { path = "crates/server" }

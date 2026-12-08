@@ -3,10 +3,15 @@ import { onBeforeUnmount, onMounted, ref, watch } from 'vue';
 import {
   aiApi,
   tauriListen,
+  v1Api,
+  type AppUpdateView,
   type AsrDownloadProgressView,
   type AsrModelsStatusView,
   type ItemView,
+  type LanServerStatusView,
+  type MultimodalStatusView,
   type NaturalSearchResultView,
+  type SimilarItemView,
   type TagMergeSuggestionView,
   type WebSearchSettingsView,
 } from '@/api/cinema';
@@ -21,8 +26,23 @@ const emit = defineEmits<{
   toast: [message: string];
 }>();
 
-type TabId = 'asr' | 'search' | 'tools';
+type TabId = 'asr' | 'search' | 'multimodal' | 'lan' | 'tools';
 const activeTab = ref<TabId>('asr');
+
+// Tab 4: 多模态语义相似 & 以图搜片 (v1.0.0)
+const mmStatus = ref<MultimodalStatusView | null>(null);
+const mmBusy = ref(false);
+const simQuery = ref('');
+const simResults = ref<SimilarItemView[]>([]);
+const simLabel = ref('');
+
+// Tab 5: 一核多端局域网串流 & 客厅无线遥控器 + 版本更新 (v1.0.0)
+const lanStatus = ref<LanServerStatusView | null>(null);
+const lanPort = ref(8765);
+const lanPin = ref('');
+const lanBusy = ref(false);
+const updateInfo = ref<AppUpdateView | null>(null);
+const updateBusy = ref(false);
 
 // Tab 1: GPU 实时字幕与模型管理
 const asrStatus = ref<AsrModelsStatusView | null>(null);
@@ -59,17 +79,133 @@ let unlistenProgress: (() => void) | null = null;
 
 async function refreshAll() {
   try {
-    const [asr, ws] = await Promise.all([
+    const [asr, ws, mm, lan] = await Promise.all([
       aiApi.asrModelsStatus(),
       aiApi.websearchSettings(),
+      v1Api.multimodalStatus().catch(() => null),
+      v1Api.lanServerStatus().catch(() => null),
     ]);
     asrStatus.value = asr;
     serverUrl.value = asr.asrServerUrl || '';
     webCfg.value = ws;
     webEngine.value = ws.engine || 'auto';
     webEndpoint.value = ws.endpoint || '';
+    if (mm) mmStatus.value = mm;
+    if (lan) {
+      lanStatus.value = lan;
+      lanPort.value = lan.port || 8765;
+      lanPin.value = lan.pin || '';
+    }
   } catch (err) {
     emit('toast', String(err));
+  }
+}
+
+async function buildSemantic() {
+  mmBusy.value = true;
+  try {
+    const rep = await v1Api.buildSemanticIndex();
+    emit('toast', `语义向量建库完成：${rep.indexed}/${rep.total} 部（耗时 ${rep.elapsedMs}ms）`);
+    mmStatus.value = await v1Api.multimodalStatus();
+  } catch (err) {
+    emit('toast', String(err));
+  } finally {
+    mmBusy.value = false;
+  }
+}
+
+async function buildVisual() {
+  mmBusy.value = true;
+  try {
+    const rep = await v1Api.buildVisualIndex(1200);
+    emit('toast', `视觉指纹增量建库完成：新增 ${rep.indexed} 部（耗时 ${rep.elapsedMs}ms）`);
+    mmStatus.value = await v1Api.multimodalStatus();
+  } catch (err) {
+    emit('toast', String(err));
+  } finally {
+    mmBusy.value = false;
+  }
+}
+
+async function runSemanticSimilar() {
+  const q = simQuery.value.trim();
+  if (!q) return;
+  mmBusy.value = true;
+  try {
+    const hits = await v1Api.findSimilarItems(null, q, 24);
+    simResults.value = hits;
+    simLabel.value = `语义相似「${q}」`;
+    mmStatus.value = await v1Api.multimodalStatus();
+  } catch (err) {
+    emit('toast', String(err));
+  } finally {
+    mmBusy.value = false;
+  }
+}
+
+async function runImageSearch() {
+  mmBusy.value = true;
+  try {
+    const hits = await v1Api.pickAndSearchImage(24);
+    if (hits.length) {
+      simResults.value = hits;
+      simLabel.value = '以图搜片视觉匹配';
+      mmStatus.value = await v1Api.multimodalStatus();
+    }
+  } catch (err) {
+    emit('toast', String(err));
+  } finally {
+    mmBusy.value = false;
+  }
+}
+
+function pushSimilarToWall() {
+  if (!simResults.value.length) return;
+  emit(
+    'applySearchResults',
+    simResults.value.map((r) => r.item),
+    simResults.value.length,
+    simLabel.value || '多模态检索',
+  );
+  emit('close');
+}
+
+async function toggleLanServer() {
+  lanBusy.value = true;
+  try {
+    if (lanStatus.value?.running) {
+      lanStatus.value = await v1Api.lanServerStop();
+      emit('toast', '局域网移动串流与遥控服务已停止');
+    } else {
+      lanStatus.value = await v1Api.lanServerStart(Number(lanPort.value) || 8765, lanPin.value.trim());
+      emit('toast', `局域网服务已启动：${lanStatus.value.lanUrl}`);
+    }
+  } catch (err) {
+    emit('toast', String(err));
+  } finally {
+    lanBusy.value = false;
+  }
+}
+
+async function copyLanUrl() {
+  if (!lanStatus.value?.lanUrl) return;
+  try {
+    await navigator.clipboard.writeText(lanStatus.value.lanUrl);
+    emit('toast', '已复制手机访问地址');
+  } catch {
+    emit('toast', lanStatus.value.lanUrl);
+  }
+}
+
+async function runCheckUpdate() {
+  updateBusy.value = true;
+  try {
+    updateInfo.value = await v1Api.checkAppUpdate();
+    emit('toast', updateInfo.value.message);
+  } catch (err) {
+    emit('toast', String(err));
+  } finally {
+    updateBusy.value = false;
   }
 }
 
@@ -226,7 +362,23 @@ onBeforeUnmount(() => {
             type="button"
             @click="activeTab = 'search'"
           >
-            AI 自然语言搜片
+            自然语言搜片
+          </button>
+          <button
+            class="ai-tab"
+            :class="{ on: activeTab === 'multimodal' }"
+            type="button"
+            @click="activeTab = 'multimodal'"
+          >
+            🔍 相似 / 以图搜片
+          </button>
+          <button
+            class="ai-tab"
+            :class="{ on: activeTab === 'lan' }"
+            type="button"
+            @click="activeTab = 'lan'"
+          >
+            📡 多端串流 / 遥控
           </button>
           <button
             class="ai-tab"
@@ -234,7 +386,7 @@ onBeforeUnmount(() => {
             type="button"
             @click="activeTab = 'tools'"
           >
-            标签归一与联网检索
+            标签归一与联网
           </button>
         </div>
 
@@ -359,7 +511,7 @@ onBeforeUnmount(() => {
         </div>
 
         <!-- Tab 3: 标签归一 & 代理多引擎联网搜索 -->
-        <div v-else class="ai-body">
+        <div v-else-if="activeTab === 'tools'" class="ai-body">
           <div class="ai-sub-box">
             <div class="ai-row-title" style="justify-content: space-between; display: flex; align-items: center">
               <span>同义标签自动体检与归并</span>
@@ -425,6 +577,129 @@ onBeforeUnmount(() => {
                 style="flex: 1; margin: 0"
               />
               <button class="btn primary" type="button" @click="saveWebSearch">保存检索引擎</button>
+            </div>
+          </div>
+        </div>
+
+        <!-- Tab 4: 多模态语义相似 & 以图搜片 (v1.0.0) -->
+        <div v-else-if="activeTab === 'multimodal'" class="ai-body">
+          <div v-if="mmStatus" class="ai-status-strip">
+            <span class="ai-pill" :class="{ ok: mmStatus.textIndexed > 0 }">
+              语义向量：{{ mmStatus.textIndexed }} / {{ mmStatus.totalItems }}
+            </span>
+            <span class="ai-pill" :class="{ ok: mmStatus.visualIndexed > 0 }">
+              视觉指纹：{{ mmStatus.visualIndexed }} / {{ mmStatus.totalItems }}
+            </span>
+            <span class="ai-pill" :class="{ ok: mmStatus.energyCurves > 0 }">
+              高能曲线缓存：{{ mmStatus.energyCurves }}
+            </span>
+          </div>
+
+          <div class="ai-sub-box">
+            <div style="display: flex; gap: 8px; flex-wrap: wrap; margin-bottom: 10px">
+              <button class="btn primary" type="button" :disabled="mmBusy" @click="buildSemantic">
+                {{ mmBusy ? '处理中...' : '⚡ 一键构建全库语义索引' }}
+              </button>
+              <button class="btn" type="button" :disabled="mmBusy" @click="buildVisual">
+                🖼️ 增量构建视觉指纹库
+              </button>
+              <button class="btn primary" type="button" :disabled="mmBusy" @click="runImageSearch">
+                📷 选择截图「以图搜片」
+              </button>
+            </div>
+            <div class="storage-actions" style="align-items: center">
+              <input
+                v-model="simQuery"
+                class="dir-input"
+                type="text"
+                placeholder="输入风格/题材/演员/番号前缀，例如：太空科幻 诺兰 或 SSIS"
+                style="flex: 1; margin: 0"
+                @keyup.enter="runSemanticSimilar"
+              />
+              <button class="btn primary" type="button" :disabled="mmBusy" @click="runSemanticSimilar">
+                语义相似检索
+              </button>
+            </div>
+          </div>
+
+          <div v-if="simResults.length" class="ai-result-card">
+            <div style="display: flex; align-items: center; justify-content: space-between; margin-bottom: 8px">
+              <strong>{{ simLabel }}（命中 {{ simResults.length }} 部）</strong>
+              <button class="btn primary" type="button" @click="pushSimilarToWall">
+                应用到海报墙
+              </button>
+            </div>
+            <div class="ai-list" style="max-height: 220px; overflow-y: auto">
+              <div v-for="hit in simResults.slice(0, 12)" :key="hit.item.id" class="ai-row">
+                <div class="ai-row-info">
+                  <div class="ai-row-title">{{ hit.item.title }}</div>
+                </div>
+                <span class="ai-badge ok">相似度 {{ Math.round(hit.score * 100) }}%</span>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <!-- Tab 5: 一核多端局域网服务 & 客厅无线遥控器 + v1.0.0 更新检查 -->
+        <div v-else-if="activeTab === 'lan'" class="ai-body">
+          <div class="ai-sub-box">
+            <div style="display: flex; align-items: center; justify-content: space-between; margin-bottom: 10px">
+              <div>
+                <strong>📡 局域网移动影院 PWA & 客厅无线遥控器</strong>
+                <p class="muted" style="margin: 3px 0 0; font-size: 12px">
+                  手机/iPad 浏览器直连即可原画串流（HTTP Range 206）或化身客厅遥控器控制电脑 F10 影院模式。
+                </p>
+              </div>
+              <span class="ai-pill" :class="{ ok: !!lanStatus?.running }">
+                {{ lanStatus?.running ? '● 运行中' : '○ 未启动' }}
+              </span>
+            </div>
+            <div class="storage-actions" style="align-items: center; margin-bottom: 10px">
+              <input
+                v-model.number="lanPort"
+                class="dir-input"
+                type="number"
+                min="1024"
+                max="65535"
+                placeholder="端口 8765"
+                style="width: 120px; margin: 0"
+              />
+              <input
+                v-model="lanPin"
+                class="dir-input"
+                type="text"
+                maxlength="12"
+                placeholder="可选配对 PIN（如 2026，留空直连）"
+                style="flex: 1; margin: 0"
+              />
+              <button class="btn primary" type="button" :disabled="lanBusy" @click="toggleLanServer">
+                {{ lanStatus?.running ? '停止局域网服务' : '一键启动局域网服务' }}
+              </button>
+            </div>
+            <div v-if="lanStatus?.running" class="ai-result-card">
+              <div style="display: flex; align-items: center; justify-content: space-between; gap: 10px">
+                <div>
+                  <div style="font-size: 12px; color: #cbd5e1">同一 Wi-Fi 下手机/平板浏览器打开：</div>
+                  <div style="font-size: 16px; font-weight: 700; color: #93c5fd; margin-top: 2px">
+                    {{ lanStatus.lanUrl }}
+                  </div>
+                </div>
+                <button class="btn primary" type="button" @click="copyLanUrl">复制地址</button>
+              </div>
+            </div>
+          </div>
+
+          <div class="ai-sub-box">
+            <div style="display: flex; align-items: center; justify-content: space-between">
+              <div>
+                <strong>🚀 AI Cinema v1.0.0 · 跨平台核心与更新检查</strong>
+                <p class="muted" style="margin: 3px 0 0; font-size: 12px">
+                  {{ updateInfo ? `${updateInfo.message} · ${updateInfo.platform.os}/${updateInfo.platform.arch} · ${updateInfo.platform.hwdecRecommended}` : '支持 Windows 桌面端 + Docker / NAS 无头服务端（cinema-server）' }}
+                </p>
+              </div>
+              <button class="btn" type="button" :disabled="updateBusy" @click="runCheckUpdate">
+                {{ updateBusy ? '检查中...' : '检查版本更新' }}
+              </button>
             </div>
           </div>
         </div>

@@ -5,7 +5,9 @@ import {
   proApi,
   tauriEmit,
   tauriListen,
+  v1Api,
   type BookmarkView,
+  type EnergyCurveView,
   type SpriteMetaView,
 } from '@/api/cinema';
 
@@ -43,6 +45,29 @@ const state = reactive<BarState>({
 
 const spriteMeta = ref<SpriteMetaView | null>(null);
 const lastSpriteItem = ref<string | null>(null);
+const energyCurve = ref<EnergyCurveView | null>(null);
+
+const energyPathD = computed(() => {
+  const c = energyCurve.value;
+  if (!c || c.itemId !== state.itemId || !c.buckets.length) return '';
+  const n = c.buckets.length;
+  const pts: string[] = ['M 0 18'];
+  for (let i = 0; i < n; i++) {
+    const x = ((i / Math.max(1, n - 1)) * 100).toFixed(2);
+    const v = Math.max(0.05, Math.min(1, c.buckets[i] ?? 0.1));
+    const y = (18 - v * 16).toFixed(2);
+    pts.push(`L ${x} ${y}`);
+  }
+  pts.push('L 100 18 Z');
+  return pts.join(' ');
+});
+
+const peakPct = computed(() => {
+  const c = energyCurve.value;
+  const dur = state.durationMs || c?.durationMs || 0;
+  if (!c || c.itemId !== state.itemId || !dur) return null;
+  return Math.min(98, Math.max(2, (c.peakMs / dur) * 100));
+});
 
 const visible = ref(true);
 const dragging = ref(false);
@@ -96,10 +121,17 @@ async function ensureSpriteFor(itemId: string | null) {
   if (!itemId || itemId === lastSpriteItem.value) return;
   lastSpriteItem.value = itemId;
   spriteMeta.value = null;
+  energyCurve.value = null;
   try {
-    const meta = await proApi.getTimelineSprite(itemId);
+    const [meta, curve] = await Promise.all([
+      proApi.getTimelineSprite(itemId).catch(() => null),
+      v1Api.getEnergyCurve(itemId, false).catch(() => null),
+    ]);
     if (meta && meta.itemId === state.itemId) {
       spriteMeta.value = meta;
+    }
+    if (curve && curve.itemId === state.itemId) {
+      energyCurve.value = curve;
     }
   } catch {
     /* ignore */
@@ -190,6 +222,12 @@ onMounted(async () => {
     await tauriListen<SpriteMetaView>('cinema://sprite-ready', (meta) => {
       if (meta && meta.itemId === state.itemId) {
         spriteMeta.value = meta;
+        void v1Api
+          .getEnergyCurve(meta.itemId, true)
+          .then((curve) => {
+            if (curve && curve.itemId === state.itemId) energyCurve.value = curve;
+          })
+          .catch(() => {});
       }
     }),
   );
@@ -221,6 +259,33 @@ onBeforeUnmount(() => {
       @pointerup="onTimelineUp"
       @pointercancel="onTimelineCancel"
     >
+      <!-- AI 高能时间轴曲线（悬浮在进度条上方，峰值支持一键空降） -->
+      <svg
+        v-if="energyPathD"
+        class="timeline-energy-svg"
+        viewBox="0 0 100 18"
+        preserveAspectRatio="none"
+        aria-hidden="true"
+      >
+        <defs>
+          <linearGradient id="cinemaEnergyGrad" x1="0" y1="0" x2="0" y2="1">
+            <stop offset="0%" stop-color="#f59e0b" stop-opacity="0.72" />
+            <stop offset="100%" stop-color="#f59e0b" stop-opacity="0.04" />
+          </linearGradient>
+        </defs>
+        <path :d="energyPathD" fill="url(#cinemaEnergyGrad)" />
+      </svg>
+      <button
+        v-if="peakPct !== null && energyCurve"
+        type="button"
+        class="timeline-peak"
+        :style="{ left: `${peakPct}%` }"
+        :title="`🔥 高能峰值 ${formatTime(energyCurve.peakMs)}（点击一键空降）`"
+        @pointerdown.stop
+        @click.stop="send('seek', energyCurve.peakMs)"
+      >
+        🔥
+      </button>
       <div class="timeline-track">
         <div class="timeline-hover" :style="{ width: `${hoverRatio}%` }" />
         <div class="timeline-fill" :style="{ width: `${progressPct}%` }" />
@@ -427,6 +492,39 @@ body {
 .timeline-bm:hover {
   transform: translateX(-50%) scale(1.3);
   background: #fde047;
+}
+.timeline-energy-svg {
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 9px;
+  width: 100%;
+  height: 16px;
+  pointer-events: none;
+  opacity: 0.48;
+  transition: opacity 0.2s ease;
+}
+.timeline:hover .timeline-energy-svg,
+.timeline.dragging .timeline-energy-svg {
+  opacity: 0.92;
+}
+.timeline-peak {
+  position: absolute;
+  bottom: 10px;
+  transform: translateX(-50%);
+  border: none;
+  background: transparent;
+  padding: 0;
+  font-size: 11px;
+  line-height: 1;
+  cursor: pointer;
+  opacity: 0.72;
+  transition: transform 0.15s ease, opacity 0.15s ease;
+  z-index: 4;
+}
+.timeline-peak:hover {
+  opacity: 1;
+  transform: translateX(-50%) scale(1.3);
 }
 .row {
   display: flex;

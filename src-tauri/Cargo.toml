@@ -27,3 +27,4 @@ cinema-domain = { path = "../crates/domain" }
 cinema-adapters = { path = "../crates/adapters" }
 cinema-app = { path = "../crates/app" }
 cinema-infra = { path = "../crates/infra" }
+cinema-server = { path = "../crates/server" }

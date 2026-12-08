@@ -1,0 +1,18 @@
+services:
+  cinema-server:
+    build: .
+    image: aicinema/cinema-server:1.0.0
+    container_name: ai-cinema-server
+    restart: unless-stopped
+    ports:
+      - "8765:8765"
+    environment:
+      CINEMA_DATA_DIR: /data
+      CINEMA_BIND: 0.0.0.0
+      CINEMA_PORT: "8765"
+      # 可选：取消注释设置局域网访问 PIN
+      # CINEMA_PIN: "2026"
+    volumes:
+      - ./data:/data
+      # 将你的本地/NAS 影视盘按数据库中的路径映射进来（只读挂载更安全）
+      - /path/to/your/media:/media:ro

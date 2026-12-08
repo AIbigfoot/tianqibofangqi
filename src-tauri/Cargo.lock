@@ -353,6 +353,7 @@ version = "0.1.0"
 dependencies = [
  "cinema-domain",
  "encoding_rs",
+ "image",
  "scraper",
  "serde_json",
  "ureq",
@@ -373,6 +374,7 @@ dependencies = [
  "cinema-app",
  "cinema-domain",
  "cinema-infra",
+ "cinema-server",
  "image",
  "keyring",
  "serde",
@@ -395,6 +397,16 @@ version = "0.1.0"
 dependencies = [
  "cinema-domain",
  "rusqlite",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "cinema-server"
+version = "0.1.0"
+dependencies = [
+ "cinema-domain",
+ "cinema-infra",
  "serde",
  "serde_json",
 ]

@@ -89,6 +89,11 @@ pub const MIGRATIONS: &[Migration] = &[
         name: "0012_subscriptions",
         sql: include_str!("../../migrations/0012_subscriptions.sql"),
     },
+    Migration {
+        version: 13,
+        name: "0013_ai_multimodal",
+        sql: include_str!("../../migrations/0013_ai_multimodal.sql"),
+    },
 ];
 
 /// 旧库自愈：`0003_metadata` 曾被改写成最终形态，但已登记 version=3 的库不会重跑，

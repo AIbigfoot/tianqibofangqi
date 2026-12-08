@@ -175,6 +175,8 @@ pub(crate) struct AppState {
     pub(crate) playback_rate: Mutex<f64>,
     /// 隐私护盾运行态（应用锁 + 老板键隐身态）。
     pub(crate) privacy: Arc<privacy::PrivacyRuntime>,
+    /// 内嵌局域网多端串流 & 客厅无线遥控器服务句柄（Step 6 · v1.0.0）。
+    pub(crate) lan_server: Mutex<Option<cinema_server::LanServerHandle>>,
 }
 
 // ---------------------------------------------------------------------------
