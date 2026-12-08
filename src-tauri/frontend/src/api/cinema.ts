@@ -170,3 +170,88 @@ export const cinemaApi = {
   placeFloatPanel: (width: number, height: number) =>
     tauriInvoke<void>('place_float_panel', { width, height }),
 };
+
+
+// ---- Step 3：AI 影院大脑类型与命令 ----
+
+export interface AsrArtifactView {
+  id: string;
+  name: string;
+  kind: 'model' | 'runtime';
+  sizeMb: number;
+  recommended: boolean;
+  description: string;
+  installed: boolean;
+  installedPath: string | null;
+  active: boolean;
+}
+
+export interface AsrModelsStatusView {
+  artifacts: AsrArtifactView[];
+  activeModelPath: string | null;
+  engineReady: boolean;
+  asrServerUrl: string;
+  modelsDir: string;
+  engineDir: string;
+  llmReady: boolean;
+}
+
+export interface AsrDownloadProgressView {
+  id: string;
+  downloadedBytes: number;
+  totalBytes: number | null;
+  percent: number;
+  done: boolean;
+  error: string | null;
+}
+
+export interface NaturalSearchPlanView {
+  text: string;
+  filters: Record<string, string[]>;
+  sort: string;
+  explanation: string;
+  engine: 'llm' | 'local';
+}
+
+export interface NaturalSearchResultView {
+  plan: NaturalSearchPlanView;
+  items: ItemView[];
+  total: number;
+}
+
+export interface TagMergeSuggestionView {
+  dimensionId: string;
+  dimensionLabel: string;
+  canonical: string;
+  aliases: string[];
+}
+
+export interface WebSearchSettingsView {
+  engine: string;
+  endpoint: string;
+  hasKey: boolean;
+  proxyDetected: string | null;
+}
+
+export const aiApi = {
+  asrModelsStatus: () => tauriInvoke<AsrModelsStatusView>('asr_models_status'),
+  asrDownloadArtifact: (artifactId: string) =>
+    tauriInvoke<string>('asr_download_artifact', { artifactId }),
+  asrSelectModel: (modelPath: string | null, serverUrl: string | null) =>
+    tauriInvoke<void>('asr_select_model', { modelPath, serverUrl }),
+  subtitleExportFile: (itemId: string, format: 'srt' | 'ass', destPath: string) =>
+    tauriInvoke<number>('subtitle_export_file', { itemId, format, destPath }),
+  naturalSearch: (prompt: string) =>
+    tauriInvoke<NaturalSearchResultView>('ai_natural_search', { prompt }),
+  translateItem: (itemId: string) =>
+    tauriInvoke<{ itemId: string; title: string; overview: string }>('ai_translate_item', {
+      itemId,
+    }),
+  tagNormalizationPreview: () =>
+    tauriInvoke<TagMergeSuggestionView[]>('ai_tag_normalization_preview'),
+  tagNormalizationApply: (suggestions: TagMergeSuggestionView[]) =>
+    tauriInvoke<number>('ai_tag_normalization_apply', { suggestions }),
+  websearchSettings: () => tauriInvoke<WebSearchSettingsView>('websearch_settings'),
+  saveWebsearchSettings: (engine: string, endpoint: string, apiKey: string) =>
+    tauriInvoke<WebSearchSettingsView>('save_websearch_settings', { engine, endpoint, apiKey }),
+};

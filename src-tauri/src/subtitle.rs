@@ -541,6 +541,9 @@ pub fn subtitle_start(
     // 外层 `slot`：上下文归属仍按「有 slot ＝ 格上下文、无 slot ＝ 主上下文」判定。
     let (_tap_slot, audio) = audio_for(&state, slot)?;
 
+    // 同步当前激活的 Whisper 模型、GPU 引擎目录、LLM 密钥与影片术语表到子进程覆盖项
+    crate::commands::ai::sync_asr_runtime_for_item(&state, Some(&item_id));
+
     // 目标语种取与 L2 一致的口径（缺省简体中文），供译文行判定
     let cfg = session_cfg(origin_lang.as_deref(), target_lang.as_deref(), display);
 

@@ -469,3 +469,620 @@ pub(crate) fn shuffle_in_place<T>(slice: &mut [T], seed: u64) {
     }
 }
 
+
+
+// ---------------------------------------------------------------------------
+// Step 3：AI 影院大脑命令面（GPU ASR 模型管理 / 双语字幕导出 / 自然语言搜片 /
+//         AI 元数据翻译 / 同义标签归一 / 代理多引擎联网检索）
+// ---------------------------------------------------------------------------
+
+pub(crate) const KEY_ASR_MODEL_PATH: &str = "asr.model_path";
+pub(crate) const KEY_ASR_SERVER_URL: &str = "asr.server_url";
+pub(crate) const KEY_WEBSEARCH_ENGINE: &str = "search.engine";
+pub(crate) const KEY_WEBSEARCH_ENDPOINT: &str = "search.endpoint";
+pub(crate) const KEY_WEBSEARCH_API_KEY: &str = "search.api_key";
+
+pub(crate) fn asr_models_dir() -> std::result::Result<PathBuf, String> {
+    Ok(data_dir()?.join("ai_models").join("asr"))
+}
+
+pub(crate) fn asr_engine_dir() -> std::result::Result<PathBuf, String> {
+    Ok(data_dir()?.join("ai_models").join("runtime"))
+}
+
+/// 同步 DB 中的模型路径、LLM 凭据与影片术语表到 `cinema_adapters::subtitle` 运行期覆盖项。
+pub(crate) fn sync_asr_runtime_from_db(db: &Database, glossary: Option<String>) {
+    let models_dir = asr_models_dir().ok();
+    let engine_dir = asr_engine_dir().ok();
+
+    let mut active_model = SettingRepo::get(db.conn(), KEY_ASR_MODEL_PATH)
+        .ok()
+        .flatten()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty() && Path::new(s).exists());
+
+    // 若未显式选定，自动检测模型目录中已安装的任意模型
+    if active_model.is_none() {
+        if let (Some(md), Some(ed)) = (models_dir.as_deref(), engine_dir.as_deref()) {
+            for spec in cinema_adapters::asr_models::ASR_CATALOG {
+                if spec.kind == cinema_adapters::asr_models::ArtifactKind::Model {
+                    if let Some(p) = cinema_adapters::asr_models::installed_path(spec, md, ed) {
+                        active_model = Some(p.to_string_lossy().into_owned());
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    let server_url = SettingRepo::get(db.conn(), KEY_ASR_SERVER_URL)
+        .ok()
+        .flatten()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty());
+
+    let llm = llm_config_from(db);
+    let (llm_base, llm_key, llm_model) = if llm.ready() {
+        (Some(llm.base_url), Some(llm.api_key), Some(llm.model))
+    } else {
+        (None, None, None)
+    };
+
+    cinema_adapters::subtitle::set_local_asr_override(
+        cinema_adapters::subtitle::LocalAsrRuntimeOverride {
+            model_path: active_model,
+            engine_dir: engine_dir.map(|p| p.to_string_lossy().into_owned()),
+            server_url,
+            llm_base,
+            llm_key,
+            llm_model,
+            glossary,
+        },
+    );
+}
+
+/// 在启动实时字幕会话前，同步当前播放影片的片名/演员/系列/类别作为语境翻译词典。
+pub(crate) fn sync_asr_runtime_for_item(state: &AppState, item_id: Option<&ItemId>) {
+    let Ok(db) = state.db.lock() else {
+        return;
+    };
+    let glossary = item_id.and_then(|id| {
+        let item = MediaItemRepo::get(db.conn(), id).ok()??;
+        let tags_map = ItemTagRepo::all(db.conn()).ok().unwrap_or_default();
+        let mut parts = vec![item.title];
+        if let Some(code) = item.external_code.filter(|c| !c.trim().is_empty()) {
+            parts.push(code);
+        }
+        if let Some(item_tags) = tags_map.get(id.as_str()) {
+            for dim in [DIM_ACTOR, DIM_SERIES, DIM_CATEGORY, DIM_MAKER] {
+                if let Some(vals) = item_tags.get(dim) {
+                    for v in vals.iter().take(6) {
+                        parts.push(v.clone());
+                    }
+                }
+            }
+        }
+        Some(parts.join(" / "))
+    });
+    sync_asr_runtime_from_db(&db, glossary);
+}
+
+/// 启动时加载代理多引擎联网检索配置。
+pub(crate) fn init_websearch_from_db(db: &Database) {
+    let engine = SettingRepo::get(db.conn(), KEY_WEBSEARCH_ENGINE)
+        .ok()
+        .flatten()
+        .unwrap_or_else(|| "auto".into());
+    let endpoint = SettingRepo::get(db.conn(), KEY_WEBSEARCH_ENDPOINT)
+        .ok()
+        .flatten()
+        .unwrap_or_default();
+    let api_key = privacy::read_secret(db, KEY_WEBSEARCH_API_KEY);
+    cinema_adapters::websearch::set_websearch_config(cinema_adapters::websearch::WebSearchConfig {
+        engine,
+        endpoint,
+        api_key,
+    });
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct AsrArtifactView {
+    pub(crate) id: String,
+    pub(crate) name: String,
+    pub(crate) kind: String,
+    pub(crate) size_mb: u32,
+    pub(crate) recommended: bool,
+    pub(crate) description: String,
+    pub(crate) installed: bool,
+    pub(crate) installed_path: Option<String>,
+    pub(crate) active: bool,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct AsrModelsStatusView {
+    pub(crate) artifacts: Vec<AsrArtifactView>,
+    pub(crate) active_model_path: Option<String>,
+    pub(crate) engine_ready: bool,
+    pub(crate) asr_server_url: String,
+    pub(crate) models_dir: String,
+    pub(crate) engine_dir: String,
+    pub(crate) llm_ready: bool,
+}
+
+#[derive(Serialize, Clone)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct AsrDownloadProgressView {
+    pub(crate) id: String,
+    pub(crate) downloaded_bytes: u64,
+    pub(crate) total_bytes: Option<u64>,
+    pub(crate) percent: u32,
+    pub(crate) done: bool,
+    pub(crate) error: Option<String>,
+}
+
+#[tauri::command]
+pub(crate) fn asr_models_status(
+    state: State<'_, AppState>,
+) -> std::result::Result<AsrModelsStatusView, String> {
+    let models_dir = asr_models_dir()?;
+    let engine_dir = asr_engine_dir()?;
+    let db = state.db.lock().map_err(|_| "数据库锁不可用".to_string())?;
+    sync_asr_runtime_from_db(&db, None);
+
+    let ov = cinema_adapters::subtitle::local_asr_override();
+    let active_model_path = ov.model_path.clone();
+    let asr_server_url = ov.server_url.unwrap_or_default();
+    let llm_ready = llm_config_from(&db).ready();
+
+    let mut engine_ready = !asr_server_url.is_empty();
+    let mut artifacts = Vec::new();
+    for spec in cinema_adapters::asr_models::ASR_CATALOG {
+        let installed_p =
+            cinema_adapters::asr_models::installed_path(spec, &models_dir, &engine_dir);
+        if spec.kind == cinema_adapters::asr_models::ArtifactKind::Runtime && installed_p.is_some()
+        {
+            engine_ready = true;
+        }
+        let path_str = installed_p.as_ref().map(|p| p.to_string_lossy().into_owned());
+        let active = path_str.is_some() && path_str == active_model_path;
+        artifacts.push(AsrArtifactView {
+            id: spec.id.to_owned(),
+            name: spec.name.to_owned(),
+            kind: match spec.kind {
+                cinema_adapters::asr_models::ArtifactKind::Model => "model".into(),
+                cinema_adapters::asr_models::ArtifactKind::Runtime => "runtime".into(),
+            },
+            size_mb: spec.size_mb,
+            recommended: spec.recommended,
+            description: spec.description.to_owned(),
+            installed: installed_p.is_some(),
+            installed_path: path_str,
+            active,
+        });
+    }
+
+    Ok(AsrModelsStatusView {
+        artifacts,
+        active_model_path,
+        engine_ready,
+        asr_server_url,
+        models_dir: models_dir.to_string_lossy().into_owned(),
+        engine_dir: engine_dir.to_string_lossy().into_owned(),
+        llm_ready,
+    })
+}
+
+#[tauri::command]
+pub(crate) async fn asr_download_artifact(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    artifact_id: String,
+) -> std::result::Result<String, String> {
+    let spec = cinema_adapters::asr_models::find_spec(&artifact_id)
+        .ok_or_else(|| format!("未知的模型或组件 id：{artifact_id}"))?;
+    let models_dir = asr_models_dir()?;
+    let engine_dir = asr_engine_dir()?;
+    let db_arc = Arc::clone(&state.db);
+    let app_emit = app.clone();
+    let id_clone = artifact_id.clone();
+
+    let saved = tauri::async_runtime::spawn_blocking(move || {
+        let res = cinema_adapters::asr_models::download_artifact(
+            spec,
+            &models_dir,
+            &engine_dir,
+            |done, total| {
+                let percent = total
+                    .filter(|&t| t > 0)
+                    .map(|t| ((done.saturating_mul(100)) / t).min(100) as u32)
+                    .unwrap_or(0);
+                let _ = app_emit.emit(
+                    "cinema://asr-download-progress",
+                    AsrDownloadProgressView {
+                        id: id_clone.clone(),
+                        downloaded_bytes: done,
+                        total_bytes: total,
+                        percent,
+                        done: false,
+                        error: None,
+                    },
+                );
+            },
+        );
+        match res {
+            Ok(path) => {
+                let path_str = path.to_string_lossy().into_owned();
+                if spec.kind == cinema_adapters::asr_models::ArtifactKind::Model {
+                    if let Ok(db) = db_arc.lock() {
+                        let _ = SettingRepo::set(db.conn(), KEY_ASR_MODEL_PATH, &path_str);
+                        sync_asr_runtime_from_db(&db, None);
+                    }
+                } else if let Ok(db) = db_arc.lock() {
+                    sync_asr_runtime_from_db(&db, None);
+                }
+                let _ = app_emit.emit(
+                    "cinema://asr-download-progress",
+                    AsrDownloadProgressView {
+                        id: id_clone,
+                        downloaded_bytes: 0,
+                        total_bytes: None,
+                        percent: 100,
+                        done: true,
+                        error: None,
+                    },
+                );
+                Ok(path_str)
+            }
+            Err(err) => {
+                let msg = err.reason().to_owned();
+                let _ = app_emit.emit(
+                    "cinema://asr-download-progress",
+                    AsrDownloadProgressView {
+                        id: id_clone,
+                        downloaded_bytes: 0,
+                        total_bytes: None,
+                        percent: 0,
+                        done: true,
+                        error: Some(msg.clone()),
+                    },
+                );
+                Err(msg)
+            }
+        }
+    })
+    .await
+    .map_err(|e| format!("下载任务异常：{e}"))??;
+
+    Ok(saved)
+}
+
+#[tauri::command]
+pub(crate) fn asr_select_model(
+    state: State<'_, AppState>,
+    model_path: Option<String>,
+    server_url: Option<String>,
+) -> std::result::Result<(), String> {
+    let db = state.db.lock().map_err(|_| "数据库锁不可用".to_string())?;
+    if let Some(path) = model_path {
+        let trimmed = path.trim();
+        if !trimmed.is_empty() && !Path::new(trimmed).exists() {
+            return Err(format!("模型文件不存在：{trimmed}"));
+        }
+        SettingRepo::set(db.conn(), KEY_ASR_MODEL_PATH, trimmed).map_err(|e| e.to_string())?;
+    }
+    if let Some(url) = server_url {
+        SettingRepo::set(db.conn(), KEY_ASR_SERVER_URL, url.trim()).map_err(|e| e.to_string())?;
+    }
+    sync_asr_runtime_from_db(&db, None);
+    Ok(())
+}
+
+/// 将指定条目的字幕轨道导出为标准双语 `.srt` 或 `.ass` 文件。
+#[tauri::command]
+pub(crate) fn subtitle_export_file(
+    state: State<'_, AppState>,
+    item_id: String,
+    format: String,
+    dest_path: String,
+) -> std::result::Result<usize, String> {
+    let id = ItemId::from(item_id.as_str());
+    let (title, tracks) = {
+        let db = state.db.lock().map_err(|_| "数据库锁不可用".to_string())?;
+        let item = MediaItemRepo::get(db.conn(), &id)
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| "条目不存在".to_string())?;
+        let tracks = cinema_infra::subtitle_repo::SubtitleTrackRepo::list_by_item(db.conn(), &id)
+            .map_err(|e| e.to_string())?;
+        (item.title, tracks)
+    };
+    let track = tracks
+        .into_iter()
+        .find(|t| !t.cues.is_empty())
+        .ok_or_else(|| "当前影片没有可导出的已保存字幕轨道".to_string())?;
+    let content = if format.eq_ignore_ascii_case("ass") {
+        cinema_adapters::asr_models::format_ass(&track.cues, &title)
+    } else {
+        cinema_adapters::asr_models::format_srt(&track.cues)
+    };
+    std::fs::write(&dest_path, content.as_bytes())
+        .map_err(|e| format!("写入字幕文件失败：{e}"))?;
+    Ok(track.cues.len())
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct NaturalSearchPlanView {
+    pub(crate) text: String,
+    pub(crate) filters: std::collections::BTreeMap<String, Vec<String>>,
+    pub(crate) sort: String,
+    pub(crate) explanation: String,
+    pub(crate) engine: String,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct NaturalSearchResultView {
+    pub(crate) plan: NaturalSearchPlanView,
+    pub(crate) items: Vec<ItemView>,
+    pub(crate) total: usize,
+}
+
+/// AI 自然语言搜片：解析自然语言意图为结构化检索方案并返回命中影片。
+#[tauri::command]
+pub(crate) async fn ai_natural_search(
+    state: State<'_, AppState>,
+    prompt: String,
+) -> std::result::Result<NaturalSearchResultView, String> {
+    let (llm_cfg, catalog) = {
+        let db = state.db.lock().map_err(|_| "数据库锁不可用".to_string())?;
+        let llm_cfg = llm_config_from(&db);
+        let dims = DimensionRepo::list(db.conn()).map_err(|e| e.to_string())?;
+        let mut catalog = Vec::with_capacity(dims.len());
+        for d in dims {
+            let tags = TagRepo::usage_by_dimension(db.conn(), &d.id)
+                .unwrap_or_default()
+                .into_iter()
+                .take(40)
+                .map(|u| u.name)
+                .collect();
+            catalog.push(cinema_adapters::llm::DimensionCatalogEntry {
+                id: d.id,
+                label: d.label,
+                sample_tags: tags,
+            });
+        }
+        (llm_cfg, catalog)
+    };
+
+    let plan = tauri::async_runtime::spawn_blocking(move || {
+        cinema_adapters::llm::parse_natural_query(&llm_cfg, &prompt, &catalog)
+    })
+    .await
+    .map_err(|e| format!("自然语言解析失败：{e}"))?;
+
+    let hits = SearchService::search(
+        state.store.as_ref(),
+        &SearchQuery {
+            text: plan.text.clone(),
+            filters: plan.filters.clone(),
+            sort: SortMode::from_tag(&plan.sort),
+            source_id: None,
+        },
+    )
+    .map_err(|e| e.reason().to_string())?;
+    let total = hits.len();
+    let items = build_item_views(&state, hits)?;
+
+    Ok(NaturalSearchResultView {
+        plan: NaturalSearchPlanView {
+            text: plan.text,
+            filters: plan.filters,
+            sort: plan.sort,
+            explanation: plan.explanation,
+            engine: plan.engine,
+        },
+        items,
+        total,
+    })
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct TranslateItemView {
+    pub(crate) item_id: String,
+    pub(crate) title: String,
+    pub(crate) overview: String,
+}
+
+/// AI 翻译单部影片的标题与简介（遵守人工锁定字段保护）。
+#[tauri::command]
+pub(crate) async fn ai_translate_item(
+    state: State<'_, AppState>,
+    item_id: String,
+) -> std::result::Result<TranslateItemView, String> {
+    let id = ItemId::from(item_id.as_str());
+    let (llm_cfg, item) = {
+        let db = state.db.lock().map_err(|_| "数据库锁不可用".to_string())?;
+        let cfg = llm_config_from(&db);
+        let item = MediaItemRepo::get(db.conn(), &id)
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| "条目不存在".to_string())?;
+        (cfg, item)
+    };
+
+    let orig_title = item.title.clone();
+    let orig_overview = item.overview.clone().unwrap_or_default();
+    let translated = tauri::async_runtime::spawn_blocking(move || {
+        cinema_adapters::llm::translate_metadata(&llm_cfg, &orig_title, &orig_overview)
+    })
+    .await
+    .map_err(|e| format!("AI 翻译任务失败：{e}"))?
+    .map_err(|e| e.reason().to_owned())?;
+
+    let mut updated = item;
+    let locked = updated.field_locks.as_deref().unwrap_or("");
+    if !locked.contains("title") && !translated.title.is_empty() {
+        if updated.title_origin.is_none() {
+            updated.title_origin = Some(updated.title.clone());
+        }
+        updated.title = translated.title.clone();
+    }
+    if !locked.contains("overview") && !translated.overview.is_empty() {
+        updated.overview = Some(translated.overview.clone());
+    }
+    {
+        let db = state.db.lock().map_err(|_| "数据库锁不可用".to_string())?;
+        MediaItemRepo::save_scraped(db.conn(), &updated).map_err(|e| e.to_string())?;
+        SearchIndexRepo::reindex_item(db.conn(), &id).map_err(|e| e.to_string())?;
+    }
+
+    Ok(TranslateItemView {
+        item_id,
+        title: updated.title,
+        overview: updated.overview.unwrap_or_default(),
+    })
+}
+
+#[derive(Serialize, Deserialize, Clone)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct TagMergeSuggestionView {
+    pub(crate) dimension_id: String,
+    pub(crate) dimension_label: String,
+    pub(crate) canonical: String,
+    pub(crate) aliases: Vec<String>,
+}
+
+/// 扫描全库标签维度，预览可安全归并的同义标签（不改库）。
+#[tauri::command]
+pub(crate) fn ai_tag_normalization_preview(
+    state: State<'_, AppState>,
+) -> std::result::Result<Vec<TagMergeSuggestionView>, String> {
+    let db = state.db.lock().map_err(|_| "数据库锁不可用".to_string())?;
+    let dims = DimensionRepo::list(db.conn()).map_err(|e| e.to_string())?;
+    let mut out = Vec::new();
+    for dim in dims {
+        let names: Vec<String> = TagRepo::usage_by_dimension(db.conn(), &dim.id)
+            .unwrap_or_default()
+            .into_iter()
+            .map(|u| u.name)
+            .collect();
+        for sug in cinema_adapters::llm::suggest_tag_normalizations(&dim.id, &names) {
+            out.push(TagMergeSuggestionView {
+                dimension_id: sug.dimension_id,
+                dimension_label: dim.label.clone(),
+                canonical: sug.canonical,
+                aliases: sug.aliases,
+            });
+        }
+    }
+    Ok(out)
+}
+
+/// 执行同义标签归并：将旧别名下的全部影片统一迁移到标准标签（同时登记别名），并清理冗余别名标签。
+#[tauri::command]
+pub(crate) fn ai_tag_normalization_apply(
+    state: State<'_, AppState>,
+    suggestions: Vec<TagMergeSuggestionView>,
+) -> std::result::Result<usize, String> {
+    let db = state.db.lock().map_err(|_| "数据库锁不可用".to_string())?;
+    let conn = db.conn();
+    let mut merged_items = 0usize;
+    for sug in suggestions {
+        let canonical_id =
+            TagRepo::ensure(conn, &sug.dimension_id, &sug.canonical, &sug.aliases)
+                .map_err(|e| e.to_string())?;
+        let existing_rows =
+            TagRepo::list_by_dimension(conn, &sug.dimension_id).map_err(|e| e.to_string())?;
+        for alias in &sug.aliases {
+            let ids = ItemTagRepo::item_ids_named(conn, &sug.dimension_id, alias)
+                .map_err(|e| e.to_string())?;
+            for raw_id in &ids {
+                let item_id = ItemId::from(raw_id.as_str());
+                ItemTagRepo::set(
+                    conn,
+                    &item_id,
+                    &canonical_id,
+                    cinema_infra::tag_repo::TagOrigin::User,
+                    false,
+                )
+                .map_err(|e| e.to_string())?;
+                SearchIndexRepo::reindex_item(conn, &item_id).map_err(|e| e.to_string())?;
+                merged_items += 1;
+            }
+            if let Some(alias_row) = existing_rows
+                .iter()
+                .find(|r| r.name.eq_ignore_ascii_case(alias) && r.id != canonical_id)
+            {
+                let _ = TagRepo::delete_value(conn, &alias_row.id);
+            }
+        }
+    }
+    Ok(merged_items)
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct WebSearchSettingsView {
+    pub(crate) engine: String,
+    pub(crate) endpoint: String,
+    pub(crate) has_key: bool,
+    pub(crate) proxy_detected: Option<String>,
+}
+
+#[tauri::command]
+pub(crate) fn websearch_settings(
+    state: State<'_, AppState>,
+) -> std::result::Result<WebSearchSettingsView, String> {
+    let db = state.db.lock().map_err(|_| "数据库锁不可用".to_string())?;
+    let engine = SettingRepo::get(db.conn(), KEY_WEBSEARCH_ENGINE)
+        .ok()
+        .flatten()
+        .unwrap_or_else(|| "auto".into());
+    let endpoint = SettingRepo::get(db.conn(), KEY_WEBSEARCH_ENDPOINT)
+        .ok()
+        .flatten()
+        .unwrap_or_default();
+    let key = privacy::read_secret(&db, KEY_WEBSEARCH_API_KEY);
+    Ok(WebSearchSettingsView {
+        engine,
+        endpoint,
+        has_key: !key.is_empty(),
+        proxy_detected: cinema_adapters::websearch::detect_system_proxy(),
+    })
+}
+
+#[tauri::command]
+pub(crate) fn save_websearch_settings(
+    state: State<'_, AppState>,
+    engine: String,
+    endpoint: String,
+    api_key: String,
+) -> std::result::Result<WebSearchSettingsView, String> {
+    let db = state.db.lock().map_err(|_| "数据库锁不可用".to_string())?;
+    let eff_key = if api_key.trim().is_empty() {
+        privacy::read_secret(&db, KEY_WEBSEARCH_API_KEY)
+    } else {
+        let trimmed = api_key.trim().to_owned();
+        privacy::write_secret(&db, KEY_WEBSEARCH_API_KEY, &trimmed)?;
+        trimmed
+    };
+    let effective = cinema_adapters::websearch::set_websearch_config(
+        cinema_adapters::websearch::WebSearchConfig {
+            engine,
+            endpoint,
+            api_key: eff_key,
+        },
+    );
+    SettingRepo::set(db.conn(), KEY_WEBSEARCH_ENGINE, &effective.engine)
+        .map_err(|e| e.to_string())?;
+    SettingRepo::set(db.conn(), KEY_WEBSEARCH_ENDPOINT, &effective.endpoint)
+        .map_err(|e| e.to_string())?;
+    Ok(WebSearchSettingsView {
+        engine: effective.engine,
+        endpoint: effective.endpoint,
+        has_key: !effective.api_key.is_empty(),
+        proxy_detected: cinema_adapters::websearch::detect_system_proxy(),
+    })
+}

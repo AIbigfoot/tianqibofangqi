@@ -40,6 +40,7 @@ interface CinemaVueBridge {
   bumpCoverGen: () => void;
   retryMissingCovers: () => void;
   openPrivacyModal: () => void;
+  openAiHubModal: () => void;
   syncPrivacyLock: () => Promise<void>;
 }
 

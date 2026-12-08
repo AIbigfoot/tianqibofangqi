@@ -96,11 +96,16 @@ fn main() {
             println!("[M2] 数据库 = {}（schema v{version}）", data_dir.display());
 
             // 【隐私迁移】将历史明文保存在 setting 表中的敏感凭据迁入系统凭据管理器（keyring）
-            let migrated_secrets =
-                privacy::migrate_plaintext_secrets(&db, &[KEY_LLM_API_KEY, KEY_JAVDB_COOKIE]);
+            let migrated_secrets = privacy::migrate_plaintext_secrets(
+                &db,
+                &[KEY_LLM_API_KEY, KEY_JAVDB_COOKIE, KEY_WEBSEARCH_API_KEY],
+            );
             if migrated_secrets > 0 {
                 println!("[安全] 已将 {migrated_secrets} 项敏感凭据加密迁移至系统凭据管理器");
             }
+            // 【AI 初始化】同步本地 GPU ASR 模型配置与多引擎代理联网检索配置
+            sync_asr_runtime_from_db(&db, None);
+            init_websearch_from_db(&db);
 
             // 【硬件解码】恢复上次保存的 GPU 硬解策略（默认 auto-safe）
             if let Some(hwdec) = SettingRepo::get(db.conn(), KEY_HWDEC_MODE)
@@ -416,6 +421,16 @@ fn main() {
             llm_settings,
             save_llm_settings,
             recommend_highlights,
+            asr_models_status,
+            asr_download_artifact,
+            asr_select_model,
+            subtitle_export_file,
+            ai_natural_search,
+            ai_translate_item,
+            ai_tag_normalization_preview,
+            ai_tag_normalization_apply,
+            websearch_settings,
+            save_websearch_settings,
             enrich_item,
             scrape_item,
             scrape_missing,
