@@ -8,12 +8,15 @@ const props = defineProps<{
   visible: boolean;
   previewEnabled: boolean;
   sidebarCollapsed: boolean;
+  splashEnabled: boolean;
 }>();
 
 const emit = defineEmits<{
   close: [];
   'update:previewEnabled': [val: boolean];
   'update:sidebarCollapsed': [val: boolean];
+  'update:splashEnabled': [val: boolean];
+  replaySplash: [];
   triggerAction: [action: string];
   toast: [message: string];
 }>();
@@ -87,7 +90,7 @@ watch(
             <span class="sni-text">{{ sec.label }}</span>
           </button>
           <div class="settings-nav-foot">
-            <span class="muted-tiny">AI Cinema v1.0.0</span>
+            <span class="muted-tiny">Nior v1.0.0</span>
           </div>
         </aside>
 
@@ -150,6 +153,26 @@ watch(
                 >
                   <span class="ios-knob" />
                 </button>
+              </div>
+
+              <div class="setting-row">
+                <div>
+                  <div class="sr-title">程序启动视觉动画（光束启幕）</div>
+                  <div class="sr-desc">启动 Nior 时播放 1.1s 零阻塞银幕光束启幕动画</div>
+                </div>
+                <div style="display: flex; align-items: center; gap: 8px">
+                  <button class="btn ghost" type="button" @click="emit('replaySplash')">▶ 预览</button>
+                  <button
+                    type="button"
+                    role="switch"
+                    :aria-checked="splashEnabled"
+                    class="ios-switch"
+                    :class="{ on: splashEnabled }"
+                    @click="emit('update:splashEnabled', !splashEnabled)"
+                  >
+                    <span class="ios-knob" />
+                  </button>
+                </div>
               </div>
 
               <div class="setting-row">

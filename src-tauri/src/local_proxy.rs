@@ -89,7 +89,7 @@ pub fn register_stream(url: String, headers: Vec<(String, String)>) -> Option<St
 pub fn generate_userscript(port: u16, token: &str) -> String {
     format!(
         r#"// ==UserScript==
-// @name         AI Cinema 一键推送助手
+// @name         Nior 一键推送助手
 // @namespace    https://github.com/AIbigfoot/tianqibofangqi
 // @version      0.8.0
 // @description  在任意网页一键将当前视频页 URL 或选中的番号推送到本地 AI 智能家庭影院

@@ -18,6 +18,8 @@ import EcosystemHubModal from '@/components/EcosystemHubModal.vue';
 import SettingsCenterModal from '@/components/SettingsCenterModal.vue';
 import CommandPaletteModal from '@/components/CommandPaletteModal.vue';
 import SlidingSegmented from '@/components/SlidingSegmented.vue';
+import NiorSplashOverlay from '@/components/NiorSplashOverlay.vue';
+import ConsoleStageApp from '@/components/ConsoleStageApp.vue';
 import { startGamepadConsoleLoop } from '@/composables/useGamepadConsole';
 import { toggleQuickTheme, useTheme } from '@/composables/useTheme';
 
@@ -34,6 +36,38 @@ const selectedSet = shallowRef<Set<string>>(new Set());
 const sidebarCollapsed = ref(false);
 const previewEnabled = ref(true);
 const addMenuOpen = ref(false);
+const consoleModeActive = ref(false);
+
+const SPLASH_KEY = 'nior_splash_enabled_v1';
+const splashEnabled = ref(
+  typeof localStorage === 'undefined' ? true : localStorage.getItem(SPLASH_KEY) !== '0',
+);
+const splashVisible = ref(splashEnabled.value);
+
+function updateSplashEnabled(val: boolean) {
+  splashEnabled.value = val;
+  try {
+    localStorage.setItem(SPLASH_KEY, val ? '1' : '0');
+  } catch {
+    /* ignore */
+  }
+}
+
+function replaySplashNow() {
+  settingsModalOpen.value = false;
+  splashVisible.value = false;
+  setTimeout(() => {
+    splashVisible.value = true;
+  }, 20);
+}
+
+function handleConsolePlay(itemId: string, startMs: number, item?: ItemView) {
+  window.__CINEMA_LEGACY_ACTIONS__?.onPlayItemDirect(itemId, startMs, item);
+}
+
+function handleConsoleExit() {
+  window.__CINEMA_LEGACY_ACTIONS__?.onExitConsole();
+}
 
 const privacyModalOpen = ref(false);
 const aiHubModalOpen = ref(false);
@@ -210,8 +244,12 @@ function onGlobalClickCloseMenu(ev: MouseEvent) {
   }
 }
 
-// 同步暴露桥接接口，确保随后的 app.js 初始化 100% 命中 Vue 3 虚拟海报墙
+// 同步暴露桥接接口，确保随后的 app.js 初始化 100% 命中 Vue 3 虚拟海报墙与主机模式 2.0
 window.__CINEMA_VUE__ = {
+  handlesConsole: true,
+  setConsoleMode(active) {
+    consoleModeActive.value = active;
+  },
   setWallItems(items, total) {
     wallItems.value = items;
     wallTotal.value = total;
@@ -506,12 +544,26 @@ onBeforeUnmount(() => {
     :visible="settingsModalOpen"
     :preview-enabled="previewEnabled"
     :sidebar-collapsed="sidebarCollapsed"
+    :splash-enabled="splashEnabled"
     @close="settingsModalOpen = false"
     @update:preview-enabled="syncPreviewToggle"
     @update:sidebar-collapsed="(v) => (sidebarCollapsed = v)"
+    @update:splash-enabled="updateSplashEnabled"
+    @replay-splash="replaySplashNow"
     @trigger-action="handleCommandAction"
     @toast="showLocalToast"
   />
+
+  <!-- Nior 主机模式 2.0（F10 10-Foot 电影巨幕大屏） -->
+  <ConsoleStageApp
+    :visible="consoleModeActive"
+    @play="handleConsolePlay"
+    @exit="handleConsoleExit"
+    @toast="showLocalToast"
+  />
+
+  <!-- Nior 方案 A「光束启幕」程序启动视觉动画 -->
+  <NiorSplashOverlay :visible="splashVisible" @done="splashVisible = false" />
 
   <!-- 全局 Ctrl+K 极简命令面板 -->
   <CommandPaletteModal
