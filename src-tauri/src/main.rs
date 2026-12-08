@@ -469,6 +469,9 @@ struct SearchQueryView {
     /// 排序标记（`title` / `year` / ...），未知取值由 L2 回落到「最近添加」。
     #[serde(default)]
     sort: String,
+    /// 只浏览某一个媒体源。空表示全部来源。
+    #[serde(default)]
+    source_id: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -4039,6 +4042,10 @@ fn search_items(
             text: query.text,
             filters: query.filters.into_iter().collect(),
             sort: SortMode::from_tag(&query.sort),
+            source_id: query
+                .source_id
+                .filter(|id| !id.trim().is_empty())
+                .map(|id| id.trim().to_string()),
         },
     )
     .map_err(|e| e.reason().to_string())?;
@@ -4143,9 +4150,21 @@ fn list_dimensions(state: State<'_, AppState>) -> std::result::Result<Vec<Dimens
 fn list_dimension_tags(
     state: State<'_, AppState>,
     dimension_id: String,
+    source_id: Option<String>,
 ) -> std::result::Result<Vec<TagUsageView>, String> {
-    let usage = SearchService::dimension_tags(state.store.as_ref(), &dimension_id)
-        .map_err(|e| e.reason().to_string())?;
+    let scoped = source_id.as_deref().map(str::trim).filter(|id| !id.is_empty());
+    let usage = if let Some(source_id) = scoped {
+        let db = state.db.lock().map_err(|_| "数据库锁不可用".to_string())?;
+        let mut usage = TagRepo::usage_by_dimension_scoped(db.conn(), &dimension_id, Some(source_id))
+            .map_err(|e| e.to_string())?;
+        if dimension_id == DIM_YEAR {
+            usage.sort_by(|a, b| b.name.cmp(&a.name));
+        }
+        usage
+    } else {
+        SearchService::dimension_tags(state.store.as_ref(), &dimension_id)
+            .map_err(|e| e.reason().to_string())?
+    };
     Ok(usage
         .into_iter()
         .map(|u| TagUsageView {
