@@ -18,6 +18,9 @@ import EcosystemHubModal from '@/components/EcosystemHubModal.vue';
 import SettingsCenterModal from '@/components/SettingsCenterModal.vue';
 import CommandPaletteModal from '@/components/CommandPaletteModal.vue';
 import DownloadHubModal from '@/components/DownloadHubModal.vue';
+import FilmDetailModal from '@/components/FilmDetailModal.vue';
+import ContinueWatchingStrip from '@/components/ContinueWatchingStrip.vue';
+import FolderBrowserView from '@/components/FolderBrowserView.vue';
 import SlidingSegmented from '@/components/SlidingSegmented.vue';
 import NiorLogo from '@/components/NiorLogo.vue';
 import NiorSplashOverlay from '@/components/NiorSplashOverlay.vue';
@@ -77,6 +80,13 @@ const settingsModalOpen = computed(() => activeDockView.value === 'settings');
 const privacyModalOpen = ref(false);
 const doctorModalOpen = ref(false);
 const paletteModalOpen = ref(false);
+const detailModalItem = ref<ItemView | null>(null);
+const viewMode = ref<'wall' | 'folder'>('wall');
+
+const viewModeOptions = [
+  { value: 'wall', label: '海报', title: '极简海报画廊视图' },
+  { value: 'folder', label: '目录', title: '按真实文件夹目录浏览（SenPlayer 风格）' },
+];
 
 const sizeOptions = [
   { value: 'large', label: '大', title: '大海报视图' },
@@ -239,6 +249,7 @@ function switchDockView(action: DockAction) {
   paletteModalOpen.value = false;
   privacyModalOpen.value = false;
   doctorModalOpen.value = false;
+  detailModalItem.value = null;
   const closedLegacy = window.__CINEMA_LEGACY_ACTIONS__?.closeLegacyModals?.() ?? false;
 
   if (action === 'library') {
@@ -355,6 +366,10 @@ function onGlobalKeyDown(ev: KeyboardEvent) {
       paletteModalOpen.value = false;
       return;
     }
+    if (detailModalItem.value) {
+      detailModalItem.value = null;
+      return;
+    }
     if (window.__CINEMA_LEGACY_ACTIONS__?.closeLegacyModals?.()) {
       return;
     }
@@ -392,6 +407,7 @@ function onGlobalClickOutside(ev: MouseEvent) {
 // 同步暴露桥接接口，确保 app.js 100% 命中 Vue 3 虚拟海报墙与主机模式 2.0
 window.__CINEMA_VUE__ = {
   handlesConsole: true,
+  handlesDetail: true,
   setConsoleMode(active) {
     consoleModeActive.value = active;
   },
@@ -399,9 +415,13 @@ window.__CINEMA_VUE__ = {
     playingActive.value = active;
     if (active) {
       activeDockView.value = 'library';
+      detailModalItem.value = null;
       sourcePopoverOpen.value = false;
       addMenuOpen.value = false;
     }
+  },
+  openDetailModal(item) {
+    detailModalItem.value = item;
   },
   setWallItems(items, total) {
     wallItems.value = items;
@@ -449,6 +469,51 @@ function onApplyAiSearch(items: ItemView[], total: number, explanation: string) 
 
 function onEcoLibraryChanged() {
   window.dispatchEvent(new CustomEvent('cinema-refresh'));
+}
+
+function handleDetailJump(itemId: string, title?: string) {
+  const existing = wallItems.value.find((i) => i.id === itemId);
+  if (existing) {
+    detailModalItem.value = existing;
+  } else {
+    detailModalItem.value = {
+      id: itemId,
+      title: title || '正在加载...',
+      durationMs: null,
+      positionMs: 0,
+      resumePercent: null,
+      watched: false,
+      missing: false,
+      hasPoster: true,
+      episodeNote: null,
+      downloadState: null,
+    };
+  }
+}
+
+function handleDetailFilterTag(label: string, value: string) {
+  detailModalItem.value = null;
+  viewMode.value = 'wall';
+  window.__CINEMA_LEGACY_ACTIONS__?.openTagBrowse?.(label, value);
+}
+
+function handleDetailAddMulti(itemId: string) {
+  window.__CINEMA_LEGACY_ACTIONS__?.addItemToMulti?.(itemId);
+}
+
+function handleFolderOpenDetail(entry: {
+  id: string;
+  title: string;
+  durationMs: number | null;
+  positionMs: number;
+  hasPoster: boolean;
+  watched: boolean;
+}) {
+  handleDetailJump(entry.id, entry.title);
+}
+
+function handleContinueResume(item: ItemView) {
+  window.__CINEMA_LEGACY_ACTIONS__?.onPlayItemDirect(item.id, item.positionMs || 0, item);
 }
 
 onMounted(async () => {
@@ -696,6 +761,14 @@ onBeforeUnmount(() => {
     </button>
 
     <SlidingSegmented
+      :model-value="viewMode"
+      :options="viewModeOptions"
+      size="sm"
+      @update:model-value="(v) => (viewMode = v as 'wall' | 'folder')"
+    />
+
+    <SlidingSegmented
+      v-if="viewMode === 'wall'"
       :model-value="wallSize"
       :options="sizeOptions"
       size="sm"
@@ -724,24 +797,54 @@ onBeforeUnmount(() => {
     </button>
   </Teleport>
 
-  <!-- 虚拟滚动 100% 全宽无限海报画廊 -->
+  <!-- 虚拟滚动 100% 全宽无限海报画廊 + 继续观看横排 / SenPlayer 目录直达双轨视图 -->
   <Teleport to="#vue-wall-mount">
-    <VirtualPosterGrid
-      :items="wallItems"
-      :total="wallTotal"
-      :size="wallSize"
+    <template v-if="viewMode === 'wall'">
+      <ContinueWatchingStrip
+        :items="wallItems"
+        :cover-gen="coverGen"
+        @resume="handleContinueResume"
+        @detail="(it) => (detailModalItem = it)"
+        @cleared="onEcoLibraryChanged"
+        @toast="showLocalToast"
+      />
+      <VirtualPosterGrid
+        :items="wallItems"
+        :total="wallTotal"
+        :size="wallSize"
+        :cover-gen="coverGen"
+        :retry-tick="retryTick"
+        :select-mode="selectMode"
+        :selected-set="selectedSet"
+        scroll-container-id="wall"
+        @card-click="handleCardClick"
+        @card-hover-start="handleCardHoverStart"
+        @card-hover-leave="handleCardHoverLeave"
+        @toggle-select="handleToggleSelect"
+        @poster-loaded="handlePosterLoaded"
+      />
+    </template>
+    <FolderBrowserView
+      v-else
       :cover-gen="coverGen"
-      :retry-tick="retryTick"
-      :select-mode="selectMode"
-      :selected-set="selectedSet"
-      scroll-container-id="wall"
-      @card-click="handleCardClick"
-      @card-hover-start="handleCardHoverStart"
-      @card-hover-leave="handleCardHoverLeave"
-      @toggle-select="handleToggleSelect"
-      @poster-loaded="handlePosterLoaded"
+      @play="(id, start) => handleConsolePlay(id, start)"
+      @detail="handleFolderOpenDetail"
+      @toast="showLocalToast"
     />
   </Teleport>
+
+  <!-- Infuse 8 / VidHub 风格电影院级 Vue 3 详情页 -->
+  <FilmDetailModal
+    :item="detailModalItem"
+    :cover-gen="coverGen"
+    @close="detailModalItem = null"
+    @play="(id, start, it) => handleConsolePlay(id, start, it)"
+    @add-multi="handleDetailAddMulti"
+    @jump-item="handleDetailJump"
+    @filter-tag="handleDetailFilterTag"
+    @library-changed="onEcoLibraryChanged"
+    @toast="showLocalToast"
+  />
 
   <!-- 底部悬浮毛玻璃 Dock 岛（互斥视图切换控制器；播放或主机模式时自动隐藏） -->
   <FloatingDock

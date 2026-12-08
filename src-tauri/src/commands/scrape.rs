@@ -1078,18 +1078,30 @@ pub(crate) fn item_detail(
     let comments = MetadataRepo::comments(db.conn(), &id).map_err(|e| e.to_string())?;
     let tags = ItemTagRepo::of_item(db.conn(), &id).map_err(|e| e.to_string())?;
     let group = |dimension: &str| tags.get(dimension).cloned().unwrap_or_default();
-    // 在线站点源才有「下载视频」能力（本地源的文件已经在硬盘上）
-    let online = MediaSourceRepo::get(db.conn(), &item.source_id)
+    let src_opt = MediaSourceRepo::get(db.conn(), &item.source_id)
         .ok()
-        .flatten()
+        .flatten();
+    let online = src_opt
+        .as_ref()
         .map(|src| src.kind == SourceKind::OnlineSite)
         .unwrap_or(false);
+    let source_name = src_opt.map(|src| src.name);
     // 已有完整视频文件（≥1MB）时不再提供下载入口，避免重复下载。
     // 用持久化的「已下载」标签判定：下载完成时与启动回填时写入，避免每次打开
     // 详情都去扫描（可能位于网络盘的）下载目录而卡顿。
     let downloaded = tags
         .get(DIM_DOWNLOAD)
         .map(|values| values.iter().any(|value| value == DOWNLOAD_DONE))
+        .unwrap_or(false);
+    let resolution = tags
+        .get(cinema_domain::tagging::DIM_QUALITY)
+        .and_then(|v| v.first().cloned());
+    let subtitle_tags = group(cinema_domain::tagging::DIM_SUBTITLE);
+    let progress = cinema_infra::repo::PlaybackRepo::get(db.conn(), &id).ok().flatten();
+    let position_ms = progress.map(|p| p.position_ms).unwrap_or(0);
+    let watched = tags
+        .get(cinema_domain::tagging::DIM_WATCH)
+        .map(|v| v.iter().any(|x| x == "已看"))
         .unwrap_or(false);
 
     Ok(ItemDetailView {
@@ -1123,6 +1135,14 @@ pub(crate) fn item_detail(
         downloaded,
         scrape_state: scrape_state_label(item.scrape_state).to_owned(),
         scrape_error: item.scrape_error.clone(),
+        overview: item.overview.clone(),
+        size_bytes: item.size_bytes,
+        rel_path: item.rel_path.clone(),
+        source_name,
+        resolution,
+        subtitle_tags,
+        position_ms,
+        watched,
     })
 }
 

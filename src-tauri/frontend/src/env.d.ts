@@ -35,8 +35,10 @@ interface TauriGlobal {
 
 interface CinemaVueBridge {
   handlesConsole: boolean;
+  handlesDetail?: boolean;
   setConsoleMode: (active: boolean) => void;
   setPlayingState?: (active: boolean) => void;
+  openDetailModal?: (item: import('./api/cinema').ItemView) => void;
   setWallItems: (items: import('./api/cinema').ItemView[], total: number) => void;
   setWallSize: (size: 'large' | 'mid' | 'small') => void;
   setSelectMode: (on: boolean, selectedIds: string[]) => void;
@@ -62,6 +64,8 @@ declare global {
       onToggleSelect: (itemId: string) => void;
       onPosterLoaded: (itemId: string) => void;
       closeLegacyModals?: () => boolean;
+      openTagBrowse?: (label: string, value: string) => void;
+      addItemToMulti?: (itemId: string) => void;
     };
   }
 }

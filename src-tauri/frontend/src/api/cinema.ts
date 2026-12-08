@@ -19,6 +19,73 @@ export interface ItemView {
   downloadState: 'online' | 'downloaded' | 'downloading' | null;
 }
 
+export interface ItemDetailCommentView {
+  author: string | null;
+  score: number | null;
+  content: string;
+  likes: number;
+  postedAt: string | null;
+}
+
+export interface ItemDetailView {
+  id: string;
+  title: string;
+  code: string | null;
+  releaseDate: string | null;
+  durationMs: number | null;
+  rating: number | null;
+  detailUrl: string | null;
+  hasPoster: boolean;
+  screenshots: string[];
+  comments: ItemDetailCommentView[];
+  categories: string[];
+  series: string[];
+  maker: string[];
+  director: string[];
+  actors: string[];
+  hasTrailer: boolean;
+  trailerUrl: string | null;
+  online: boolean;
+  downloaded: boolean;
+  scrapeState: string;
+  scrapeError: string | null;
+  overview: string | null;
+  sizeBytes: number | null;
+  relPath: string | null;
+  sourceName: string | null;
+  resolution: string | null;
+  subtitleTags: string[];
+  positionMs: number;
+  watched: boolean;
+}
+
+export interface SeriesPeerView {
+  itemId: string;
+  title: string;
+  code: string | null;
+  hasPoster: boolean;
+}
+
+export interface FolderItemEntryView {
+  id: string;
+  title: string;
+  fileName: string;
+  durationMs: number | null;
+  sizeBytes: number | null;
+  hasPoster: boolean;
+  positionMs: number;
+  watched: boolean;
+}
+
+export interface FolderGroupView {
+  folderPath: string;
+  displayName: string;
+  sourceName: string;
+  itemCount: number;
+  sampleItemId: string | null;
+  items: FolderItemEntryView[];
+}
+
 export interface SearchQueryView {
   text: string;
   filters: Record<string, string[]>;
@@ -158,6 +225,24 @@ export const cinemaApi = {
   searchItems: (query: SearchQueryView) => tauriInvoke<ItemView[]>('search_items', { query }),
   searchItemsPaged: (query: SearchQueryView, offset: number, limit: number) =>
     tauriInvoke<SearchPageView>('search_items_paged', { query, offset, limit }),
+  itemDetail: (itemId: string) => tauriInvoke<ItemDetailView>('item_detail', { itemId }),
+  seriesPeers: (itemId: string) => tauriInvoke<SeriesPeerView[]>('series_peers', { itemId }),
+  itemScreenshot: (itemId: string, fileName: string) =>
+    tauriInvoke<string | null>('item_screenshot', { itemId, fileName }),
+  scrapeItem: (itemId: string, force = true) =>
+    tauriInvoke<{ screenshots: number; comments: number; trailerSaved: boolean; message: string | null }>(
+      'scrape_item',
+      { itemId, force },
+    ),
+  enrichItem: (itemId: string, source = 'auto') =>
+    tauriInvoke<{ applied: string[]; source: string | null; message: string | null }>('enrich_item', {
+      itemId,
+      source,
+    }),
+  clearItemProgress: (itemId: string) => tauriInvoke<void>('clear_item_progress', { itemId }),
+  revealItemInExplorer: (itemId: string) => tauriInvoke<void>('reveal_item_in_explorer', { itemId }),
+  listFolderEntries: (sourceId: string | null) =>
+    tauriInvoke<FolderGroupView[]>('list_folder_entries', { sourceId }),
 
   getHwdecMode: () => tauriInvoke<HwdecMode>('get_hwdec_mode'),
   setHwdecMode: (mode: string) => tauriInvoke<HwdecMode>('set_hwdec_mode', { mode }),
@@ -268,6 +353,11 @@ export const aiApi = {
 
 // ---- Step 4：旗舰视听画质预设 / 书签 / 雪碧图 / 影院体检 ----
 
+export interface ChapterView {
+  title: string;
+  timeMs: number;
+}
+
 export interface VideoPresetView {
   id: string;
   name: string;
@@ -326,6 +416,12 @@ export const proApi = {
     tauriInvoke<void>('player_set_ab_loop', { aMs, bMs, slot }),
   captureScreenshot: (slot: number | null = null) =>
     tauriInvoke<string>('player_capture_screenshot', { slot }),
+  getChapters: () => tauriInvoke<ChapterView[]>('player_chapters'),
+  setSubtitleStyle: (scale: number, posPct: number) =>
+    tauriInvoke<void>('player_set_subtitle_style', { scale, posPct }),
+  stepSubtitle: (dir: number) => tauriInvoke<void>('player_step_subtitle', { dir }),
+  toggleMiniPlayer: (enable?: boolean) =>
+    tauriInvoke<boolean>('toggle_mini_player', enable === undefined ? {} : { enable }),
 
   listBookmarks: (itemId: string) => tauriInvoke<BookmarkView[]>('list_bookmarks', { itemId }),
   addBookmark: (itemId: string, positionMs: number, label: string) =>

@@ -1278,8 +1278,129 @@ pub(crate) fn hide_player_host(state: State<'_, AppState>) {
     }
 }
 
+/// 迷你画中画模式进入前的窗口尺寸与位置记忆（退出播放或关闭迷你窗时精确还原）。
+struct MiniSavedRect {
+    x: i32,
+    y: i32,
+    w: u32,
+    h: u32,
+}
+
+static MINI_PLAYER_SAVED: Mutex<Option<MiniSavedRect>> = Mutex::new(None);
+
+fn restore_mini_player_if_active(app: &AppHandle) {
+    let saved = MINI_PLAYER_SAVED.lock().ok().and_then(|mut g| g.take());
+    if let Some(rect) = saved {
+        if let Some(main) = app.get_webview_window("main") {
+            let _ = main.set_always_on_top(false);
+            let _ = main.set_size(tauri::PhysicalSize::new(rect.w, rect.h));
+            let _ = main.set_position(tauri::PhysicalPosition::new(rect.x, rect.y));
+        }
+    }
+}
+
+/// 切换置顶迷你画中画小窗（Frame Player / IINA 风格：540×304 置顶小窗，支持一键还原）。
+#[tauri::command]
+pub(crate) fn toggle_mini_player(
+    app: AppHandle,
+    enable: Option<bool>,
+) -> std::result::Result<bool, String> {
+    let main = app
+        .get_webview_window("main")
+        .ok_or_else(|| "主窗口不存在".to_string())?;
+    let currently_mini = MINI_PLAYER_SAVED
+        .lock()
+        .map(|g| g.is_some())
+        .unwrap_or(false);
+    let target = enable.unwrap_or(!currently_mini);
+    if target == currently_mini {
+        return Ok(currently_mini);
+    }
+
+    if target {
+        let pos = main.outer_position().map_err(|e| e.to_string())?;
+        let size = main.inner_size().map_err(|e| e.to_string())?;
+        let scale = main.scale_factor().unwrap_or(1.0);
+        if let Ok(mut g) = MINI_PLAYER_SAVED.lock() {
+            *g = Some(MiniSavedRect {
+                x: pos.x,
+                y: pos.y,
+                w: size.width,
+                h: size.height,
+            });
+        }
+        let mini_w = (540.0 * scale).round() as u32;
+        let mini_h = (304.0 * scale).round() as u32;
+        let _ = main.unmaximize();
+        let _ = main.set_always_on_top(true);
+        let _ = main.set_size(tauri::PhysicalSize::new(mini_w, mini_h));
+        if let Ok(Some(mon)) = main.current_monitor() {
+            let mpos = mon.position();
+            let msize = mon.size();
+            let margin = (24.0 * scale).round() as i32;
+            let nx = mpos.x + msize.width as i32 - mini_w as i32 - margin;
+            let ny = mpos.y + msize.height as i32 - mini_h as i32 - (64.0 * scale).round() as i32;
+            let _ = main.set_position(tauri::PhysicalPosition::new(nx.max(mpos.x), ny.max(mpos.y)));
+        }
+        refresh_overlay_geometry(&app);
+        Ok(true)
+    } else {
+        restore_mini_player_if_active(&app);
+        refresh_overlay_geometry(&app);
+        Ok(false)
+    }
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct ChapterView {
+    pub(crate) title: String,
+    pub(crate) time_ms: i64,
+}
+
+/// 读取当前播放影片的内嵌章节清单（供进度条章节刻度与自动跳过片头使用）。
+#[tauri::command]
+pub(crate) fn player_chapters(state: State<'_, AppState>) -> Vec<ChapterView> {
+    let Some(slot) = current_slot(&state) else {
+        return Vec::new();
+    };
+    let Some(core) = state.factory.screen(slot) else {
+        return Vec::new();
+    };
+    core.chapters()
+        .into_iter()
+        .map(|(title, time_ms)| ChapterView { title, time_ms })
+        .collect()
+}
+
+/// 实时调节字幕字号与垂直高度（同步作用于 libmpv 内嵌/外挂字幕）。
+#[tauri::command]
+pub(crate) fn player_set_subtitle_style(
+    state: State<'_, AppState>,
+    scale: f64,
+    pos_pct: i64,
+) {
+    if let Some(slot) = current_slot(&state) {
+        if let Some(core) = state.factory.screen(slot) {
+            core.set_subtitle_style(scale, pos_pct);
+        }
+    }
+}
+
+/// 字幕句级跳转（`-1` 上一句 / `1` 下一句）。
+#[tauri::command]
+pub(crate) fn player_step_subtitle(state: State<'_, AppState>, dir: i32) {
+    if let Some(slot) = current_slot(&state) {
+        if let Some(core) = state.factory.screen(slot) {
+            core.step_subtitle(dir);
+            core.show_osd(if dir < 0 { "⏮ 上一句字幕" } else { "⏭ 下一句字幕" }, 900);
+        }
+    }
+}
+
 #[tauri::command]
 pub(crate) async fn close_player(app: AppHandle) -> std::result::Result<(), String> {
+    restore_mini_player_if_active(&app);
     {
         let state = app.state::<AppState>();
         state.player_extra_reserve.store(0, Ordering::Relaxed);

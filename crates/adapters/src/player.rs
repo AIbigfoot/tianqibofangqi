@@ -229,6 +229,45 @@ impl MpvPlayerCore {
             .command(&["screenshot-to-file", &path_str, "video"])
     }
 
+    /// 实时调节 mpv 内嵌/外挂字幕外观（字号倍率 0.5–2.0、垂直位置 60–100）。
+    pub fn set_subtitle_style(&self, scale: f64, pos_pct: i64) {
+        let clamped_scale = scale.clamp(0.5, 2.0);
+        let clamped_pos = pos_pct.clamp(60, 100);
+        let _ = self.inst.set_double("sub-scale", clamped_scale);
+        let _ = self.inst.set_string("sub-pos", &clamped_pos.to_string());
+    }
+
+    /// 字幕句级跳转（nPlayer 精听复读：`-1` 上一句 / `1` 下一句）。
+    pub fn step_subtitle(&self, dir: i32) {
+        let arg = if dir < 0 { "-1" } else { "1" };
+        let _ = self.inst.command(&["sub-seek", arg]);
+    }
+
+    /// 读取当前媒体文件内嵌章节列表（供进度条章节刻度与自动跳过片头使用）。
+    pub fn chapters(&self) -> Vec<(String, i64)> {
+        let count = self
+            .inst
+            .get_double("chapter-list/count")
+            .map(|n| n.max(0.0) as usize)
+            .unwrap_or(0)
+            .min(80);
+        let mut out = Vec::with_capacity(count);
+        for i in 0..count {
+            let title = self
+                .inst
+                .get_string(&format!("chapter-list/{i}/title"))
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| format!("章节 {}", i + 1));
+            let time_ms = self
+                .inst
+                .get_double(&format!("chapter-list/{i}/time"))
+                .map(|s| (s.max(0.0) * 1000.0).round() as i64)
+                .unwrap_or(0);
+            out.push((title, time_ms));
+        }
+        out
+    }
+
     /// 取当前抽取实例（若已创建），用于镜像播放状态。
     fn tap_instance(&self) -> Option<Arc<MpvInstance>> {
         self.tap

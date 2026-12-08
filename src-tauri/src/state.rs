@@ -342,6 +342,15 @@ pub(crate) struct ItemDetailView {
     /// `pending` | `running` | `done` | `failed` | `no_code`。
     pub(crate) scrape_state: String,
     pub(crate) scrape_error: Option<String>,
+    /// 扩展影院规格与路径信息（Infuse / SenPlayer 详情页徽章）
+    pub(crate) overview: Option<String>,
+    pub(crate) size_bytes: Option<u64>,
+    pub(crate) rel_path: Option<String>,
+    pub(crate) source_name: Option<String>,
+    pub(crate) resolution: Option<String>,
+    pub(crate) subtitle_tags: Vec<String>,
+    pub(crate) position_ms: i64,
+    pub(crate) watched: bool,
 }
 
 /// 大模型配置回执（界面只关心是否已配置，不回显密钥）。

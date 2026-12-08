@@ -7,6 +7,7 @@ import {
   tauriListen,
   v1Api,
   type BookmarkView,
+  type ChapterView,
   type EnergyCurveView,
   type SpriteMetaView,
 } from '@/api/cinema';
@@ -20,6 +21,8 @@ interface BarState {
   rate: string;
   rateOpen: boolean;
   forwardSeconds: number;
+  skipIntroSec: number;
+  miniActive: boolean;
   subtitleOpen: boolean;
   pictureOpen: boolean;
   settingsOpen: boolean;
@@ -38,6 +41,8 @@ const state = reactive<BarState>({
   rate: '1×',
   rateOpen: false,
   forwardSeconds: 10,
+  skipIntroSec: 0,
+  miniActive: false,
   subtitleOpen: false,
   pictureOpen: false,
   settingsOpen: false,
@@ -50,6 +55,55 @@ const state = reactive<BarState>({
 const spriteMeta = ref<SpriteMetaView | null>(null);
 const lastSpriteItem = ref<string | null>(null);
 const energyCurve = ref<EnergyCurveView | null>(null);
+const chapters = ref<ChapterView[]>([]);
+
+const chapterTicks = computed(() => {
+  const dur = state.durationMs;
+  if (!dur || !chapters.value.length) return [];
+  return chapters.value
+    .filter((c) => c.timeMs > 1500 && c.timeMs < dur - 1500)
+    .map((c) => ({
+      ...c,
+      pct: Math.min(99, Math.max(1, (c.timeMs / dur) * 100)),
+    }));
+});
+
+const hoverChapterTitle = computed(() => {
+  if (!chapters.value.length || !state.durationMs) return '';
+  const hoverMs = (hoverRatio.value / 100) * state.durationMs;
+  let cur = '';
+  for (const c of chapters.value) {
+    if (c.timeMs <= hoverMs) cur = c.title;
+    else break;
+  }
+  return cur;
+});
+
+/** 自动判定是否处于「片头/OP」区间：支持内嵌章节 OP/Intro 识别，或用户手动设定的跳过片头秒数。 */
+const skipIntroTargetMs = computed<number | null>(() => {
+  const pos = state.positionMs || 0;
+  const dur = state.durationMs || 0;
+  if (dur <= 0 || pos >= dur - 5000) return null;
+
+  // 1. 优先识别内嵌 OP / Intro / 片头 章节
+  for (let i = 0; i < chapters.value.length; i += 1) {
+    const ch = chapters.value[i];
+    if (!ch) continue;
+    const isIntro = /\b(op|opening|intro|theme)\b|片头|主题曲/i.test(ch.title);
+    if (!isIntro) continue;
+    const nextMs = chapters.value[i + 1]?.timeMs ?? Math.min(dur, ch.timeMs + 100_000);
+    if (pos >= ch.timeMs && pos < nextMs - 2000) {
+      return nextMs;
+    }
+  }
+
+  // 2. 兜底使用用户配置的片头秒数（例如 60s / 90s / 120s）
+  const sec = Number(state.skipIntroSec) || 0;
+  if (sec > 0 && pos < sec * 1000 - 1500 && sec * 1000 < dur - 5000) {
+    return sec * 1000;
+  }
+  return null;
+});
 
 const energyPathD = computed(() => {
   const c = energyCurve.value;
@@ -139,16 +193,21 @@ async function ensureSpriteFor(itemId: string | null) {
   lastSpriteItem.value = itemId;
   spriteMeta.value = null;
   energyCurve.value = null;
+  chapters.value = [];
   try {
-    const [meta, curve] = await Promise.all([
+    const [meta, curve, chs] = await Promise.all([
       proApi.getTimelineSprite(itemId).catch(() => null),
       v1Api.getEnergyCurve(itemId, false).catch(() => null),
+      proApi.getChapters().catch(() => [] as ChapterView[]),
     ]);
     if (meta && meta.itemId === state.itemId) {
       spriteMeta.value = meta;
     }
     if (curve && curve.itemId === state.itemId) {
       energyCurve.value = curve;
+    }
+    if (chs && chs.length && itemId === state.itemId) {
+      chapters.value = chs;
     }
   } catch {
     /* ignore */
@@ -227,6 +286,18 @@ function onVolumeInput(ev: Event) {
   send('volume', v);
 }
 
+function onStageWheel(ev: WheelEvent) {
+  if (!ev.deltaY) return;
+  ev.preventDefault();
+  if (ev.shiftKey) {
+    const step = ev.deltaY < 0 ? 5000 : -5000;
+    send('seek-rel', step);
+  } else {
+    const delta = ev.deltaY < 0 ? 5 : -5;
+    send('wheel-vol', delta);
+  }
+}
+
 const onDocMove = () => {
   const now = Date.now();
   if (now - lastAwake < 400) return;
@@ -286,7 +357,18 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <div class="bar-stage" :class="{ out: !visible }">
+  <div class="bar-stage" :class="{ out: !visible }" @wheel.prevent="onStageWheel">
+    <!-- 跳过片头悬浮胶囊（Frame Player / SenPlayer / Plex 风格） -->
+    <button
+      v-if="skipIntroTargetMs !== null"
+      class="skip-intro-pill"
+      type="button"
+      title="一键跳过当前片头 / OP"
+      @click="send('seek', skipIntroTargetMs)"
+    >
+      ⏭ 跳过片头
+    </button>
+
     <!-- Nior 悬浮圆角毛玻璃控制岛（YouTube 2025/2026 + IINA 1.5.0 风格） -->
     <div class="osc-pill">
       <!-- 顶部交互进度条（悬停自动增粗 + 徕卡红指示点 + AI 高能曲线 + 书签打点） -->
@@ -331,6 +413,13 @@ onBeforeUnmount(() => {
         <div class="timeline-track">
           <div class="timeline-hover" :style="{ width: `${hoverRatio}%` }" />
           <div class="timeline-fill" :style="{ width: `${progressPct}%` }" />
+          <span
+            v-for="(ch, idx) in chapterTicks"
+            :key="idx"
+            class="timeline-chapter"
+            :style="{ left: `${ch.pct}%` }"
+            :title="ch.title"
+          />
           <div class="timeline-thumb" :style="{ left: `${progressPct}%` }" />
           <button
             v-for="bm in state.bookmarks"
@@ -348,6 +437,7 @@ onBeforeUnmount(() => {
 
         <div class="timeline-tip" :style="{ left: `${clampedTipPct}%` }">
           <div v-if="hoverSpriteStyle" class="timeline-sprite" :style="hoverSpriteStyle" />
+          <span v-if="hoverChapterTitle" class="timeline-ch-lbl">{{ hoverChapterTitle }}</span>
           <span>{{ hoverTimeText }}</span>
         </div>
       </div>
@@ -508,6 +598,20 @@ onBeforeUnmount(() => {
             <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
               <path d="M23 19a2 2 0 0 1-2 2H3a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h4l2-3h6l2 3h4a2 2 0 0 1 2 2z" />
               <circle cx="12" cy="13" r="4" />
+            </svg>
+          </button>
+
+          <!-- 4.5. 置顶迷你画中画小窗（Frame Player / IINA Mini Player） -->
+          <button
+            class="ico-btn"
+            :class="{ on: state.miniActive }"
+            type="button"
+            :title="state.miniActive ? '退出迷你置顶小窗' : '切换置顶迷你小窗（Mini Player）'"
+            @click="send('mini-toggle')"
+          >
+            <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <rect x="2.5" y="4.5" width="19" height="15" rx="2.5" />
+              <rect x="11.5" y="11" width="7.5" height="5.5" rx="1.2" fill="currentColor" stroke="none" />
             </svg>
           </button>
 
@@ -966,5 +1070,47 @@ body {
 .spacer {
   flex: 1;
   min-width: 12px;
+}
+
+.timeline-chapter {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  width: 2px;
+  background: rgba(255, 255, 255, 0.72);
+  transform: translateX(-50%);
+  pointer-events: none;
+  z-index: 2;
+}
+
+.timeline-ch-lbl {
+  font-family: 'Microsoft YaHei', 'PingFang SC', system-ui, sans-serif;
+  font-size: 10.5px;
+  color: #fde68a;
+  max-width: 180px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.skip-intro-pill {
+  align-self: flex-end;
+  margin-bottom: 6px;
+  height: 28px;
+  padding: 0 13px;
+  border-radius: 999px;
+  border: 1px solid rgba(255, 255, 255, 0.24);
+  background: rgba(14, 16, 22, 0.84);
+  backdrop-filter: blur(16px);
+  color: #ffffff;
+  font-size: 12px;
+  font-weight: 700;
+  cursor: pointer;
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.45);
+  transition: transform 0.16s cubic-bezier(0.34, 1.56, 0.64, 1), background 0.16s ease;
+}
+.skip-intro-pill:hover {
+  background: #ef4444;
+  border-color: #ef4444;
+  transform: translateY(-1px) scale(1.03);
 }
 </style>
