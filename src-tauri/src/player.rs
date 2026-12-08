@@ -91,6 +91,22 @@ impl MpvPlayerFactory {
             *slot = None;
         }
     }
+
+    /// 老板键急停：瞬间静音并暂停所有在途画面（含多屏全部格位与悬停预览）。
+    pub fn mute_and_pause_all(&self) {
+        if let Ok(map) = self.screens.lock() {
+            for core in map.values() {
+                core.set_muted(true);
+                core.command(PlayerCmd::Pause);
+            }
+        }
+        if let Ok(slot) = self.preview.lock() {
+            if let Some(core) = slot.as_ref() {
+                core.set_muted(true);
+                core.command(PlayerCmd::Pause);
+            }
+        }
+    }
 }
 
 impl PlayerFactory for MpvPlayerFactory {

@@ -1440,6 +1440,44 @@ impl PlaybackRepo {
         )?;
         Ok(())
     }
+
+    /// 一次性读取全库播放进度快照（`item_id -> PlaybackSnapshot`），彻底消除检索列表 N+1 查询。
+    pub fn list_all(conn: &Connection) -> Result<HashMap<String, PlaybackSnapshot>> {
+        let mut stmt = conn.prepare(
+            "SELECT item_id, position_ms, duration_ms, watched, updated_at FROM playback_state",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            let item_id: String = row.get(0)?;
+            let position_ms: i64 = row.get(1)?;
+            let duration_ms: Option<i64> = row.get(2)?;
+            let watched: i64 = row.get(3)?;
+            let updated_at: Option<i64> = row.get(4)?;
+            Ok((
+                item_id,
+                PlaybackSnapshot {
+                    position_ms,
+                    duration_ms,
+                    watched: watched != 0,
+                    updated_at,
+                },
+            ))
+        })?;
+        let mut map = HashMap::new();
+        for row in rows {
+            let (id, snap) = row?;
+            map.insert(id, snap);
+        }
+        Ok(map)
+    }
+}
+
+/// 批量进度查询的单条快照（与 `playback_state` 一一对应）。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PlaybackSnapshot {
+    pub position_ms: i64,
+    pub duration_ms: Option<i64>,
+    pub watched: bool,
+    pub updated_at: Option<i64>,
 }
 
 #[cfg(test)]

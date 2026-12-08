@@ -3,7 +3,7 @@
 //! 这些 trait 由 L1（`cinema-app`）声明能力、由**组合根**提供实现，
 //! 因此 L4（`cinema-infra`）不需要反向依赖应用层；仓储只做 SQL，流程判断留在 L1。
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
@@ -365,6 +365,13 @@ impl SearchStore for DbStore {
         self.with(|db| MediaItemRepo::list(db.conn(), None).map_err(port_err))
     }
 
+    fn items_for_source(&self, source_id: Option<&str>) -> Result<Vec<MediaItem>> {
+        self.with(|db| {
+            let sid = source_id.filter(|s| !s.is_empty()).map(SourceId::from);
+            MediaItemRepo::list(db.conn(), sid.as_ref()).map_err(port_err)
+        })
+    }
+
     fn all_item_tags(&self) -> Result<BTreeMap<String, ItemTags>> {
         self.with(|db| ItemTagRepo::all(db.conn()).map_err(port_err))
     }
@@ -387,6 +394,33 @@ impl SearchStore for DbStore {
                 position_ms: progress.map(|p| p.position_ms).unwrap_or(0),
                 duration_ms: progress.and_then(|p| p.duration_ms),
             })
+        })
+    }
+
+    fn all_progress_states(&self) -> Result<Option<HashMap<String, ProgressState>>> {
+        self.all_progress_map().map(Some)
+    }
+}
+
+impl DbStore {
+    /// 一次性读取全库播放进度映射，避免列表渲染逐条回查数据库。
+    pub fn all_progress_map(&self) -> Result<HashMap<String, ProgressState>> {
+        self.with(|db| {
+            let raw = PlaybackRepo::list_all(db.conn()).map_err(port_err)?;
+            let mut out = HashMap::with_capacity(raw.len());
+            for (id, snap) in raw {
+                out.insert(
+                    id,
+                    ProgressState {
+                        watched: snap.watched,
+                        has_progress: true,
+                        last_watched_at: snap.updated_at,
+                        position_ms: snap.position_ms,
+                        duration_ms: snap.duration_ms,
+                    },
+                );
+            }
+            Ok(out)
         })
     }
 }

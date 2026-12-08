@@ -6,7 +6,7 @@
 //!
 //! 因此新增一个标签维度不需要改动本文件的任何一行（硬约束 C6）。
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use cinema_domain::error::Result;
@@ -51,6 +51,16 @@ pub struct SearchHit {
     pub tags: ItemTags,
 }
 
+/// 分页检索回执：返回当前页条目与命中总数，支撑千级/万级片库极速首屏与滚动翻页。
+#[derive(Debug, Clone, PartialEq)]
+pub struct SearchPage {
+    pub hits: Vec<SearchHit>,
+    pub total: usize,
+    pub offset: usize,
+    pub limit: usize,
+    pub has_more: bool,
+}
+
 /// L1 检索所需的读取能力（实现由组合根提供）。
 pub trait SearchStore: Send + Sync {
     /// 已登记的维度，按 `order` 升序。
@@ -62,6 +72,18 @@ pub trait SearchStore: Send + Sync {
     /// 全部条目。
     fn items(&self) -> Result<Vec<MediaItem>>;
 
+    /// 按媒体源过滤读取条目；默认退回到 [`Self::items`]（真实仓储可走 SQL 索引过滤）。
+    fn items_for_source(&self, source_id: Option<&str>) -> Result<Vec<MediaItem>> {
+        let all = self.items()?;
+        match source_id.filter(|id| !id.is_empty()) {
+            Some(sid) => Ok(all
+                .into_iter()
+                .filter(|item| item.source_id.as_str() == sid)
+                .collect()),
+            None => Ok(all),
+        }
+    }
+
     /// 全库标签：`item_id -> ItemTags`，供组合筛选一次读全量。
     fn all_item_tags(&self) -> Result<BTreeMap<String, ItemTags>>;
 
@@ -70,6 +92,11 @@ pub trait SearchStore: Send + Sync {
 
     /// 某条目的进度事实。
     fn progress_state(&self, item_id: &ItemId) -> Result<ProgressState>;
+
+    /// 一次性读取全库进度快照；返回 `Some` 时检索排序不再逐条调用 [`Self::progress_state`]。
+    fn all_progress_states(&self) -> Result<Option<HashMap<String, ProgressState>>> {
+        Ok(None)
+    }
 }
 
 /// 检索编排。
@@ -110,14 +137,20 @@ impl SearchService {
         };
 
         let all_tags = store.all_item_tags()?;
+        let source_filter = query.source_id.as_deref().filter(|id| !id.is_empty());
+        let progress_map = if query.sort == SortMode::LastWatched {
+            store.all_progress_states()?
+        } else {
+            None
+        };
         let mut decorated: Vec<(SortKey, SearchHit)> = Vec::new();
-        for item in store.items()? {
+        for item in store.items_for_source(source_filter)? {
             if let Some(hit) = &text_hit {
                 if !hit.contains(&item.id.0) {
                     continue;
                 }
             }
-            if let Some(source_id) = query.source_id.as_deref().filter(|id| !id.is_empty()) {
+            if let Some(source_id) = source_filter {
                 if item.source_id.as_str() != source_id {
                     continue;
                 }
@@ -126,7 +159,7 @@ impl SearchService {
             if !matches_filters(&query.filters, &tags) {
                 continue;
             }
-            let key = sort_key(store, &item, query.sort)?;
+            let key = sort_key(store, progress_map.as_ref(), &item, query.sort)?;
             decorated.push((key, SearchHit { item, tags }));
         }
 
@@ -142,12 +175,42 @@ impl SearchService {
         }
         Ok(decorated.into_iter().map(|(_, hit)| hit).collect())
     }
+
+    /// 分页检索：在完整排序结果上按 `offset / limit` 切片，避免前端一次性渲染万级 DOM。
+    pub fn search_paged(
+        store: &dyn SearchStore,
+        query: &SearchQuery,
+        offset: usize,
+        limit: usize,
+    ) -> Result<SearchPage> {
+        let all = Self::search(store, query)?;
+        let total = all.len();
+        let eff_limit = limit.max(1);
+        let start = offset.min(total);
+        let hits: Vec<SearchHit> = all.into_iter().skip(start).take(eff_limit).collect();
+        let has_more = start + hits.len() < total;
+        Ok(SearchPage {
+            hits,
+            total,
+            offset: start,
+            limit: eff_limit,
+            has_more,
+        })
+    }
 }
 
 /// 构造排序键。只有「最近观看」需要额外读进度，其余模式不产生多余查询。
-fn sort_key(store: &dyn SearchStore, item: &MediaItem, sort: SortMode) -> Result<SortKey> {
+fn sort_key(
+    store: &dyn SearchStore,
+    progress_map: Option<&HashMap<String, ProgressState>>,
+    item: &MediaItem,
+    sort: SortMode,
+) -> Result<SortKey> {
     let last_watched_at = if sort == SortMode::LastWatched {
-        store.progress_state(&item.id)?.last_watched_at
+        match progress_map {
+            Some(map) => map.get(&item.id.0).and_then(|p| p.last_watched_at),
+            None => store.progress_state(&item.id)?.last_watched_at,
+        }
     } else {
         None
     };
