@@ -1,0 +1,172 @@
+/**
+ * 强类型 Tauri IPC 客户端（L0 前端 ↔ Rust 组合根唯一契约边界）。
+ */
+
+export type PosterSize = 'large' | 'mid' | 'small';
+
+export type HwdecMode = 'auto-safe' | 'd3d11va' | 'nvdec' | 'vulkan' | 'no';
+
+export interface ItemView {
+  id: string;
+  title: string;
+  durationMs: number | null;
+  positionMs: number;
+  resumePercent: number | null;
+  watched: boolean;
+  missing: boolean;
+  hasPoster: boolean;
+  episodeNote: string | null;
+  downloadState: 'online' | 'downloaded' | 'downloading' | null;
+}
+
+export interface SearchQueryView {
+  text: string;
+  filters: Record<string, string[]>;
+  sort: string;
+  sourceId: string | null;
+}
+
+export interface SearchPageView {
+  items: ItemView[];
+  total: number;
+  offset: number;
+  limit: number;
+  hasMore: boolean;
+}
+
+export interface PrivacyStatusView {
+  pinEnabled: boolean;
+  locked: boolean;
+  idleLockMinutes: number;
+  bossKey: string;
+  bossHidden: boolean;
+}
+
+export interface PlayerBarState {
+  title?: string;
+  paused?: boolean;
+  positionMs?: number;
+  durationMs?: number;
+  volume?: number;
+  rate?: number;
+  subtitleOpen?: boolean;
+  moreOpen?: boolean;
+  rateOpen?: boolean;
+}
+
+export interface FloatSubtitleTrack {
+  kind?: string;
+  lang?: string;
+  cueCount?: number;
+  active?: boolean;
+}
+
+export interface FloatOnlineSubtitle {
+  name?: string;
+  url?: string;
+  lang?: string;
+  ext?: string;
+  source?: string;
+}
+
+export interface FloatEngineItem {
+  id: string;
+  locality: 'local' | 'remote';
+  authorized: boolean;
+  selected: boolean;
+}
+
+export interface FloatPanelPayload {
+  kind: 'more' | 'settings' | 'subtitle' | 'privacy' | 'failure' | 'external';
+  settings?: { forward?: number; delay?: number; sound?: boolean };
+  subtitle?: {
+    stateText?: string;
+    delayMs?: number;
+    notices?: string[];
+    tracks?: FloatSubtitleTrack[];
+    status?: string;
+    results?: FloatOnlineSubtitle[];
+  };
+  privacy?: { note?: string; engines?: FloatEngineItem[] };
+  failure?: { reason?: string };
+}
+
+export const ASSET_ORIGIN =
+  typeof navigator !== 'undefined' && /Windows/i.test(navigator.userAgent || '')
+    ? 'http://cinema-asset.localhost'
+    : 'cinema-asset://localhost';
+
+export function assetUrl(kind: 'thumb' | 'poster' | 'shot', id: string, bust = 1): string {
+  return `${ASSET_ORIGIN}/${kind}/${encodeURIComponent(id)}?v=${bust}`;
+}
+
+export function hueOf(id: string): number {
+  let hash = 0;
+  for (let i = 0; i < id.length; i += 1) {
+    hash = (hash * 31 + id.charCodeAt(i)) >>> 0;
+  }
+  return hash % 360;
+}
+
+export function formatDuration(ms: number | null | undefined): string {
+  if (!ms || ms <= 0) return '';
+  const totalSec = Math.floor(ms / 1000);
+  const h = Math.floor(totalSec / 3600);
+  const m = Math.floor((totalSec % 3600) / 60);
+  const s = totalSec % 60;
+  const pad = (n: number) => String(n).padStart(2, '0');
+  return h > 0 ? `${h}:${pad(m)}:${pad(s)}` : `${m}:${pad(s)}`;
+}
+
+export function hasTauri(): boolean {
+  return typeof window !== 'undefined' && !!window.__TAURI__?.core?.invoke;
+}
+
+export async function tauriInvoke<T>(cmd: string, args?: Record<string, unknown>): Promise<T> {
+  const fn = window.__TAURI__?.core?.invoke;
+  if (!fn) {
+    throw new Error(`Tauri IPC 不可用（命令：${cmd}）`);
+  }
+  return fn<T>(cmd, args);
+}
+
+export async function tauriListen<T>(
+  event: string,
+  handler: (payload: T) => void,
+): Promise<() => void> {
+  const fn = window.__TAURI__?.event?.listen;
+  if (!fn) return () => {};
+  return fn<T>(event, (ev) => handler(ev.payload));
+}
+
+export async function tauriEmit(event: string, payload?: unknown): Promise<void> {
+  const fn = window.__TAURI__?.event?.emit;
+  if (!fn) return;
+  await fn(event, payload);
+}
+
+export const cinemaApi = {
+  searchItems: (query: SearchQueryView) => tauriInvoke<ItemView[]>('search_items', { query }),
+  searchItemsPaged: (query: SearchQueryView, offset: number, limit: number) =>
+    tauriInvoke<SearchPageView>('search_items_paged', { query, offset, limit }),
+
+  getHwdecMode: () => tauriInvoke<HwdecMode>('get_hwdec_mode'),
+  setHwdecMode: (mode: string) => tauriInvoke<HwdecMode>('set_hwdec_mode', { mode }),
+
+  privacyStatus: () => tauriInvoke<PrivacyStatusView>('privacy_status'),
+  privacySetPin: (currentPin: string | null, newPin: string) =>
+    tauriInvoke<PrivacyStatusView>('privacy_set_pin', { currentPin, newPin }),
+  privacyVerifyPin: (pin: string) => tauriInvoke<boolean>('privacy_verify_pin', { pin }),
+  privacyLock: () => tauriInvoke<PrivacyStatusView>('privacy_lock'),
+  privacySetIdleMinutes: (minutes: number) =>
+    tauriInvoke<PrivacyStatusView>('privacy_set_idle_minutes', { minutes }),
+  privacySetBossKey: (shortcut: string) =>
+    tauriInvoke<PrivacyStatusView>('privacy_set_boss_key', { shortcut }),
+  privacyBossToggle: () => tauriInvoke<void>('privacy_boss_toggle'),
+
+  rateOverlayState: () => tauriInvoke<number>('rate_overlay_state'),
+  setRate: (rate: number) => tauriInvoke<number | null>('set_rate', { rate }),
+  closeRateOverlay: () => tauriInvoke<void>('close_rate_overlay'),
+  placeFloatPanel: (width: number, height: number) =>
+    tauriInvoke<void>('place_float_panel', { width, height }),
+};

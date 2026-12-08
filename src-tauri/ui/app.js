@@ -274,6 +274,19 @@ async function refresh() {
     pageHasMore = false;
     await loadConsoleData();
     renderConsole();
+  } else if (window.__CINEMA_VUE__) {
+    // Vue 3 + @tanstack/vue-virtual 虚拟滚动模式：一次拉全量（零 N+1，<25ms），仅渲染可见行
+    let result = [];
+    try {
+      result = await invoke('search_items', { query: currentQuery() });
+    } catch (err) {
+      showToast(String(err));
+    }
+    if (seq !== pageQuerySeq) return;
+    items = Array.isArray(result) ? result : [];
+    pageTotal = items.length;
+    pageHasMore = false;
+    renderGrid();
   } else {
     try {
       const page = await invoke('search_items_paged', {
@@ -361,6 +374,13 @@ function currentQuery() {
 }
 
 function renderGrid() {
+  if (window.__CINEMA_VUE__) {
+    els.grid.replaceChildren();
+    window.__CINEMA_VUE__.setSelectMode(selectMode, selectedIds);
+    window.__CINEMA_VUE__.setWallItems(items, pageTotal || items.length);
+    renderEmpty();
+    return;
+  }
   els.grid.replaceChildren();
   const frag = document.createDocumentFragment();
   for (const item of items) {
@@ -601,6 +621,9 @@ function renderDims() {
 }
 
 function applyPosterSize(size) {
+  if (window.__CINEMA_VUE__ && ['large', 'mid', 'small'].includes(size)) {
+    window.__CINEMA_VUE__.setWallSize(size);
+  }
   const min = CARD_MIN_PX[size] || CARD_MIN_PX.mid;
   els.grid.style.setProperty('--card-min', `${min}px`);
   for (const btn of els['size-group'].querySelectorAll('.seg-btn')) {
@@ -696,8 +719,14 @@ let assetGen = 1;
 const coverCache = {
   get() { return null; },
   set() {},
-  delete() { assetGen += 1; },
-  clear() { assetGen += 1; },
+  delete() {
+    assetGen += 1;
+    if (window.__CINEMA_VUE__) window.__CINEMA_VUE__.bumpCoverGen();
+  },
+  clear() {
+    assetGen += 1;
+    if (window.__CINEMA_VUE__) window.__CINEMA_VUE__.bumpCoverGen();
+  },
 };
 
 function assetUrl(kind, id, bust) {
@@ -8133,6 +8162,37 @@ async function tryUnlockPin() {
 }
 
 async function initPrivacyAndHwdec() {
+  // 注册 Vue 3 虚拟海报墙交互回调（点击进详情 / 悬停预览 / 多选切换）
+  window.__CINEMA_LEGACY_ACTIONS__ = {
+    onCardClick(item) {
+      onCardClick(item);
+    },
+    onCardHoverStart(item, cardEl) {
+      if (selectMode) return;
+      scheduleHover(item, cardEl);
+    },
+    onCardHoverLeave() {
+      cancelHover();
+      if (consoleOn) cancelConsolePreview();
+    },
+    onToggleSelect(itemId) {
+      const found = items.find((it) => it.id === itemId);
+      if (found) toggleSelect(found);
+    },
+    onPosterLoaded(itemId) {
+      if (consoleOn && consoleAmbientId === itemId) {
+        paintConsoleAmbient(consoleItemById(itemId), true);
+      }
+    },
+  };
+
+  if (window.__CINEMA_VUE__) {
+    if (els['privacy-btn']) {
+      els['privacy-btn'].addEventListener('click', () => window.__CINEMA_VUE__.openPrivacyModal());
+    }
+    return;
+  }
+
   await syncPrivacyLockOverlay();
 
   const touch = () => { lastActivityAt = Date.now(); };
