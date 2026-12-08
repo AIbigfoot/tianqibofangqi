@@ -8322,6 +8322,28 @@ async function initPrivacyAndHwdec() {
         paintConsoleAmbient(consoleItemById(itemId), true);
       }
     },
+    closeLegacyModals() {
+      const ids = [
+        'lightbox',
+        'detail-modal',
+        'manage-modal',
+        'storage-modal',
+        'meta-modal',
+        'data-modal',
+        'online-modal',
+        'resume-modal',
+      ];
+      let closedAny = false;
+      for (const id of ids) {
+        const node = els[id];
+        if (node && !node.classList.contains('hidden')) {
+          node.classList.add('hidden');
+          closedAny = true;
+        }
+      }
+      if (closedAny) stopPreview();
+      return closedAny;
+    },
   };
 
   if (window.__CINEMA_VUE__) {
