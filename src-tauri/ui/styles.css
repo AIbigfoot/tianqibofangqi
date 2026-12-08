@@ -345,12 +345,12 @@ body { display: flex; flex-direction: column; }
   display: none;
   position: absolute; left: 0; right: 0; bottom: 0;
   height: var(--bar-h);
-  align-items: center; gap: 14px;
-  padding: 0 20px;
-  background: rgba(10, 13, 19, 0.96);
-  border-top: 1px solid var(--line);
+  align-items: flex-end; gap: 6px;
+  padding: 0 12px 8px;
+  background: linear-gradient(to top, rgba(0, 0, 0, 0.72), rgba(0, 0, 0, 0));
+  border-top: none;
   z-index: 12;
-  transition: transform 0.2s ease, opacity 0.2s ease;
+  transition: opacity 0.2s ease;
 }
 /* 播放中鼠标静止后收起控制条：画面铺满到底部，移动即滑回 */
 .player-bar.bar-auto-hidden { transform: translateY(100%); opacity: 0; pointer-events: none; }
@@ -395,24 +395,32 @@ body { display: flex; flex-direction: column; }
 }
 .pb-btn {
   flex: none;
-  height: 34px; padding: 0 16px;
-  border: 1px solid var(--line);
-  border-radius: 8px;
-  background: var(--bg-card);
+  height: 28px; padding: 0 10px;
+  border: none;
+  border-radius: 4px;
+  background: transparent;
   color: var(--txt);
   font-size: 13px;
   cursor: pointer;
 }
-.pb-btn:hover { border-color: var(--blue); }
+.pb-btn:hover { background: rgba(255, 255, 255, 0.14); }
+.pb-vol { display: flex; align-items: center; width: 36px; overflow: hidden; transition: width 0.15s ease; }
+.pb-vol:hover, .pb-vol:focus-within { width: 120px; }
+.pb-volume {
+  width: 72px; height: 3px; margin-left: 4px;
+  appearance: none; background: rgba(255, 255, 255, 0.35); border-radius: 999px; cursor: pointer;
+}
 
 .pb-seek {
   flex: 1; min-width: 80px;
-  height: 4px;
+  height: 2px;
   appearance: none;
-  background: rgba(255, 255, 255, 0.16);
+  background: rgba(255, 255, 255, 0.28);
   border-radius: 999px;
   cursor: pointer;
+  transition: height 0.12s ease;
 }
+.player-bar:hover .pb-seek { height: 5px; }
 .pb-seek::-webkit-slider-thumb {
   appearance: none;
   width: 13px; height: 13px; border-radius: 50%;

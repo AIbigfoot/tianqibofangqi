@@ -28,7 +28,9 @@ const SW_HIDE: i32 = 0;
 const SWP_NOACTIVATE: u32 = 0x0010;
 const SWP_SHOWWINDOW: u32 = 0x0040;
 const BLACK_BRUSH: i32 = 4;
+const WM_LBUTTONDOWN: u32 = 0x0201;
 const WM_LBUTTONUP: u32 = 0x0202;
+const WM_LBUTTONDBLCLK: u32 = 0x0203;
 const WM_MOUSEMOVE: u32 = 0x0200;
 const WM_KEYDOWN: u32 = 0x0100;
 const GWL_EXSTYLE: i32 = -20;
@@ -92,7 +94,12 @@ fn watched_hosts() -> &'static Mutex<HashSet<isize>> {
     WATCHED.get_or_init(|| Mutex::new(HashSet::new()))
 }
 
-/// 把键盘事件转给键盘回调；方向键不再往下传（否则 mpv 会执行自带的 seek ±60）。
+/// 这些键由页面处理（播放/暂停、5 秒/10 秒跳转、音量、静音），不能再交给 mpv。
+fn handled_vk(vk: i32) -> bool {
+    matches!(vk, 0x20 | 0x25..=0x28 | 0x4A | 0x4B | 0x4C | 0x4D)
+}
+
+/// 把键盘事件转给键盘回调。返回 true 时调用方应吞掉消息，避免 mpv 再 seek 一次。
 fn dispatch_key(hwnd: isize, vk: i32) -> bool {
     let handler = key_registry()
         .lock()
@@ -102,7 +109,33 @@ fn dispatch_key(hwnd: isize, vk: i32) -> bool {
         return false;
     };
     handler(vk);
-    (0x25..=0x28).contains(&vk)
+    handled_vk(vk)
+}
+
+fn dispatch_click(hwnd: isize) {
+    let handler = click_registry()
+        .lock()
+        .ok()
+        .and_then(|registry| registry.get(&hwnd).cloned());
+    if let Some(handler) = handler {
+        handler();
+    }
+}
+
+fn dispatch_move(hwnd: isize, x: i32, y: i32) {
+    let handler = move_registry()
+        .lock()
+        .ok()
+        .and_then(|registry| registry.get(&hwnd).cloned());
+    if let Some(handler) = handler {
+        handler(x, y);
+    }
+}
+
+fn mouse_point(lp: isize) -> (i32, i32) {
+    let x = (lp as usize & 0xffff) as u16 as i16 as i32;
+    let y = ((lp as usize >> 16) & 0xffff) as u16 as i16 as i32;
+    (x, y)
 }
 
 /// mpv 渲染子窗口的窗口过程：接管键盘，其余消息原样转给 mpv。
@@ -118,6 +151,19 @@ unsafe extern "system" fn child_wnd_proc(hwnd: Hwnd, msg: u32, wp: usize, lp: is
         dispatch_key(host, wp as i32);
         // 整个键盘都归前端：mpv 不再处理任何按键，方向键更不会被当成快进快退
         return 0;
+    }
+    // mpv 的渲染子窗口盖住宿主，点击和移动实际落在这里，不转发给宿主的话
+    // 画面上的暂停和「鼠标移动唤出控制条」都不会发生。
+    if msg == WM_LBUTTONUP {
+        dispatch_click(host);
+        return 0;
+    }
+    if msg == WM_LBUTTONDOWN || msg == WM_LBUTTONDBLCLK {
+        return 0;
+    }
+    if msg == WM_MOUSEMOVE {
+        let (x, y) = mouse_point(lp);
+        dispatch_move(host, x, y);
     }
     // 原窗口过程按函数指针保存，取回后直接调用（参数表与窗口过程一致）
     let prev: unsafe extern "system" fn(Hwnd, u32, usize, isize) -> isize =
@@ -263,31 +309,15 @@ unsafe extern "system" fn wnd_proc(hwnd: Hwnd, msg: u32, wp: usize, lp: isize) -
     // 本窗口只给 mpv 当画布；但**左键抬起**与**方向键**要转发出去，
     // 否则鼠标落在影片画面上时页面拿不到点击，方向键也会被原生窗口吞掉。
     if msg == WM_KEYDOWN {
-        // 方向键由前端统一处理（快进 / 快退 / 音量），原生窗口不再往下传
+        // 播放快捷键由前端统一处理，原生窗口不再往下传
         if dispatch_key(hwnd as isize, wp as i32) {
             return 0;
         }
     } else if msg == WM_LBUTTONUP {
-        let key = hwnd as isize;
-        let handler = click_registry()
-            .lock()
-            .ok()
-            .and_then(|registry| registry.get(&key).cloned());
-        if let Some(handler) = handler {
-            handler();
-        }
+        dispatch_click(hwnd as isize);
     } else if msg == WM_MOUSEMOVE {
-        let key = hwnd as isize;
-        let handler = move_registry()
-            .lock()
-            .ok()
-            .and_then(|registry| registry.get(&key).cloned());
-        if let Some(handler) = handler {
-            // lParam 低 16 位为 x、高 16 位为 y（客户区坐标，有符号）
-            let x = (lp as usize & 0xffff) as u16 as i16 as i32;
-            let y = ((lp as usize >> 16) & 0xffff) as u16 as i16 as i32;
-            handler(x, y);
-        }
+        let (x, y) = mouse_point(lp);
+        dispatch_move(hwnd as isize, x, y);
     }
     unsafe { DefWindowProcW(hwnd, msg, wp, lp) }
 }

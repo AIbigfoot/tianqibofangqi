@@ -2,6 +2,6 @@
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "default",
   "description": "M0 骨架的默认权限集：仅核心能力",
-  "windows": ["main", "rate-overlay", "player-bar-overlay"],
+  "windows": ["main", "rate-overlay", "player-bar-overlay", "float-panel"],
   "permissions": ["core:default", "dialog:default"]
 }

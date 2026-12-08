@@ -4,7 +4,7 @@
     <meta charset="UTF-8" />
     <title>播放控制条</title>
     <style>
-      /* 独立透明窗口：条身半透明，背后的原生视频直接透出来 */
+      /* 透明窗口浮在画面上：上沿淡出，底部一条轻渐变，不另占黑边 */
       html,
       body {
         margin: 0;
@@ -12,7 +12,7 @@
         background: transparent;
         overflow: hidden;
         font-family: "Microsoft YaHei", "PingFang SC", system-ui, sans-serif;
-        color: #e8edf5;
+        color: #f1f3f6;
         user-select: none;
       }
       .bar {
@@ -20,116 +20,197 @@
         width: 100vw;
         height: 100vh;
         display: flex;
+        flex-direction: column;
+        justify-content: flex-end;
+        padding: 0 12px 6px;
+        background: linear-gradient(to top, rgba(0, 0, 0, 0.72) 0%, rgba(0, 0, 0, 0.28) 46%, rgba(0, 0, 0, 0) 100%);
+        opacity: 1;
+        transition: opacity 0.2s ease;
+      }
+      body.bar-out .bar {
+        opacity: 0;
+      }
+      .timeline {
+        position: relative;
+        height: 14px;
+        margin: 0 2px 2px;
+        cursor: pointer;
+        display: flex;
+        align-items: flex-end;
+      }
+      .timeline-track {
+        position: relative;
+        width: 100%;
+        height: 2px;
+        border-radius: 999px;
+        background: rgba(255, 255, 255, 0.28);
+        transition: height 0.12s ease;
+      }
+      .bar:hover .timeline-track,
+      .timeline.dragging .timeline-track {
+        height: 5px;
+      }
+      .timeline-fill,
+      .timeline-hover {
+        position: absolute;
+        left: 0;
+        top: 0;
+        bottom: 0;
+        border-radius: inherit;
+        pointer-events: none;
+      }
+      .timeline-fill { background: #ff4e45; }
+      .timeline-hover { background: rgba(255, 255, 255, 0.45); }
+      .timeline-tip {
+        position: absolute;
+        bottom: 16px;
+        transform: translateX(-50%);
+        padding: 2px 6px;
+        border-radius: 2px;
+        background: rgba(0, 0, 0, 0.82);
+        color: #fff;
+        font-size: 12px;
+        font-family: ui-monospace, Consolas, monospace;
+        pointer-events: none;
+        display: none;
+        white-space: nowrap;
+      }
+      .timeline:hover .timeline-tip,
+      .timeline.dragging .timeline-tip { display: block; }
+      .row {
+        display: flex;
         align-items: center;
-        gap: 14px;
-        padding: 0 20px;
-        /* 半透明交互层：画面从底下透出来，而不是把画面挤小 */
-        background: rgba(10, 13, 19, 0.72);
-        border-top: 1px solid rgba(255, 255, 255, 0.1);
-        backdrop-filter: blur(10px);
+        gap: 4px;
+        min-height: 32px;
       }
       .title {
         flex: none;
-        max-width: 26%;
-        font-size: 13px;
-        color: #a9b3c4;
+        max-width: 18%;
+        margin-right: 6px;
+        font-size: 12px;
+        color: rgba(255, 255, 255, 0.82);
         overflow: hidden;
         text-overflow: ellipsis;
         white-space: nowrap;
       }
       .btn {
         flex: none;
-        height: 34px;
-        padding: 0 16px;
-        border: 1px solid rgba(255, 255, 255, 0.14);
-        border-radius: 8px;
-        background: rgba(255, 255, 255, 0.06);
-        color: #e8edf5;
+        height: 28px;
+        padding: 0 10px;
+        border: none;
+        border-radius: 4px;
+        background: transparent;
+        color: #f1f3f6;
         font-size: 13px;
         cursor: pointer;
       }
-      .btn:hover {
-        border-color: #4a90d9;
-      }
-      .btn.on {
-        border-color: #4a90d9;
-        background: rgba(74, 144, 217, 0.28);
-        color: #fff;
-      }
+      .btn:hover { background: rgba(255, 255, 255, 0.14); }
+      .btn.on { background: rgba(255, 255, 255, 0.18); }
       .btn.icon {
-        width: 42px;
+        width: 32px;
         padding: 0;
         display: grid;
         place-items: center;
       }
-      .btn.icon svg {
-        fill: currentColor;
-      }
-      .btn.hidden {
-        display: none;
-      }
-      .seek {
-        flex: 1;
-        min-width: 80px;
-        height: 4px;
-        appearance: none;
-        background: rgba(255, 255, 255, 0.22);
-        border-radius: 999px;
-        cursor: pointer;
-      }
-      .seek::-webkit-slider-thumb {
-        appearance: none;
-        width: 13px;
-        height: 13px;
-        border-radius: 50%;
-        background: #e0a94b;
-        border: none;
-      }
+      .btn.icon svg { fill: currentColor; }
+      .spacer { flex: 1; }
       .time {
         flex: none;
+        margin: 0 8px 0 4px;
         font-family: ui-monospace, Consolas, monospace;
         font-size: 12px;
-        color: #a9b3c4;
+        color: #f1f3f6;
+      }
+      .vol {
+        display: flex;
+        align-items: center;
+        width: 32px;
+        overflow: hidden;
+        transition: width 0.15s ease;
+      }
+      .vol:hover,
+      .vol:focus-within { width: 118px; }
+      .vol-slider {
+        width: 72px;
+        height: 3px;
+        margin: 0 6px 0 2px;
+        appearance: none;
+        background: rgba(255, 255, 255, 0.35);
+        border-radius: 999px;
+        cursor: pointer;
+        opacity: 0;
+        transition: opacity 0.15s ease;
+      }
+      .vol:hover .vol-slider,
+      .vol:focus-within .vol-slider { opacity: 1; }
+      .vol-slider::-webkit-slider-thumb {
+        appearance: none;
+        width: 11px;
+        height: 11px;
+        border-radius: 50%;
+        background: #fff;
       }
     </style>
   </head>
   <body>
     <div class="bar">
-      <div class="title" id="title">—</div>
-      <button class="btn icon" id="toggle" type="button" title="播放 / 暂停" aria-label="播放 / 暂停">
-        <svg viewBox="0 0 24 24" width="16" height="16" aria-hidden="true">
-          <rect x="6" y="4" width="4" height="16" rx="1"></rect>
-          <rect x="14" y="4" width="4" height="16" rx="1"></rect>
-        </svg>
-      </button>
-      <input id="seek" class="seek" type="range" min="0" max="1000" step="1" value="0" />
-      <div class="time" id="time">00:00 / 00:00</div>
-      <button class="btn" id="settings" type="button" title="播放器设置">设置</button>
-      <button class="btn" id="rate" type="button" title="播放倍速（0.5×–8×）">1×</button>
-      <button class="btn" id="subtitle" type="button" title="字幕菜单">字幕</button>
-      <button class="btn hidden" id="sublive" type="button" title="本片尚无字幕，可在线搜索字幕">在线字幕</button>
-      <button class="btn" id="add-multi" type="button" title="把当前影片加入多屏播放">加入多屏</button>
-      <button class="btn" id="close" type="button" title="返回海报墙">返回</button>
+      <div class="timeline" id="timeline">
+        <div class="timeline-track">
+          <div class="timeline-hover" id="hover"></div>
+          <div class="timeline-fill" id="fill"></div>
+        </div>
+        <div class="timeline-tip" id="tip">0:00</div>
+      </div>
+      <div class="row">
+        <button class="btn icon" id="toggle" type="button" title="播放 / 暂停（空格）" aria-label="播放 / 暂停">
+          <svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true">
+            <rect x="6" y="4" width="4" height="16" rx="1"></rect>
+            <rect x="14" y="4" width="4" height="16" rx="1"></rect>
+          </svg>
+        </button>
+        <div class="vol" id="vol">
+          <button class="btn icon" id="mute" type="button" title="静音（M）" aria-label="静音">
+            <svg id="vol-icon" viewBox="0 0 24 24" width="18" height="18" aria-hidden="true">
+              <path d="M4 9h4l5-4v14l-5-4H4z"></path>
+            </svg>
+          </button>
+          <input id="volume" class="vol-slider" type="range" min="0" max="100" step="1" value="100" title="音量" />
+        </div>
+        <div class="time" id="time">0:00 / 0:00</div>
+        <div class="title" id="title">—</div>
+        <div class="spacer"></div>
+        <button class="btn" id="subtitle" type="button" title="字幕">字幕</button>
+        <button class="btn" id="rate" type="button" title="倍速，当前 1×">倍速</button>
+        <button class="btn" id="more" type="button" title="更多">更多</button>
+        <button class="btn" id="close" type="button" title="返回海报墙">返回</button>
+      </div>
     </div>
     <script>
       const { listen, emit } = window.__TAURI__.event;
 
       const ICON_PAUSE =
-        '<svg viewBox="0 0 24 24" width="16" height="16" aria-hidden="true"><rect x="6" y="4" width="4" height="16" rx="1"></rect><rect x="14" y="4" width="4" height="16" rx="1"></rect></svg>';
+        '<svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true"><rect x="6" y="4" width="4" height="16" rx="1"></rect><rect x="14" y="4" width="4" height="16" rx="1"></rect></svg>';
       const ICON_PLAY =
-        '<svg viewBox="0 0 24 24" width="16" height="16" aria-hidden="true"><path d="M7 4.5v15l13-7.5z"></path></svg>';
+        '<svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true"><path d="M7 4.5v15l13-7.5z"></path></svg>';
+      const ICON_VOL =
+        '<svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true"><path d="M4 9h4l5-4v14l-5-4H4z"></path><path d="M16 9a4 4 0 010 6" fill="none" stroke="currentColor" stroke-width="1.6"></path></svg>';
+      const ICON_MUTE =
+        '<svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true"><path d="M4 9h4l5-4v14l-5-4H4z"></path><path d="M17 10l5 5M22 10l-5 5" fill="none" stroke="currentColor" stroke-width="1.6"></path></svg>';
 
       const els = {
         title: document.getElementById('title'),
         toggle: document.getElementById('toggle'),
-        seek: document.getElementById('seek'),
         time: document.getElementById('time'),
-        settings: document.getElementById('settings'),
         rate: document.getElementById('rate'),
         subtitle: document.getElementById('subtitle'),
-        sublive: document.getElementById('sublive'),
-        addMulti: document.getElementById('add-multi'),
+        more: document.getElementById('more'),
         close: document.getElementById('close'),
+        timeline: document.getElementById('timeline'),
+        fill: document.getElementById('fill'),
+        hover: document.getElementById('hover'),
+        tip: document.getElementById('tip'),
+        volume: document.getElementById('volume'),
+        mute: document.getElementById('mute'),
       };
 
       let state = {
@@ -139,7 +220,10 @@
         durationMs: 0,
         rate: '1×',
         rateOpen: false,
-        sublive: false,
+        subtitleOpen: false,
+        moreOpen: false,
+        volume: 100,
+        muted: false,
       };
       let dragging = false;
 
@@ -153,23 +237,43 @@
         return h > 0 ? `${h}:${body}` : body;
       }
 
+      function ratioAt(event) {
+        const rect = els.timeline.getBoundingClientRect();
+        if (!rect.width) return 0;
+        return Math.min(1, Math.max(0, (event.clientX - rect.left) / rect.width));
+      }
+
+      function paintProgress(positionMs) {
+        const duration = state.durationMs || 0;
+        const ratio = duration > 0 ? Math.min(1, Math.max(0, positionMs / duration)) : 0;
+        els.fill.style.width = `${ratio * 100}%`;
+        els.time.textContent = `${formatTime(positionMs)} / ${duration ? formatTime(duration) : '--:--'}`;
+      }
+
       function render() {
         if (els.title.textContent !== state.title) {
           els.title.textContent = state.title || '—';
         }
         els.toggle.innerHTML = state.paused ? ICON_PLAY : ICON_PAUSE;
-        els.toggle.title = state.paused ? '播放' : '暂停';
-        els.rate.textContent = state.rate || '1×';
+        els.toggle.title = state.paused ? '播放（空格）' : '暂停（空格）';
+        els.rate.textContent = '倍速';
+        els.rate.title = `倍速，当前 ${state.rate || '1×'}`;
         els.rate.classList.toggle('on', !!state.rateOpen);
-        els.sublive.classList.toggle('hidden', !state.sublive);
-        if (!dragging) {
-          const duration = state.durationMs || 0;
-          els.seek.value = duration > 0 ? String(Math.round((state.positionMs / duration) * 1000)) : '0';
-          els.time.textContent = `${formatTime(state.positionMs)} / ${duration ? formatTime(duration) : '--:--'}`;
+        els.subtitle.classList.toggle('on', !!state.subtitleOpen);
+        els.more.classList.toggle('on', !!state.moreOpen);
+        const muted = !!state.muted || Number(state.volume) <= 0;
+        const icon = muted ? ICON_MUTE : ICON_VOL;
+        if (els.mute.dataset.icon !== (muted ? 'mute' : 'vol')) {
+          els.mute.dataset.icon = muted ? 'mute' : 'vol';
+          els.mute.innerHTML = icon;
         }
+        els.mute.title = muted ? '取消静音（M）' : '静音（M）';
+        if (document.activeElement !== els.volume) {
+          els.volume.value = String(Math.round(Number(state.volume) || 0));
+        }
+        if (!dragging) paintProgress(state.positionMs || 0);
       }
 
-      /** 主页面是唯一的状态源：条上所有操作都以事件形式交回去执行。 */
       function send(action, value) {
         emit('player-bar-action', { action, value }).catch(() => {});
       }
@@ -179,29 +283,60 @@
         state = Object.assign({}, state, next);
         render();
       });
+      listen('player-bar-visibility', (event) => {
+        document.body.classList.toggle('bar-out', !(event && event.payload));
+      });
 
       els.toggle.addEventListener('click', () => send('toggle'));
-      els.settings.addEventListener('click', () => send('settings'));
-      els.rate.addEventListener('click', () => send('rate'));
       els.subtitle.addEventListener('click', () => send('subtitle'));
-      els.sublive.addEventListener('click', () => send('sublive'));
-      els.addMulti.addEventListener('click', () => send('add-multi'));
+      els.rate.addEventListener('click', () => send('rate'));
+      els.more.addEventListener('click', () => send('more'));
       els.close.addEventListener('click', () => send('close'));
+      els.mute.addEventListener('click', () => send('mute'));
 
-      els.seek.addEventListener('input', () => {
-        dragging = true;
+      els.volume.addEventListener('input', () => {
+        send('volume', Number(els.volume.value));
+      });
+
+      function preview(event) {
         const duration = state.durationMs || 0;
-        const position = Math.round((Number(els.seek.value) / 1000) * duration);
-        els.time.textContent = `${formatTime(position)} / ${duration ? formatTime(duration) : '--:--'}`;
+        const ratio = ratioAt(event);
+        const ms = Math.round(ratio * duration);
+        els.hover.style.width = `${ratio * 100}%`;
+        els.tip.style.left = `${ratio * 100}%`;
+        els.tip.textContent = duration ? formatTime(ms) : '0:00';
+        return ms;
+      }
+
+      els.timeline.addEventListener('mousemove', (event) => {
+        if (!dragging) preview(event);
+      });
+      els.timeline.addEventListener('pointerdown', (event) => {
+        dragging = true;
+        els.timeline.classList.add('dragging');
+        els.timeline.setPointerCapture(event.pointerId);
+        const ms = preview(event);
+        paintProgress(ms);
         send('seek-input');
       });
-      els.seek.addEventListener('change', () => {
+      els.timeline.addEventListener('pointermove', (event) => {
+        if (!dragging) return;
+        const ms = preview(event);
+        paintProgress(ms);
+      });
+      function endDrag(event) {
+        if (!dragging) return;
         dragging = false;
-        const duration = state.durationMs || 0;
-        send('seek', Math.round((Number(els.seek.value) / 1000) * duration));
+        els.timeline.classList.remove('dragging');
+        const ms = preview(event);
+        send('seek', ms);
+      }
+      els.timeline.addEventListener('pointerup', endDrag);
+      els.timeline.addEventListener('pointercancel', () => {
+        dragging = false;
+        els.timeline.classList.remove('dragging');
       });
 
-      // 指针在条上时不要让主页面把条收起来；移动即续命
       let lastAwake = 0;
       document.addEventListener('mousemove', () => {
         const now = Date.now();
@@ -213,7 +348,6 @@
       document.addEventListener('mouseleave', () => send('hover', false));
 
       render();
-      // 页面加载可能晚于主页面打开窗口：主动要一次当前状态
       send('ready');
     </script>
   </body>
