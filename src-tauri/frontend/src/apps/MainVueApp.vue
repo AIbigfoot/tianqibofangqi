@@ -239,9 +239,10 @@ function switchDockView(action: DockAction) {
   paletteModalOpen.value = false;
   privacyModalOpen.value = false;
   doctorModalOpen.value = false;
+  const closedLegacy = window.__CINEMA_LEGACY_ACTIONS__?.closeLegacyModals?.() ?? false;
 
   if (action === 'library') {
-    if (activeDockView.value === 'library') {
+    if (activeDockView.value === 'library' && !closedLegacy) {
       document.getElementById('wall')?.scrollTo({ top: 0, behavior: 'smooth' });
     } else {
       activeDockView.value = 'library';
@@ -352,6 +353,9 @@ function onGlobalKeyDown(ev: KeyboardEvent) {
   if (ev.key === 'Escape') {
     if (paletteModalOpen.value) {
       paletteModalOpen.value = false;
+      return;
+    }
+    if (window.__CINEMA_LEGACY_ACTIONS__?.closeLegacyModals?.()) {
       return;
     }
     if (privacyModalOpen.value) {

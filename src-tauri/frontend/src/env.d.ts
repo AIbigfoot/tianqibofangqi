@@ -61,6 +61,7 @@ declare global {
       onCardHoverLeave: () => void;
       onToggleSelect: (itemId: string) => void;
       onPosterLoaded: (itemId: string) => void;
+      closeLegacyModals?: () => boolean;
     };
   }
 }

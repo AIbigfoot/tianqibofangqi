@@ -7,9 +7,12 @@
 :root[data-theme='light'] {
   /* —— 经典极简白（Classic Apple Light）—— */
   --bg: #f5f5f7;
-  --bg-soft: rgba(255, 255, 255, 0.78);
+  --bg-soft: rgba(255, 255, 255, 0.84);
   --bg-card: #ffffff;
+  --bg-surface: #ffffff;
   --bg-elevated: #ffffff;
+  --bg-subtle: rgba(15, 23, 42, 0.032);
+  --bg-inset: rgba(15, 23, 42, 0.048);
   --bg-sidebar: rgba(248, 249, 252, 0.84);
   --bg-topbar: rgba(255, 255, 255, 0.76);
   --bg-pill: rgba(15, 23, 42, 0.055);
@@ -24,7 +27,8 @@
   --txt-dim: #5e636e;
   --txt-faint: #86868b;
 
-  --gold: #d98218;
+  --gold: #c9730e;
+  --yellow: #c9730e;
   --blue: #0071e3;
   --blue-hover: #0077ed;
   --blue-soft: rgba(0, 113, 227, 0.11);
@@ -52,7 +56,10 @@
   --bg: #0b0c10;
   --bg-soft: rgba(17, 19, 27, 0.84);
   --bg-card: #151822;
+  --bg-surface: #1b1f2c;
   --bg-elevated: #1b1f2c;
+  --bg-subtle: rgba(255, 255, 255, 0.032);
+  --bg-inset: rgba(0, 0, 0, 0.24);
   --bg-sidebar: rgba(15, 17, 24, 0.86);
   --bg-topbar: rgba(15, 17, 24, 0.78);
   --bg-pill: rgba(255, 255, 255, 0.065);
@@ -68,6 +75,7 @@
   --txt-faint: #6c768a;
 
   --gold: #f5b942;
+  --yellow: #f5b942;
   --blue: #5e9bff;
   --blue-hover: #78acff;
   --blue-soft: rgba(94, 155, 255, 0.18);
@@ -673,13 +681,35 @@ body {
   -webkit-backdrop-filter: blur(10px) saturate(140%);
 }
 .modal-card,
-.detail-card {
+.detail-card,
+.manage-panel {
   background: var(--cinema-glass-bg) !important;
   border: 1px solid var(--cinema-glass-border) !important;
   color: var(--txt) !important;
   border-radius: 18px !important;
   box-shadow: var(--cinema-shadow-modal) !important;
   backdrop-filter: blur(28px) saturate(170%);
+}
+.manage-panel {
+  height: min(680px, calc(100vh - 108px)) !important;
+}
+.download-panel,
+.preview-note,
+.scan-card {
+  background: var(--cinema-glass-bg) !important;
+  border: 1px solid var(--cinema-glass-border) !important;
+  color: var(--txt) !important;
+  box-shadow: var(--cinema-shadow-modal) !important;
+  backdrop-filter: blur(22px) saturate(160%);
+}
+.btn.danger {
+  border-color: color-mix(in srgb, var(--red) 38%, transparent) !important;
+  background: color-mix(in srgb, var(--red) 11%, transparent) !important;
+  color: var(--red) !important;
+}
+.btn.danger:hover:not(:disabled) {
+  border-color: var(--red) !important;
+  background: color-mix(in srgb, var(--red) 18%, transparent) !important;
 }
 .toast {
   background: var(--bg-elevated) !important;
