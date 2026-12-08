@@ -5,6 +5,7 @@
 mod commands;
 mod host_window;
 mod local_proxy;
+mod platform;
 mod player;
 mod privacy;
 mod protocol;
@@ -40,6 +41,7 @@ use commands::playback::*;
 use commands::privacy_cmd::*;
 use commands::scrape::*;
 use commands::storage::*;
+use commands::v1_hub::*;
 use player::{FactoryHandle, MpvPlayerFactory};
 use state::*;
 use store::DbStore;
@@ -184,6 +186,7 @@ fn main() {
                 player_extra_reserve: AtomicI32::new(0),
                 playback_rate: Mutex::new(1.0),
                 privacy: Arc::new(privacy::PrivacyRuntime::new(start_locked)),
+                lan_server: Mutex::new(None),
             });
 
             // 初始化系统托盘与全局老板键（失败仅告警，不阻断主应用启动）
@@ -423,6 +426,17 @@ fn main() {
             subscription_list,
             subscription_add,
             subscription_delete,
+            ai_multimodal_status,
+            ai_build_semantic_index,
+            ai_find_similar_items,
+            ai_build_visual_index,
+            ai_pick_and_search_image,
+            ai_search_by_image,
+            ai_get_energy_curve,
+            lan_server_status,
+            lan_server_start,
+            lan_server_stop,
+            check_app_update,
             privacy_status,
             privacy_set_pin,
             privacy_verify_pin,

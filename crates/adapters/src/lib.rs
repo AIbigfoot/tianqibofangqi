@@ -12,6 +12,7 @@ pub mod llm;
 pub mod media_source;
 pub mod metadata;
 pub mod mpv;
+pub mod multimodal;
 pub mod nfo;
 pub mod online_site;
 pub mod player;

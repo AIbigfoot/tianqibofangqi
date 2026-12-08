@@ -9,6 +9,7 @@ serde_json = { version = "1" }
 ureq = { version = "2", features = ["tls", "gzip"] }
 scraper = { version = "0.21" }
 encoding_rs = { version = "0.8" }
+image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp"] }
 
 [dev-dependencies]
 # 集成测试需要直接引用领域类型与端口 trait

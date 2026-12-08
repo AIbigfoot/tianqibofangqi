@@ -3,6 +3,7 @@ import { onBeforeUnmount, onMounted, ref, shallowRef } from 'vue';
 import {
   cinemaApi,
   hasTauri,
+  tauriEmit,
   tauriListen,
   type ItemView,
   type PosterSize,
@@ -157,6 +158,74 @@ onMounted(async () => {
             onlineInput.value = ev.url;
             onlineModal.classList.remove('hidden');
           }
+        }
+      }),
+    );
+    unlisteners.push(
+      await tauriListen<{ action: string; value?: string | null }>('cinema://remote-control', (cmd) => {
+        if (!cmd?.action) return;
+        const dispatchKey = (key: string) =>
+          window.dispatchEvent(new KeyboardEvent('keydown', { key, bubbles: true }));
+        switch (cmd.action) {
+          case 'dpad_up':
+            dispatchKey('ArrowUp');
+            break;
+          case 'dpad_down':
+            dispatchKey('ArrowDown');
+            break;
+          case 'dpad_left':
+            dispatchKey('ArrowLeft');
+            break;
+          case 'dpad_right':
+            dispatchKey('ArrowRight');
+            break;
+          case 'dpad_ok':
+            dispatchKey('Enter');
+            break;
+          case 'dpad_back':
+            dispatchKey('Escape');
+            break;
+          case 'play_pause':
+            dispatchKey(' ');
+            break;
+          case 'seek_rel': {
+            const sec = Number(cmd.value || 0);
+            dispatchKey(sec >= 0 ? 'ArrowRight' : 'ArrowLeft');
+            break;
+          }
+          case 'volume_delta': {
+            const d = Number(cmd.value || 0);
+            dispatchKey(d >= 0 ? 'ArrowUp' : 'ArrowDown');
+            break;
+          }
+          case 'mute':
+            dispatchKey('m');
+            break;
+          case 'fullscreen':
+            dispatchKey('F10');
+            break;
+          case 'sub_toggle':
+            void tauriEmit('player-bar-action', { action: 'subtitle-toggle' }).catch(() => {});
+            break;
+          case 'play_item':
+            if (cmd.value) {
+              showLocalToast('📱 收到手机端投屏播放请求');
+              const target =
+                wallItems.value.find((it) => it.id === cmd.value) || {
+                  id: cmd.value,
+                  title: '',
+                  durationMs: null,
+                  positionMs: 0,
+                  resumePercent: null,
+                  watched: false,
+                  missing: false,
+                  hasPoster: false,
+                  episodeNote: null,
+                  downloadState: null,
+                };
+              handleCardClick(target);
+            }
+            break;
         }
       }),
     );

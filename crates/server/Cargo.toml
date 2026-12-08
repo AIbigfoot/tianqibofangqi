@@ -1,0 +1,15 @@
+[package]
+name = "cinema-server"
+version.workspace = true
+edition.workspace = true
+description = "AI Cinema 无头服务端：局域网/NAS 媒体库 API、HTTP Range 串流、手机平板 PWA 与客厅无线遥控器"
+
+[dependencies]
+cinema-domain = { workspace = true }
+cinema-infra = { workspace = true }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[[bin]]
+name = "cinema-server"
+path = "src/main.rs"

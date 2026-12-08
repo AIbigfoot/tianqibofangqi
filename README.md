@@ -4,8 +4,10 @@
 > 为本地海量片库与多源视听爱好者打造的原生桌面私人超级影院。
 
 [![CI & Release](https://github.com/AIbigfoot/tianqibofangqi/actions/workflows/ci-release.yml/badge.svg)](https://github.com/AIbigfoot/tianqibofangqi/actions/workflows/ci-release.yml)
+![Version](https://img.shields.io/badge/Release-v1.0.0-brightgreen)
 ![Rust](https://img.shields.io/badge/Rust-1.80%2B-orange?logo=rust)
 ![Tauri](https://img.shields.io/badge/Tauri-v2-24C8DB?logo=tauri)
+![Vue](https://img.shields.io/badge/Frontend-Vue%203%20%2B%20TS%20%2B%20Vite-42b883?logo=vuedotjs)
 ![Engine](https://img.shields.io/badge/Player-libmpv%20GPU%20HWDEC-purple)
 
 ---
@@ -69,6 +71,19 @@ powershell -ExecutionPolicy Bypass -File scripts/dev-sandbox.ps1 -Run
 
 > **数据目录指定**：支持通过环境变量 `CINEMA_DATA_DIR` 指定元数据根目录（含 `cinema.db`、`posters/`、`thumbs/`、`shots/`、`trailers/`）。生产库快照备份可使用 `scripts/backup-db.ps1`。
 
+### 方式三：一核多端 NAS / Docker 部署与手机遥控（`cinema-server`）
+
+除桌面端内置「一键开启局域网服务（✨ AI 大脑 → 📡 多端串流 / 遥控）」外，还可将同一核心以极轻无头服务部署在群晖/威联通/Linux NAS：
+
+```bash
+# 使用 Docker Compose 启动无头服务端（默认端口 8765）
+docker compose up -d --build
+```
+
+同一局域网下用手机 / iPad 浏览器打开 `http://<局域网IP>:8765`，即可：
+- 浏览万级海报墙，原生 **HTTP Range (`206 Partial Content`)** 零转码流畅拖拽播放；
+- 切换到 **🎮 客厅无线遥控器** 操控桌面端播放与 F10 HTPC 影院模式，或将手机选中的影片一键投屏到电脑端播放。
+
 ---
 
 ## 演进路线图（Roadmap）
@@ -79,10 +94,10 @@ powershell -ExecutionPolicy Bypass -File scripts/dev-sandbox.ps1 -Run
 - [x] **Step 3 (v0.4.0)**：真·端侧 GPU 实时双语 AI 字幕（Whisper.cpp Vulkan/CUDA 热驻服务 / SenseVoice + 模型管理器 + `.srt/.ass` 双语导出）+ AI 自然语言搜片 + 翻译与同义标签归一 + 代理多引擎联网搜索
 - [x] **Step 4 (v0.5.0)**：内置 GLSL 画质预设（Anime4K / CAS / HDR / 暗部提亮）+ 实时 EQ/旋转/A-B循环/高清截图、进度条 WebP 雪碧图预览、时间点书签（v11）、F10 手柄原生适配与 Cinema Doctor 体检面板
 - [x] **Step 5 (v0.8.0)**：WebDAV/NAS 云盘源、Kodi/Emby 标准 `.nfo` 双向互通、去重与 Dry-Run 安全重命名工作台、qBittorrent/Aria2 下载闭环与油猴脚本、Bangumi/TMDB 多源刮削 + 内置登录窗、声明式站点插件引擎 + 本地 Range 流式代理 + 追更订阅（v12）
-- [ ] **Step 6 (v1.0.0)**：`sqlite-vec` + CLIP 以图搜帧、AI 高能进度条、`cinema-server`（NAS / 手机 PWA 串流与大屏遥控器）
+- [x] **Step 6 (v1.0.0)**：多模态 AI 向量索引（语义相似推荐 + 视觉指纹「以图搜片」、schema v13）、AI 时间轴高能曲线与一键空降峰值、一核多端 `cinema-server`（无头 NAS/Docker 服务 + 手机平板 PWA 原画串流 + 客厅无线遥控器）、跨平台抽象边界与版本更新检查
 
 ---
 
 ## English Summary
 
-**AI Cinema (`tianqibofangqi`)** is a native Windows desktop home theater powered by a **4-layer hexagonal Rust workspace**, **Tauri v2**, **SQLite (FTS5)**, and **native `libmpv` with GPU hardware decoding**. Key differentiators include synchronized multi-screen playback, an immersive `F10` HTPC console mode, zero-copy WebP thumbnail streaming (`cinema-asset://`), global Boss Key + PIN lock + OS keyring secret storage, and an upcoming local GPU real-time bilingual AI subtitle engine.
+**AI Cinema (`tianqibofangqi`) v1.0.0** is a flagship native desktop & LAN home theater powered by a **hexagonal Rust workspace**, **Tauri v2**, **Vue 3 + TypeScript + Vite**, **SQLite (FTS5)**, and **native `libmpv` GPU hardware decoding**. Highlights include synchronized multi-screen playback, GLSL Anime4K/CAS shaders, local GPU real-time bilingual AI subtitles, multimodal semantic & visual image search, AI timeline energy curves, WebDAV/NFO/qBittorrent/Aria2/declarative source plugins, and an embedded + Docker-ready `cinema-server` with Mobile PWA streaming and a living-room wireless remote.

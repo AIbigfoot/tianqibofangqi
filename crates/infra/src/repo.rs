@@ -1907,3 +1907,180 @@ impl SubscriptionRepo {
         Ok(n)
     }
 }
+
+// ---------------------------------------------------------------------------
+// item_embedding & item_energy_curve（多模态 AI 向量 + 高能曲线 · Step 6 v1.0.0）
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone)]
+pub struct EmbeddingRow {
+    pub item_id: String,
+    pub kind: String,
+    pub dim: usize,
+    pub vector: Vec<f32>,
+    pub model: String,
+    pub updated_at: i64,
+}
+
+fn encode_f32_le(v: &[f32]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(v.len() * 4);
+    for &x in v {
+        out.extend_from_slice(&x.to_le_bytes());
+    }
+    out
+}
+
+fn decode_f32_le(bytes: &[u8]) -> Vec<f32> {
+    bytes
+        .chunks_exact(4)
+        .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+        .collect()
+}
+
+pub struct EmbeddingRepo;
+
+impl EmbeddingRepo {
+    pub fn upsert(
+        conn: &Connection,
+        item_id: &str,
+        kind: &str,
+        vector: &[f32],
+        model: &str,
+    ) -> Result<()> {
+        let blob = encode_f32_le(vector);
+        conn.execute(
+            "INSERT INTO item_embedding (item_id, kind, dim, vector, model, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+             ON CONFLICT(item_id, kind) DO UPDATE SET
+               dim = excluded.dim,
+               vector = excluded.vector,
+               model = excluded.model,
+               updated_at = excluded.updated_at",
+            params![item_id, kind, vector.len() as i64, blob, model, now_ms()],
+        )?;
+        Ok(())
+    }
+
+    pub fn get(conn: &Connection, item_id: &str, kind: &str) -> Result<Option<EmbeddingRow>> {
+        let row = conn
+            .query_row(
+                "SELECT item_id, kind, dim, vector, model, updated_at
+                 FROM item_embedding WHERE item_id = ?1 AND kind = ?2",
+                params![item_id, kind],
+                |r| {
+                    let blob: Vec<u8> = r.get(3)?;
+                    Ok(EmbeddingRow {
+                        item_id: r.get(0)?,
+                        kind: r.get(1)?,
+                        dim: r.get::<_, i64>(2)?.max(0) as usize,
+                        vector: decode_f32_le(&blob),
+                        model: r.get(4)?,
+                        updated_at: r.get(5)?,
+                    })
+                },
+            )
+            .optional()?;
+        Ok(row)
+    }
+
+    pub fn list_by_kind(conn: &Connection, kind: &str) -> Result<Vec<EmbeddingRow>> {
+        let mut stmt = conn.prepare(
+            "SELECT item_id, kind, dim, vector, model, updated_at
+             FROM item_embedding WHERE kind = ?1",
+        )?;
+        let rows = stmt.query_map(params![kind], |r| {
+            let blob: Vec<u8> = r.get(3)?;
+            Ok(EmbeddingRow {
+                item_id: r.get(0)?,
+                kind: r.get(1)?,
+                dim: r.get::<_, i64>(2)?.max(0) as usize,
+                vector: decode_f32_le(&blob),
+                model: r.get(4)?,
+                updated_at: r.get(5)?,
+            })
+        })?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    pub fn count_by_kind(conn: &Connection, kind: &str) -> Result<usize> {
+        let n: i64 = conn.query_row(
+            "SELECT count(*) FROM item_embedding WHERE kind = ?1",
+            params![kind],
+            |r| r.get(0),
+        )?;
+        Ok(n.max(0) as usize)
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct EnergyCurveRow {
+    pub item_id: String,
+    pub buckets: Vec<f32>,
+    pub peak_ms: i64,
+    pub peak_score: f32,
+    pub duration_ms: i64,
+    pub source: String,
+    pub updated_at: i64,
+}
+
+pub struct EnergyCurveRepo;
+
+impl EnergyCurveRepo {
+    pub fn upsert(conn: &Connection, row: &EnergyCurveRow) -> Result<()> {
+        let json = serde_json::to_string(&row.buckets).unwrap_or_else(|_| "[]".into());
+        conn.execute(
+            "INSERT INTO item_energy_curve (item_id, buckets_json, peak_ms, peak_score, duration_ms, source, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+             ON CONFLICT(item_id) DO UPDATE SET
+               buckets_json = excluded.buckets_json,
+               peak_ms = excluded.peak_ms,
+               peak_score = excluded.peak_score,
+               duration_ms = excluded.duration_ms,
+               source = excluded.source,
+               updated_at = excluded.updated_at",
+            params![
+                row.item_id,
+                json,
+                row.peak_ms,
+                row.peak_score as f64,
+                row.duration_ms,
+                row.source,
+                now_ms(),
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn get(conn: &Connection, item_id: &str) -> Result<Option<EnergyCurveRow>> {
+        let row = conn
+            .query_row(
+                "SELECT item_id, buckets_json, peak_ms, peak_score, duration_ms, source, updated_at
+                 FROM item_energy_curve WHERE item_id = ?1",
+                params![item_id],
+                |r| {
+                    let json: String = r.get(1)?;
+                    let buckets: Vec<f32> = serde_json::from_str(&json).unwrap_or_default();
+                    Ok(EnergyCurveRow {
+                        item_id: r.get(0)?,
+                        buckets,
+                        peak_ms: r.get(2)?,
+                        peak_score: r.get::<_, f64>(3)? as f32,
+                        duration_ms: r.get(4)?,
+                        source: r.get(5)?,
+                        updated_at: r.get(6)?,
+                    })
+                },
+            )
+            .optional()?;
+        Ok(row)
+    }
+
+    pub fn count(conn: &Connection) -> Result<usize> {
+        let n: i64 = conn.query_row("SELECT count(*) FROM item_energy_curve", [], |r| r.get(0))?;
+        Ok(n.max(0) as usize)
+    }
+}

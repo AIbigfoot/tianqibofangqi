@@ -488,3 +488,85 @@ export const ecoApi = {
     tauriInvoke<SubscriptionView>('subscription_add', { kind, name, query, pluginId }),
   subscriptionDelete: (id: string) => tauriInvoke<number>('subscription_delete', { id }),
 };
+
+// ---------------------------------------------------------------------------
+// Step 6 (v1.0.0): 多模态 AI + 一核多端局域网服务 + 平台更新检查
+// ---------------------------------------------------------------------------
+
+export interface MultimodalStatusView {
+  totalItems: number;
+  textIndexed: number;
+  visualIndexed: number;
+  energyCurves: number;
+}
+
+export interface SimilarItemView {
+  score: number;
+  item: ItemView;
+}
+
+export interface IndexBuildReport {
+  indexed: number;
+  skipped: number;
+  total: number;
+  elapsedMs: number;
+}
+
+export interface EnergyCurveView {
+  itemId: string;
+  buckets: number[];
+  peakMs: number;
+  peakScore: number;
+  durationMs: number;
+  source: string;
+}
+
+export interface LanServerStatusView {
+  running: boolean;
+  port: number;
+  lanIp: string;
+  lanUrl: string;
+  pin: string;
+}
+
+export interface PlatformInfoView {
+  os: string;
+  arch: string;
+  version: string;
+  hwdecRecommended: string;
+  keyringBackend: string;
+}
+
+export interface AppUpdateView {
+  currentVersion: string;
+  latestVersion: string | null;
+  hasUpdate: boolean;
+  releaseUrl: string | null;
+  notes: string | null;
+  platform: PlatformInfoView;
+  message: string;
+}
+
+export const v1Api = {
+  multimodalStatus: () => tauriInvoke<MultimodalStatusView>('ai_multimodal_status'),
+  buildSemanticIndex: () => tauriInvoke<IndexBuildReport>('ai_build_semantic_index'),
+  findSimilarItems: (
+    itemId: string | null,
+    queryText: string | null,
+    topK = 24,
+  ) =>
+    tauriInvoke<SimilarItemView[]>('ai_find_similar_items', { itemId, queryText, topK }),
+  buildVisualIndex: (maxBatch = 1200) =>
+    tauriInvoke<IndexBuildReport>('ai_build_visual_index', { maxBatch }),
+  pickAndSearchImage: (topK = 24) =>
+    tauriInvoke<SimilarItemView[]>('ai_pick_and_search_image', { topK }),
+  getEnergyCurve: (itemId: string, forceRecompute = false) =>
+    tauriInvoke<EnergyCurveView>('ai_get_energy_curve', { itemId, forceRecompute }),
+
+  lanServerStatus: () => tauriInvoke<LanServerStatusView>('lan_server_status'),
+  lanServerStart: (port: number, pin: string) =>
+    tauriInvoke<LanServerStatusView>('lan_server_start', { port, pin: pin || null }),
+  lanServerStop: () => tauriInvoke<LanServerStatusView>('lan_server_stop'),
+
+  checkAppUpdate: () => tauriInvoke<AppUpdateView>('check_app_update'),
+};

@@ -10,3 +10,4 @@ pub(crate) mod playback;
 pub(crate) mod privacy_cmd;
 pub(crate) mod scrape;
 pub(crate) mod storage;
+pub(crate) mod v1_hub;
