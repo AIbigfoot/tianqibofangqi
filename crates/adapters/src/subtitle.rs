@@ -15,7 +15,7 @@ use std::net::{Shutdown, TcpStream};
 use std::path::PathBuf;
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant};
 
 use cinema_domain::error::{PortError, Result};
@@ -171,19 +171,75 @@ impl SubtitleEngine for LocalAsrSubtitleEngine {
     }
 }
 
+/// 运行期动态覆盖项（由桌面端在切换模型、更新 LLM 密钥或切换影片时写入，
+/// 无需重建引擎注册表即可在下一次字幕会话生效）。
+#[derive(Debug, Clone, Default)]
+pub struct LocalAsrRuntimeOverride {
+    pub model_path: Option<String>,
+    pub engine_dir: Option<String>,
+    pub server_url: Option<String>,
+    pub llm_base: Option<String>,
+    pub llm_key: Option<String>,
+    pub llm_model: Option<String>,
+    pub glossary: Option<String>,
+}
+
+fn runtime_override_cell() -> &'static RwLock<LocalAsrRuntimeOverride> {
+    static CELL: OnceLock<RwLock<LocalAsrRuntimeOverride>> = OnceLock::new();
+    CELL.get_or_init(|| RwLock::new(LocalAsrRuntimeOverride::default()))
+}
+
+pub fn set_local_asr_override(ov: LocalAsrRuntimeOverride) {
+    if let Ok(mut guard) = runtime_override_cell().write() {
+        *guard = ov;
+    }
+}
+
+pub fn local_asr_override() -> LocalAsrRuntimeOverride {
+    runtime_override_cell()
+        .read()
+        .map(|g| g.clone())
+        .unwrap_or_default()
+}
+
 /// 启动本地子进程会话。
 fn start_local(
     asr: &LocalAsrConfig,
     session: SessionCfg,
     audio: Box<dyn AudioTap>,
 ) -> Result<Box<dyn SessionHandle>> {
+    let ov = local_asr_override();
     let mut command = Command::new(&asr.program);
     command.arg("--backend").arg(&asr.backend);
     if let Some(script) = &asr.script {
         command.arg("--script").arg(script);
     }
-    if let Some(model) = &asr.model {
-        command.arg("--model").arg(model);
+    let effective_model = asr.model.as_deref().or(ov.model_path.as_deref());
+    if let Some(model) = effective_model {
+        if !model.trim().is_empty() {
+            command.arg("--model").arg(model);
+        }
+    }
+    if let Some(dir) = ov.engine_dir.as_deref().filter(|s| !s.trim().is_empty()) {
+        command.arg("--engine-dir").arg(dir);
+    }
+    if let Some(url) = ov.server_url.as_deref().filter(|s| !s.trim().is_empty()) {
+        command.env("CINEMA_ASR_SERVER_URL", url);
+    }
+    // 大模型密钥经子进程环境变量下发，避免暴露在命令行参数中
+    if let (Some(base), Some(key), Some(model)) = (
+        ov.llm_base.as_deref(),
+        ov.llm_key.as_deref(),
+        ov.llm_model.as_deref(),
+    ) {
+        if !base.trim().is_empty() && !key.trim().is_empty() && !model.trim().is_empty() {
+            command.env("CINEMA_ASR_LLM_BASE", base);
+            command.env("CINEMA_ASR_LLM_KEY", key);
+            command.env("CINEMA_ASR_LLM_MODEL", model);
+        }
+    }
+    if let Some(glossary) = ov.glossary.as_deref().filter(|s| !s.trim().is_empty()) {
+        command.env("CINEMA_ASR_GLOSSARY", glossary);
     }
     command
         .arg("--origin")
@@ -198,6 +254,12 @@ fn start_local(
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        command.creation_flags(CREATE_NO_WINDOW);
+    }
 
     let mut child = command
         .spawn()

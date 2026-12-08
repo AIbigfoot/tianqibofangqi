@@ -11,6 +11,7 @@ import {
 import VirtualPosterGrid from '@/components/VirtualPosterGrid.vue';
 import PinLockOverlay from '@/components/PinLockOverlay.vue';
 import PrivacyShieldModal from '@/components/PrivacyShieldModal.vue';
+import AiHubModal from '@/components/AiHubModal.vue';
 
 const wallItems = shallowRef<ItemView[]>([]);
 const wallTotal = ref(0);
@@ -21,6 +22,7 @@ const selectMode = ref(false);
 const selectedSet = shallowRef<Set<string>>(new Set());
 
 const privacyModalOpen = ref(false);
+const aiHubModalOpen = ref(false);
 const privacyStatus = ref<PrivacyStatusView>({
   pinEnabled: false,
   locked: false,
@@ -103,8 +105,17 @@ window.__CINEMA_VUE__ = {
   openPrivacyModal() {
     privacyModalOpen.value = true;
   },
+  openAiHubModal() {
+    aiHubModalOpen.value = true;
+  },
   syncPrivacyLock,
 };
+
+function onApplyAiSearch(items: ItemView[], total: number, explanation: string) {
+  wallItems.value = items;
+  wallTotal.value = total;
+  showLocalToast(`${explanation}（命中 ${total} 部）`);
+}
 
 onMounted(async () => {
 
@@ -175,6 +186,14 @@ onBeforeUnmount(() => {
     :status="privacyStatus"
     @close="privacyModalOpen = false"
     @updated="(st) => (privacyStatus = st)"
+    @toast="showLocalToast"
+  />
+
+  <!-- AI 影院大脑控制中心（GPU ASR 模型管理 / 自然语言搜片 / 标签归一 / 代理联网） -->
+  <AiHubModal
+    :visible="aiHubModalOpen"
+    @close="aiHubModalOpen = false"
+    @apply-search-results="onApplyAiSearch"
     @toast="showLocalToast"
   />
 
