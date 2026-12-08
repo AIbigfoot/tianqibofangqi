@@ -625,6 +625,70 @@ impl MediaItemRepo {
         Ok(n as u64)
     }
 
+    /// 某源最近更新的条目（id, 标题），供库管理列出。刷新源只追加/合并，不改这条查询的语义。
+    pub fn recent_titles(
+        conn: &Connection,
+        source_id: &SourceId,
+        limit: u32,
+    ) -> Result<Vec<(String, String)>> {
+        let mut stmt = conn.prepare(
+            "SELECT id, title FROM media_item
+             WHERE source_id = ?1
+             ORDER BY updated_at DESC
+             LIMIT ?2",
+        )?;
+        let rows = stmt.query_map(params![source_id.as_str(), limit], |row| {
+            Ok((row.get(0)?, row.get(1)?))
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    /// 某源里「带 / 不带」指定标签取值的最近条目。
+    ///
+    /// 维度与取值都是参数：库管理用它区分「已下载」和「仍在线」，仓储本身不写死取值。
+    pub fn recent_titles_by_tag(
+        conn: &Connection,
+        source_id: &SourceId,
+        dimension_id: &str,
+        tag_name: &str,
+        present: bool,
+        limit: u32,
+    ) -> Result<Vec<(String, String)>> {
+        let sql = if present {
+            "SELECT m.id, m.title FROM media_item m
+             WHERE m.source_id = ?1 AND EXISTS (
+               SELECT 1 FROM item_tag it
+               JOIN tag t ON t.id = it.tag_id
+               WHERE it.item_id = m.id AND t.dimension_id = ?2 AND t.name = ?3
+             )
+             ORDER BY m.updated_at DESC
+             LIMIT ?4"
+        } else {
+            "SELECT m.id, m.title FROM media_item m
+             WHERE m.source_id = ?1 AND NOT EXISTS (
+               SELECT 1 FROM item_tag it
+               JOIN tag t ON t.id = it.tag_id
+               WHERE it.item_id = m.id AND t.dimension_id = ?2 AND t.name = ?3
+             )
+             ORDER BY m.updated_at DESC
+             LIMIT ?4"
+        };
+        let mut stmt = conn.prepare(sql)?;
+        let rows = stmt.query_map(
+            params![source_id.as_str(), dimension_id, tag_name, limit],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
     /// 批量移除条目，返回实际删除的条数。
     ///
     /// **只删库内记录，绝不动磁盘文件**——这是「清除入库」与「删除视频」的分界线。
@@ -1403,6 +1467,43 @@ mod tests {
         let stored = MediaItemRepo::get(db.conn(), &first).unwrap().unwrap();
         assert_eq!(stored.title, "第一部", "重复扫描不得覆盖既有标题");
         assert_eq!(stored.rel_path.as_deref(), Some("a/c.mp4"), "路径应跟随文件更新");
+    }
+
+    /// 刷新在线源会再次 UPSERT 同一稳定键。进度和「已下载」标签必须留在原条目上。
+    #[test]
+    fn rescan_keeps_progress_and_named_tag() {
+        use cinema_domain::ports::tag_dimension::TagDimensionDef;
+        use cinema_domain::tagging::{DIM_DOWNLOAD, DOWNLOAD_DONE};
+
+        use crate::tag_repo::{DimensionRepo, ItemTagRepo, TagOrigin, TagRepo};
+
+        let db = db();
+        MediaSourceRepo::upsert(db.conn(), &sample_source()).expect("写入源");
+        DimensionRepo::seed(db.conn(), &TagDimensionDef::builtin_defaults()).expect("播种维度");
+        let id = MediaItemRepo::upsert(db.conn(), &sample_item("src-1|https://ex/a", "第一部"))
+            .expect("首次入库");
+        PlaybackRepo::put(
+            db.conn(),
+            &id,
+            Progress {
+                position_ms: 12_000,
+                duration_ms: Some(90_000),
+            },
+        )
+        .expect("写入进度");
+        let tag_id = TagRepo::ensure(db.conn(), DIM_DOWNLOAD, DOWNLOAD_DONE, &[]).expect("建标签");
+        ItemTagRepo::set(db.conn(), &id, &tag_id, TagOrigin::Derived, false).expect("标已下载");
+
+        let again = MediaItemRepo::upsert(db.conn(), &sample_item("src-1|https://ex/a", "刷新后的标题"))
+            .expect("刷新合并");
+        assert_eq!(again, id, "刷新必须复用原条目");
+        let progress = PlaybackRepo::get(db.conn(), &id).expect("读进度").expect("进度还在");
+        assert_eq!(progress.position_ms, 12_000);
+        let tagged = ItemTagRepo::item_ids_named(db.conn(), DIM_DOWNLOAD, DOWNLOAD_DONE).expect("读标签");
+        assert_eq!(tagged, vec![id.as_str().to_string()]);
+        let counts =
+            ItemTagRepo::counts_named_by_source(db.conn(), DIM_DOWNLOAD, DOWNLOAD_DONE).expect("计数");
+        assert_eq!(counts, vec![("src-1".to_string(), 1)]);
     }
 
     #[test]
