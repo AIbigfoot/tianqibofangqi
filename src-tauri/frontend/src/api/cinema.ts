@@ -49,7 +49,10 @@ export interface PlayerBarState {
   durationMs?: number;
   volume?: number;
   rate?: number;
+  forwardSeconds?: number;
+  pictureOpen?: boolean;
   subtitleOpen?: boolean;
+  settingsOpen?: boolean;
   moreOpen?: boolean;
   rateOpen?: boolean;
 }
@@ -78,7 +81,7 @@ export interface FloatEngineItem {
 
 export interface FloatPanelPayload {
   kind: 'more' | 'settings' | 'subtitle' | 'picture' | 'privacy' | 'failure' | 'external';
-  settings?: { forward?: number; delay?: number; sound?: boolean };
+  settings?: { forward?: number; delay?: number; sound?: boolean; rate?: number };
   picture?: {
     itemId?: string | null;
     positionMs?: number;
@@ -705,6 +708,21 @@ export interface BtStreamPlayView {
   streamUrl: string;
 }
 
+export interface VideoDownloadSettingsView {
+  videoDir: string;
+  speedLimitKbps: number;
+  autoImport: boolean;
+}
+
+export interface TorrentFileItemView {
+  index: number;
+  name: string;
+  length: number;
+  included: boolean;
+  isVideo: boolean;
+  isSubtitle: boolean;
+}
+
 export const dlApi = {
   parseLinks: (rawText: string) => tauriInvoke<ParsedLinkView[]>('dl_parse_links', { rawText }),
   submitLinks: (rawText: string, preferAlist = false) =>
@@ -723,4 +741,18 @@ export const dlApi = {
       targetPath,
       tool,
     }),
+  videoSettings: () => tauriInvoke<VideoDownloadSettingsView>('dl_video_settings'),
+  pickVideoDownloadDir: () =>
+    tauriInvoke<VideoDownloadSettingsView | null>('dl_pick_video_download_dir'),
+  saveVideoSettings: (videoDir: string, speedLimitKbps: number, autoImport: boolean) =>
+    tauriInvoke<VideoDownloadSettingsView>('dl_save_video_settings', {
+      videoDir,
+      speedLimitKbps,
+      autoImport,
+    }),
+  torrentFiles: (taskId: string) =>
+    tauriInvoke<TorrentFileItemView[]>('dl_torrent_files', { taskId }),
+  updateTorrentFiles: (taskId: string, onlyFiles: number[]) =>
+    tauriInvoke<number>('dl_update_torrent_files', { taskId, onlyFiles }),
+  importVideoDirToLibrary: () => tauriInvoke<number>('dl_import_video_dir_to_library'),
 };

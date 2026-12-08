@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, ref, watch } from 'vue';
+import { computed, nextTick, onMounted, ref, watch } from 'vue';
 import { assetUrl, formatDuration, hueOf, type ItemView } from '@/api/cinema';
 
 const props = defineProps<{
@@ -19,8 +19,18 @@ const emit = defineEmits<{
 }>();
 
 const cardRef = ref<HTMLElement | null>(null);
+const imgRef = ref<HTMLImageElement | null>(null);
 const imgHidden = ref(false);
-const imgLoaded = ref(false);
+const imgLoaded = ref(true);
+
+function syncCachedImgState() {
+  const el = imgRef.value;
+  if (el && el.complete && el.naturalWidth > 0) {
+    imgHidden.value = false;
+    imgLoaded.value = true;
+    emit('posterLoaded', props.item.id);
+  }
+}
 
 const hue = computed(() => hueOf(props.item.id));
 
@@ -54,9 +64,14 @@ watch(
   () => [props.item.id, props.coverGen],
   () => {
     imgHidden.value = false;
-    imgLoaded.value = false;
+    imgLoaded.value = true;
+    void nextTick(syncCachedImgState);
   },
 );
+
+onMounted(() => {
+  syncCachedImgState();
+});
 
 watch(
   () => props.retryTick,
@@ -109,9 +124,9 @@ function onMouseLeave() {
     <div class="vwall-poster" :style="{ background: placeholderBg }">
       <img
         v-if="item.hasPoster && !imgHidden"
+        ref="imgRef"
         :src="posterSrc"
         :alt="item.title"
-        loading="lazy"
         decoding="async"
         :style="{ opacity: imgLoaded ? 1 : 0 }"
         @load="onImgLoad"

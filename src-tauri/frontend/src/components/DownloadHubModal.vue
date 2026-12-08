@@ -6,7 +6,9 @@ import {
   dlApi,
   type AlistSettingsView,
   type ParsedLinkView,
+  type TorrentFileItemView,
   type UnifiedDownloadTaskView,
+  type VideoDownloadSettingsView,
 } from '@/api/cinema';
 
 const props = defineProps<{
@@ -17,6 +19,7 @@ const emit = defineEmits<{
   close: [];
   playStream: [itemId: string, title: string];
   activeCountChange: [count: number];
+  libraryChanged: [];
   toast: [msg: string];
 }>();
 
@@ -32,6 +35,22 @@ const parsedPreview = ref<ParsedLinkView[]>([]);
 const submitting = ref(false);
 const preferAlist = ref(false);
 const tasks = ref<UnifiedDownloadTaskView[]>([]);
+const clipboardHint = ref('');
+
+// 独立视频下载目录配置（与元数据/杂项下载完全解耦）
+const videoCfg = ref<VideoDownloadSettingsView>({
+  videoDir: '',
+  speedLimitKbps: 0,
+  autoImport: true,
+});
+const importingDir = ref(false);
+
+// BT/磁链选择性单文件下载抽屉状态
+const filePickerTaskId = ref<string | null>(null);
+const filePickerLoading = ref(false);
+const filePickerSaving = ref(false);
+const filePickerItems = ref<TorrentFileItemView[]>([]);
+const filePickerSelected = ref<Set<number>>(new Set());
 
 const alist = ref<AlistSettingsView>({
   endpoint: '',
@@ -100,6 +119,132 @@ async function loadAlist() {
     alist.value = await dlApi.alistSettings();
   } catch {
     /* ignore */
+  }
+}
+
+async function loadVideoSettings() {
+  try {
+    videoCfg.value = await dlApi.videoSettings();
+  } catch {
+    /* ignore */
+  }
+}
+
+async function pickVideoDir() {
+  try {
+    const next = await dlApi.pickVideoDownloadDir();
+    if (next) {
+      videoCfg.value = next;
+      emit('toast', `🎬 视频专属下载目录已更新：${next.videoDir}`);
+    }
+  } catch (err) {
+    emit('toast', String(err));
+  }
+}
+
+async function updateVideoSettings(speedKbps: number, autoImport: boolean) {
+  try {
+    videoCfg.value = await dlApi.saveVideoSettings(videoCfg.value.videoDir, speedKbps, autoImport);
+    const limitTxt = speedKbps > 0 ? `${(speedKbps / 1024).toFixed(speedKbps % 1024 === 0 ? 0 : 1)} MB/s` : '不限速';
+    emit('toast', `下载设置已生效（限速：${limitTxt}）`);
+  } catch (err) {
+    emit('toast', String(err));
+  }
+}
+
+async function scanVideoDirToLibrary() {
+  if (importingDir.value) return;
+  importingDir.value = true;
+  try {
+    const added = await dlApi.importVideoDirToLibrary();
+    emit('toast', added > 0 ? `📥 已将视频下载目录扫描入库（新增 ${added} 部影片）` : '📥 视频下载目录已同步入库，暂无新增影片');
+    emit('libraryChanged');
+  } catch (err) {
+    emit('toast', String(err));
+  } finally {
+    importingDir.value = false;
+  }
+}
+
+async function detectClipboardLinks() {
+  try {
+    const txt = (await navigator.clipboard?.readText())?.trim() || '';
+    if (!txt || txt === linkText.value.trim()) {
+      clipboardHint.value = '';
+      return;
+    }
+    const lines = txt
+      .split(/\r?\n/)
+      .map((l) => l.trim())
+      .filter((l) => /^(magnet:\?|ed2k:\/\/)/i.test(l));
+    clipboardHint.value = lines.length ? lines.join('\n') : '';
+  } catch {
+    clipboardHint.value = '';
+  }
+}
+
+function applyClipboardHint() {
+  if (!clipboardHint.value) return;
+  linkText.value = linkText.value.trim()
+    ? `${linkText.value.trim()}\n${clipboardHint.value}`
+    : clipboardHint.value;
+  clipboardHint.value = '';
+}
+
+async function toggleFilePicker(task: UnifiedDownloadTaskView) {
+  if (filePickerTaskId.value === task.id) {
+    filePickerTaskId.value = null;
+    return;
+  }
+  filePickerTaskId.value = task.id;
+  filePickerLoading.value = true;
+  filePickerItems.value = [];
+  try {
+    const list = await dlApi.torrentFiles(task.id);
+    filePickerItems.value = list;
+    filePickerSelected.value = new Set(list.filter((f) => f.included).map((f) => f.index));
+  } catch (err) {
+    emit('toast', String(err));
+    filePickerTaskId.value = null;
+  } finally {
+    filePickerLoading.value = false;
+  }
+}
+
+function toggleFileIndex(idx: number) {
+  const next = new Set(filePickerSelected.value);
+  if (next.has(idx)) next.delete(idx);
+  else next.add(idx);
+  filePickerSelected.value = next;
+}
+
+function selectVideoAndSubsOnly() {
+  const picks = filePickerItems.value
+    .filter((f) => f.isVideo || f.isSubtitle)
+    .map((f) => f.index);
+  filePickerSelected.value = new Set(picks.length ? picks : filePickerItems.value.map((f) => f.index));
+}
+
+function selectAllFiles() {
+  filePickerSelected.value = new Set(filePickerItems.value.map((f) => f.index));
+}
+
+async function applyFileSelection(taskId: string) {
+  const chosen = Array.from(filePickerSelected.value).sort((a, b) => a - b);
+  if (!chosen.length) {
+    emit('toast', '请至少保留勾选 1 个文件');
+    return;
+  }
+  filePickerSaving.value = true;
+  try {
+    await dlApi.updateTorrentFiles(taskId, chosen);
+    emit('toast', `已更新下载文件选择（保留 ${chosen.length} / ${filePickerItems.value.length} 个文件）`);
+    filePickerTaskId.value = null;
+    await refreshTasks();
+  } catch (err) {
+    emit('toast', String(err));
+  } finally {
+    filePickerSaving.value = false;
   }
 }
 
@@ -191,12 +336,15 @@ watch(
     if (open) {
       void refreshTasks();
       void loadAlist();
+      void loadVideoSettings();
+      void detectClipboardLinks();
       if (!pollTimer) {
         pollTimer = setInterval(() => void refreshTasks(), 1500);
       }
     } else if (pollTimer) {
       clearInterval(pollTimer);
       pollTimer = null;
+      filePickerTaskId.value = null;
     }
   },
 );
@@ -234,6 +382,61 @@ onBeforeUnmount(() => {
 
         <!-- Tab 1: 新建下载 & 实时任务队列 -->
         <div v-if="activeTab === 'queue'" class="dl-body">
+          <!-- 🎬 独立视频专属下载目录 & 实时限速配置栏 -->
+          <div class="dl-video-dir-bar">
+            <div class="dl-video-dir-top">
+              <span class="dl-dir-badge">🎬 视频下载目录</span>
+              <span class="dl-dir-path" :title="videoCfg.videoDir || alist.downloadDir">
+                {{ videoCfg.videoDir || alist.downloadDir || '数据目录/videos' }}
+              </span>
+              <button class="btn dl-mini" type="button" @click="pickVideoDir">📂 更改目录</button>
+              <button
+                class="btn dl-mini"
+                type="button"
+                :disabled="importingDir"
+                title="将该目录作为本地片库扫描入库，刷新海报墙"
+                @click="scanVideoDirToLibrary"
+              >
+                {{ importingDir ? '入库中...' : '📥 扫描入库' }}
+              </button>
+            </div>
+            <div class="dl-video-dir-opts">
+              <label class="dl-speed-sel">
+                <span class="muted">下载限速</span>
+                <select
+                  class="select dl-mini-sel"
+                  :value="videoCfg.speedLimitKbps"
+                  @change="(e) => updateVideoSettings(Number((e.target as HTMLSelectElement).value), videoCfg.autoImport)"
+                >
+                  <option :value="0">不限速（满速）</option>
+                  <option :value="2048">2 MB/s</option>
+                  <option :value="5120">5 MB/s</option>
+                  <option :value="10240">10 MB/s</option>
+                  <option :value="20480">20 MB/s</option>
+                </select>
+              </label>
+              <label class="dl-check">
+                <input
+                  type="checkbox"
+                  :checked="videoCfg.autoImport"
+                  @change="(e) => updateVideoSettings(videoCfg.speedLimitKbps, (e.target as HTMLInputElement).checked)"
+                />
+                <span>下载完成自动入库</span>
+              </label>
+              <div class="grow" />
+              <span class="muted" style="font-size: 11px" :title="`其他/杂项下载目录：${alist.downloadDir || '数据目录/downloads'}`">
+                与其他下载独立隔离
+              </span>
+            </div>
+          </div>
+
+          <!-- 剪贴板磁链 / ED2K 智能发现提示条 -->
+          <div v-if="clipboardHint" class="dl-clip-banner">
+            <span class="dl-clip-txt">📋 检测到剪贴板中有磁链 / ED2K 链接</span>
+            <button class="btn primary dl-mini" type="button" @click="applyClipboardHint">一键填入</button>
+            <button class="btn ghost dl-mini" type="button" @click="clipboardHint = ''">忽略</button>
+          </div>
+
           <div class="dl-box">
             <textarea
               v-model="linkText"
@@ -263,10 +466,6 @@ onBeforeUnmount(() => {
                 <input v-model="preferAlist" type="checkbox" />
                 <span>优先推至 Alist 离线</span>
               </label>
-              <div class="grow" />
-              <span class="muted" style="font-size: 11px">
-                保存目录：{{ alist.downloadDir || '数据目录/downloads' }}
-              </span>
             </div>
           </div>
 
@@ -317,6 +516,15 @@ onBeforeUnmount(() => {
                   ⚡ 唤起迅雷 / aMule
                 </button>
                 <button
+                  v-if="t.engine === 'librqbit'"
+                  class="btn dl-mini"
+                  type="button"
+                  title="选择种子内要下载的视频与字幕文件，过滤垃圾广告文件"
+                  @click="toggleFilePicker(t)"
+                >
+                  {{ filePickerTaskId === t.id ? '收起文件' : '📋 选文件' }}
+                </button>
+                <button
                   v-if="t.engine === 'librqbit' && t.state === 'live'"
                   class="btn dl-mini"
                   type="button"
@@ -339,6 +547,48 @@ onBeforeUnmount(() => {
                   移除
                 </button>
               </div>
+
+              <!-- 种子文件选择抽屉（支持「仅选视频与字幕」一键过滤） -->
+              <div v-if="filePickerTaskId === t.id" class="dl-file-drawer">
+                <div class="dl-file-head">
+                  <span style="font-size: 12px; font-weight: 600">
+                    选择下载文件（已选 {{ filePickerSelected.size }} / {{ filePickerItems.length }}）
+                  </span>
+                  <div class="grow" />
+                  <button class="btn dl-mini" type="button" @click="selectVideoAndSubsOnly">🎬 仅选视频与字幕</button>
+                  <button class="btn ghost dl-mini" type="button" @click="selectAllFiles">全选</button>
+                  <button
+                    class="btn primary dl-mini"
+                    type="button"
+                    :disabled="filePickerSaving"
+                    @click="applyFileSelection(t.id)"
+                  >
+                    {{ filePickerSaving ? '应用中...' : '应用选择' }}
+                  </button>
+                </div>
+                <div v-if="filePickerLoading" class="muted" style="font-size: 12px; padding: 8px 0">
+                  正在读取种子文件清单（磁链需先获取元数据）...
+                </div>
+                <div v-else class="dl-file-list">
+                  <label
+                    v-for="f in filePickerItems"
+                    :key="f.index"
+                    class="dl-file-row"
+                    :class="{ picked: filePickerSelected.has(f.index) }"
+                  >
+                    <input
+                      type="checkbox"
+                      :checked="filePickerSelected.has(f.index)"
+                      @change="toggleFileIndex(f.index)"
+                    />
+                    <span v-if="f.isVideo" class="dl-tag-vid">VIDEO</span>
+                    <span v-else-if="f.isSubtitle" class="dl-tag-sub">SUB</span>
+                    <span class="dl-file-name" :title="f.name">{{ f.name }}</span>
+                    <span class="dl-prev-size">{{ formatBytes(f.length) }}</span>
+                  </label>
+                </div>
+              </div>
+
               <div v-if="t.error" class="dl-err">{{ t.error }}</div>
             </div>
           </div>
@@ -588,5 +838,136 @@ onBeforeUnmount(() => {
 .dl-err {
   font-size: 11.5px;
   color: var(--gold);
+}
+.dl-video-dir-bar {
+  padding: 11px 14px;
+  border-radius: 14px;
+  background: var(--bg-surface);
+  border: 1px solid var(--line);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.dl-video-dir-top {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.dl-dir-badge {
+  padding: 3px 8px;
+  border-radius: 7px;
+  background: var(--blue-soft);
+  color: var(--blue-ink);
+  font-size: 11.5px;
+  font-weight: 700;
+  flex: none;
+}
+.dl-dir-path {
+  flex: 1;
+  min-width: 140px;
+  font-family: ui-monospace, Consolas, monospace;
+  font-size: 12px;
+  color: var(--txt);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.dl-video-dir-opts {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+.dl-speed-sel {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+}
+.dl-mini-sel {
+  height: 26px !important;
+  padding: 0 8px !important;
+  font-size: 12px !important;
+  border-radius: 7px;
+}
+.dl-clip-banner {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 12px;
+  border-radius: 12px;
+  background: var(--blue-soft);
+  border: 1px solid var(--blue);
+}
+.dl-clip-txt {
+  flex: 1;
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--blue-ink);
+}
+.dl-file-drawer {
+  margin-top: 4px;
+  padding: 10px 12px;
+  border-radius: 10px;
+  background: var(--bg-surface);
+  border: 1px solid var(--line);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.dl-file-head {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.dl-file-list {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  max-height: 180px;
+  overflow-y: auto;
+}
+.dl-file-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 5px 8px;
+  border-radius: 7px;
+  font-size: 12px;
+  cursor: pointer;
+  transition: background 0.15s ease;
+}
+.dl-file-row:hover {
+  background: var(--bg-pill);
+}
+.dl-file-row.picked {
+  color: var(--txt);
+}
+.dl-file-name {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.dl-tag-vid {
+  padding: 1px 5px;
+  border-radius: 4px;
+  background: rgba(239, 68, 68, 0.14);
+  color: #ef4444;
+  font-size: 10px;
+  font-weight: 700;
+  flex: none;
+}
+.dl-tag-sub {
+  padding: 1px 5px;
+  border-radius: 4px;
+  background: var(--blue-soft);
+  color: var(--blue-ink);
+  font-size: 10px;
+  font-weight: 700;
+  flex: none;
 }
 </style>

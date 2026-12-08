@@ -86,6 +86,9 @@ onMounted(() => {
   const measureTarget = hostRef.value?.parentElement ?? hostRef.value;
   if (measureTarget) {
     const updateWidth = () => {
+      // 播放中 #wall 被设为 display:none（clientWidth === 0），此时冻结列数与滚动位置，
+      // 避免退出播放后强制变更列数并触发全屏卡片重挂载闪烁。
+      if (measureTarget.clientWidth <= 0) return;
       const style = window.getComputedStyle(measureTarget);
       const padX = (parseFloat(style.paddingLeft) || 0) + (parseFloat(style.paddingRight) || 0);
       const next = Math.max(320, measureTarget.clientWidth - padX);

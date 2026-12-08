@@ -84,7 +84,7 @@ const els = {};
 ].forEach((id) => { els[id] = document.getElementById(id); });
 
 /** 阈值来自后端 L2 常量，前端不自行定义。 */
-let constants = { previewTriggerMs: 300, previewSegmentMs: 30000, controlBarPx: 76 };
+let constants = { previewTriggerMs: 300, previewSegmentMs: 30000, controlBarPx: 92 };
 
 let items = [];
 let playingId = null;
@@ -1550,6 +1550,7 @@ function floatPayload() {
       forward: forwardSeconds,
       delay: previewDelaySeconds,
       sound: previewSoundOn,
+      rate: playbackRate,
     },
     subtitle: {
       stateText: track
@@ -1645,11 +1646,27 @@ function handleFloatAction(msg) {
     case 'more-multi':
       addToMulti();
       break;
+    case 'settings-rate': {
+      const targetRate = roundRate(Math.min(MAX_RATE, Math.max(MIN_RATE, Number(msg.rate) || 1)));
+      if (invoke) {
+        invoke('set_rate', { rate: targetRate })
+          .then((applied) => {
+            onRateChanged(typeof applied === 'number' ? applied : targetRate);
+            pushFloatPanel();
+          })
+          .catch((err) => showToast(String(err)));
+      } else {
+        onRateChanged(targetRate);
+        pushFloatPanel();
+      }
+      break;
+    }
     case 'settings-save':
       els['pset-forward'].value = String(msg.forward);
       els['pset-preview-delay'].value = String(msg.delay);
       els['pset-preview-sound'].checked = !!msg.sound;
       savePlayerSettings();
+      pushPlayerBarState();
       break;
     case 'subtitle-search':
       searchOnlineSubtitles(msg.query || '');
@@ -1833,8 +1850,10 @@ function pushPlayerBarState() {
     durationMs: currentDurationMs,
     rate: formatRate(playbackRate),
     rateOpen: rateOverlayOpen,
+    forwardSeconds,
     pictureOpen: floatPanelKind === 'picture',
     subtitleOpen: floatPanelKind === 'subtitle' || floatPanelKind === 'privacy' || floatPanelKind === 'failure' || floatPanelKind === 'external',
+    settingsOpen: floatPanelKind === 'settings',
     moreOpen: floatPanelKind === 'more',
     volume: volumeLevel,
     muted: volumeLevel <= 0,
@@ -1925,6 +1944,18 @@ function handlePlayerBarAction(msg) {
       break;
     case 'close':
       closePlayer();
+      break;
+    case 'seek-rel':
+      revealPlayerBar();
+      seekBy(msg && msg.value);
+      break;
+    case 'capture':
+      revealPlayerBar();
+      if (invoke) {
+        invoke('capture_screenshot')
+          .then((path) => showToast(`📷 高清截图已保存：${path}`))
+          .catch((err) => showToast(String(err)));
+      }
       break;
     case 'seek-input':
       seeking = true;

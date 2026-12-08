@@ -65,7 +65,7 @@ use crate::store::{self, DbStore};
 use crate::subtitle;
 
 /// 画面下方留给 webview 控制条的高度（与前端 CSS 一致）。
-pub(crate) const CONTROL_BAR_PX: i32 = 76;
+pub(crate) const CONTROL_BAR_PX: i32 = 92;
 
 /// 同时播放上限在 `setting` 表中的键（PRD FR-06「路数上限」：默认 4，可调）。
 pub(crate) const KEY_MAX_SCREENS: &str = "multi_screen.max_screens";
