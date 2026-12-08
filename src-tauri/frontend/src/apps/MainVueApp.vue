@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { onBeforeUnmount, onMounted, ref, shallowRef, watch } from 'vue';
+import { computed, onBeforeUnmount, onMounted, ref, shallowRef } from 'vue';
 import {
   cinemaApi,
   hasTauri,
@@ -17,9 +17,13 @@ import CinemaDoctorModal from '@/components/CinemaDoctorModal.vue';
 import EcosystemHubModal from '@/components/EcosystemHubModal.vue';
 import SettingsCenterModal from '@/components/SettingsCenterModal.vue';
 import CommandPaletteModal from '@/components/CommandPaletteModal.vue';
+import DownloadHubModal from '@/components/DownloadHubModal.vue';
 import SlidingSegmented from '@/components/SlidingSegmented.vue';
+import NiorLogo from '@/components/NiorLogo.vue';
 import NiorSplashOverlay from '@/components/NiorSplashOverlay.vue';
 import ConsoleStageApp from '@/components/ConsoleStageApp.vue';
+import FloatingDock, { type DockAction } from '@/components/FloatingDock.vue';
+import TactileIcon from '@/components/TactileIcon.vue';
 import { startGamepadConsoleLoop } from '@/composables/useGamepadConsole';
 import { toggleQuickTheme, useTheme } from '@/composables/useTheme';
 
@@ -33,16 +37,75 @@ const retryTick = ref(1);
 const selectMode = ref(false);
 const selectedSet = shallowRef<Set<string>>(new Set());
 
-const sidebarCollapsed = ref(false);
+// 开屏门控状态：确保列表数据与首屏封面解码就绪后再谢幕
+const initialWallLoaded = ref(false);
+const loadedPosters = ref(0);
+const splashContentReady = computed(() => {
+  if (!initialWallLoaded.value) return false;
+  const withPosterCount = wallItems.value.slice(0, 12).filter((i) => i.hasPoster).length;
+  if (withPosterCount === 0) return true;
+  return loadedPosters.value >= Math.min(6, withPosterCount);
+});
+
+const sourcePopoverOpen = ref(false);
+const activeSourceLabel = ref('全部片库');
 const previewEnabled = ref(true);
 const addMenuOpen = ref(false);
 const consoleModeActive = ref(false);
+const filterOpen = ref(false);
+const activeDownloadCount = ref(0);
 
 const SPLASH_KEY = 'nior_splash_enabled_v1';
 const splashEnabled = ref(
   typeof localStorage === 'undefined' ? true : localStorage.getItem(SPLASH_KEY) !== '0',
 );
 const splashVisible = ref(splashEnabled.value);
+
+const privacyModalOpen = ref(false);
+const aiHubModalOpen = ref(false);
+const doctorModalOpen = ref(false);
+const ecosystemModalOpen = ref(false);
+const settingsModalOpen = ref(false);
+const paletteModalOpen = ref(false);
+const downloadModalOpen = ref(false);
+
+const sizeOptions = [
+  { value: 'large', label: '大', title: '大海报视图' },
+  { value: 'mid', label: '中', title: '中海报视图' },
+  { value: 'small', label: '小', title: '小海报视图' },
+];
+
+const activeDockId = computed<DockAction>(() => {
+  if (aiHubModalOpen.value) return 'ai';
+  if (downloadModalOpen.value) return 'download';
+  if (ecosystemModalOpen.value) return 'eco';
+  if (settingsModalOpen.value || privacyModalOpen.value || doctorModalOpen.value) return 'settings';
+  return 'library';
+});
+
+const privacyStatus = ref<PrivacyStatusView>({
+  pinEnabled: false,
+  locked: false,
+  idleLockMinutes: 0,
+  bossKey: 'Alt+X',
+  bossHidden: false,
+});
+
+const toastText = ref('');
+let toastTimer: ReturnType<typeof setTimeout> | null = null;
+let lastActivityAt = Date.now();
+let idleTimer: ReturnType<typeof setInterval> | null = null;
+let stopGamepad: (() => void) | null = null;
+let sourceObserver: MutationObserver | null = null;
+const unlisteners: Array<() => void> = [];
+
+function showLocalToast(msg: string) {
+  toastText.value = msg;
+  if (toastTimer) clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => {
+    toastText.value = '';
+  }, 2600);
+}
 
 function updateSplashEnabled(val: boolean) {
   splashEnabled.value = val;
@@ -61,48 +124,17 @@ function replaySplashNow() {
   }, 20);
 }
 
-function handleConsolePlay(itemId: string, startMs: number, item?: ItemView) {
-  window.__CINEMA_LEGACY_ACTIONS__?.onPlayItemDirect(itemId, startMs, item);
+function setSourcePopover(open: boolean) {
+  sourcePopoverOpen.value = open;
+  document.getElementById('source-nav')?.classList.toggle('open', open);
 }
 
-function handleConsoleExit() {
-  window.__CINEMA_LEGACY_ACTIONS__?.onExitConsole();
-}
-
-const privacyModalOpen = ref(false);
-const aiHubModalOpen = ref(false);
-const doctorModalOpen = ref(false);
-const ecosystemModalOpen = ref(false);
-const settingsModalOpen = ref(false);
-const paletteModalOpen = ref(false);
-
-const sizeOptions = [
-  { value: 'large', label: '大', title: '大海报视图' },
-  { value: 'mid', label: '中', title: '中海报视图' },
-  { value: 'small', label: '小', title: '小海报视图' },
-];
-
-const privacyStatus = ref<PrivacyStatusView>({
-  pinEnabled: false,
-  locked: false,
-  idleLockMinutes: 0,
-  bossKey: 'Alt+X',
-  bossHidden: false,
-});
-
-const toastText = ref('');
-let toastTimer: ReturnType<typeof setTimeout> | null = null;
-let lastActivityAt = Date.now();
-let idleTimer: ReturnType<typeof setInterval> | null = null;
-let stopGamepad: (() => void) | null = null;
-const unlisteners: Array<() => void> = [];
-
-function showLocalToast(msg: string) {
-  toastText.value = msg;
-  if (toastTimer) clearTimeout(toastTimer);
-  toastTimer = setTimeout(() => {
-    toastText.value = '';
-  }, 2600);
+function syncActiveSourceLabelFromDom() {
+  const active = document.querySelector<HTMLElement>('#source-nav-list .source-item.on .source-item-name');
+  if (active?.textContent?.trim()) {
+    const raw = active.textContent.trim();
+    activeSourceLabel.value = raw === '全部' ? '全部片库' : raw;
+  }
 }
 
 async function syncPrivacyLock() {
@@ -131,7 +163,31 @@ function handleToggleSelect(itemId: string) {
 }
 
 function handlePosterLoaded(itemId: string) {
+  loadedPosters.value += 1;
   window.__CINEMA_LEGACY_ACTIONS__?.onPosterLoaded(itemId);
+}
+
+function handleConsolePlay(itemId: string, startMs: number, item?: ItemView) {
+  window.__CINEMA_LEGACY_ACTIONS__?.onPlayItemDirect(itemId, startMs, item);
+}
+
+function handleConsoleExit() {
+  window.__CINEMA_LEGACY_ACTIONS__?.onExitConsole();
+}
+
+function handleBtStreamPlay(itemId: string, title: string) {
+  window.__CINEMA_LEGACY_ACTIONS__?.onPlayItemDirect(itemId, 0, {
+    id: itemId,
+    title,
+    durationMs: null,
+    positionMs: 0,
+    resumePercent: null,
+    watched: false,
+    missing: false,
+    hasPoster: false,
+    episodeNote: null,
+    downloadState: null,
+  });
 }
 
 function onUnlocked() {
@@ -160,23 +216,51 @@ function syncPreviewToggle(val: boolean) {
   }
 }
 
-watch(sidebarCollapsed, (collapsed) => {
-  const lib = document.getElementById('library');
-  lib?.classList.toggle('sidebar-collapsed', collapsed);
-});
-
 function clickProxy(id: string) {
   document.getElementById(id)?.click();
 }
 
+function toggleFilterPanel() {
+  clickProxy('filter-toggle');
+  setTimeout(() => {
+    filterOpen.value = !document.getElementById('dims')?.classList.contains('hidden');
+  }, 20);
+}
+
+function onDockSelect(action: DockAction) {
+  setSourcePopover(false);
+  addMenuOpen.value = false;
+  switch (action) {
+    case 'library':
+      document.getElementById('wall')?.scrollTo({ top: 0, behavior: 'smooth' });
+      break;
+    case 'ai':
+      aiHubModalOpen.value = true;
+      break;
+    case 'download':
+      downloadModalOpen.value = true;
+      break;
+    case 'eco':
+      ecosystemModalOpen.value = true;
+      break;
+    case 'settings':
+      settingsModalOpen.value = true;
+      break;
+  }
+}
+
 function handleCommandAction(action: string, ev?: MouseEvent) {
   addMenuOpen.value = false;
+  setSourcePopover(false);
   switch (action) {
     case 'toggle-theme':
       toggleQuickTheme(ev);
       break;
     case 'open-ai':
       aiHubModalOpen.value = true;
+      break;
+    case 'open-download':
+      downloadModalOpen.value = true;
       break;
     case 'open-eco':
       ecosystemModalOpen.value = true;
@@ -212,7 +296,7 @@ function handleCommandAction(action: string, ev?: MouseEvent) {
       clickProxy('console-btn');
       break;
     case 'toggle-sidebar':
-      sidebarCollapsed.value = !sidebarCollapsed.value;
+      setSourcePopover(!sourcePopoverOpen.value);
       break;
     case 'toggle-multi':
       clickProxy('multi-toggle');
@@ -231,20 +315,27 @@ function onGlobalKeyDown(ev: KeyboardEvent) {
     settingsModalOpen.value = !settingsModalOpen.value;
     return;
   }
-  if (ev.key === 'Escape' && addMenuOpen.value) {
-    addMenuOpen.value = false;
+  if (ev.key === 'Escape') {
+    if (addMenuOpen.value) addMenuOpen.value = false;
+    if (sourcePopoverOpen.value) setSourcePopover(false);
   }
 }
 
-function onGlobalClickCloseMenu(ev: MouseEvent) {
-  if (!addMenuOpen.value) return;
+function onGlobalClickOutside(ev: MouseEvent) {
   const target = ev.target as HTMLElement | null;
-  if (!target?.closest('.rail-add-wrap')) {
+  if (addMenuOpen.value && !target?.closest('.quick-add-wrap')) {
     addMenuOpen.value = false;
+  }
+  if (
+    sourcePopoverOpen.value &&
+    !target?.closest('#source-nav') &&
+    !target?.closest('.source-pill-btn')
+  ) {
+    setSourcePopover(false);
   }
 }
 
-// 同步暴露桥接接口，确保随后的 app.js 初始化 100% 命中 Vue 3 虚拟海报墙与主机模式 2.0
+// 同步暴露桥接接口，确保 app.js 100% 命中 Vue 3 虚拟海报墙与主机模式 2.0
 window.__CINEMA_VUE__ = {
   handlesConsole: true,
   setConsoleMode(active) {
@@ -253,6 +344,12 @@ window.__CINEMA_VUE__ = {
   setWallItems(items, total) {
     wallItems.value = items;
     wallTotal.value = total;
+    initialWallLoaded.value = true;
+    const emptyEl = document.getElementById('empty');
+    if (emptyEl) {
+      emptyEl.classList.toggle('hidden', total > 0 || items.length > 0);
+    }
+    syncActiveSourceLabelFromDom();
   },
   setWallSize(size) {
     wallSize.value = size;
@@ -295,7 +392,20 @@ function onEcoLibraryChanged() {
 onMounted(async () => {
   stopGamepad = startGamepadConsoleLoop();
   window.addEventListener('keydown', onGlobalKeyDown);
-  window.addEventListener('click', onGlobalClickCloseMenu);
+  window.addEventListener('click', onGlobalClickOutside);
+
+  // 点击片源弹出卡片内的任意来源后自动收起并更新顶部药丸名称
+  const sourceList = document.getElementById('source-nav-list');
+  if (sourceList) {
+    sourceList.addEventListener('click', () => {
+      setTimeout(() => {
+        syncActiveSourceLabelFromDom();
+        setSourcePopover(false);
+      }, 40);
+    });
+    sourceObserver = new MutationObserver(() => syncActiveSourceLabelFromDom());
+    sourceObserver.observe(sourceList, { childList: true, subtree: true, attributes: true });
+  }
 
   const previewEl = document.getElementById('preview-toggle') as HTMLInputElement | null;
   if (previewEl) {
@@ -419,8 +529,9 @@ onMounted(async () => {
 
 onBeforeUnmount(() => {
   stopGamepad?.();
+  sourceObserver?.disconnect();
   window.removeEventListener('keydown', onGlobalKeyDown);
-  window.removeEventListener('click', onGlobalClickCloseMenu);
+  window.removeEventListener('click', onGlobalClickOutside);
   for (const ev of ['mousemove', 'keydown', 'mousedown', 'wheel'] as const) {
     window.removeEventListener(ev, touchActivity);
   }
@@ -431,19 +542,58 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <!-- 顶栏左侧：折叠/展开极简毛玻璃边栏 -->
+  <!-- 顶栏左侧：精致片源切换药丸 + 旋转「+」快速添加 -->
   <Teleport to="#vue-topbar-left-mount">
     <button
       type="button"
-      class="icon-pill-btn"
-      :class="{ active: sidebarCollapsed }"
-      :title="sidebarCollapsed ? '展开左侧片库边栏' : '折叠左侧片库边栏'"
-      @click="sidebarCollapsed = !sidebarCollapsed"
+      class="source-pill-btn"
+      :class="{ open: sourcePopoverOpen }"
+      title="点击切换本地 / 云盘 / 在线片库来源"
+      @click.stop="setSourcePopover(!sourcePopoverOpen)"
     >
-      <svg viewBox="0 0 20 20" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.6">
-        <rect x="2.5" y="3.5" width="15" height="13" rx="2.5" />
-        <path d="M7.5 3.5v13" />
-      </svg>
+      <NiorLogo :size="22" :badge="true" />
+      <span>{{ activeSourceLabel }}</span>
+      <span v-if="wallTotal > 0" class="source-pill-count">{{ wallTotal }}</span>
+      <TactileIcon name="chevron" :size="14" :active="sourcePopoverOpen" />
+    </button>
+
+    <div class="quick-add-wrap">
+      <button
+        type="button"
+        class="icon-pill-btn"
+        title="添加目录 / 云盘 / 磁链下载"
+        @click.stop="addMenuOpen = !addMenuOpen"
+      >
+        <TactileIcon name="plus" :size="16" />
+      </button>
+      <Transition name="cinema-pop">
+        <div v-if="addMenuOpen" class="quick-add-popover">
+          <button type="button" class="rap-item" @click="handleCommandAction('add-folder')">
+            <TactileIcon name="folder" :size="15" /><span>添加本机影片目录</span>
+          </button>
+          <button type="button" class="rap-item" @click="handleCommandAction('open-download')">
+            <TactileIcon name="magnet" :size="15" /><span>磁链 / 种子 / ED2K 下载</span>
+          </button>
+          <button type="button" class="rap-item" @click="handleCommandAction('open-eco')">
+            <TactileIcon name="globe" :size="15" /><span>挂载 WebDAV / NAS</span>
+          </button>
+          <button type="button" class="rap-item" @click="handleCommandAction('add-online')">
+            <TactileIcon name="sparkles" :size="15" /><span>添加在线站点源</span>
+          </button>
+        </div>
+      </Transition>
+    </div>
+  </Teleport>
+
+  <!-- 片源弹出卡片内右上角快捷添加按钮 -->
+  <Teleport to="#vue-rail-add-mount">
+    <button
+      type="button"
+      class="rail-add-btn"
+      title="添加本机目录"
+      @click.stop="handleCommandAction('add-folder')"
+    >
+      <TactileIcon name="plus" :size="15" />
     </button>
   </Teleport>
 
@@ -459,14 +609,37 @@ onBeforeUnmount(() => {
     </button>
   </Teleport>
 
-  <!-- 顶栏右侧：弹簧滑动尺寸切换（大/中/小） + 太阳/月亮水波纹换肤 -->
+  <!-- 顶栏右侧：友好线性微动效图标按钮组 + 弹簧滑动尺寸胶囊 + 轨道换肤 + 主机模式 -->
   <Teleport to="#vue-topbar-right-mount">
+    <button
+      type="button"
+      class="icon-pill-btn"
+      :class="{ active: filterOpen }"
+      title="展开 / 收起维度标签筛选"
+      @click="toggleFilterPanel"
+    >
+      <TactileIcon name="filter" :size="15" :active="filterOpen" />
+      <span>筛选</span>
+    </button>
+
+    <button
+      type="button"
+      class="icon-pill-btn"
+      :class="{ active: selectMode }"
+      title="多选影片（进入多屏同播或批量管理）"
+      @click="clickProxy('multi-toggle')"
+    >
+      <TactileIcon name="multi" :size="15" :active="selectMode" />
+      <span>多选</span>
+    </button>
+
     <SlidingSegmented
       :model-value="wallSize"
       :options="sizeOptions"
       size="sm"
       @select="onSelectPosterSize"
     />
+
     <button
       type="button"
       class="icon-pill-btn theme-toggle-btn"
@@ -474,53 +647,22 @@ onBeforeUnmount(() => {
       @click="toggleQuickTheme($event)"
     >
       <Transition name="theme-icon-swap" mode="out-in">
-        <span v-if="resolvedTheme === 'light'" key="sun" aria-hidden="true">☀️</span>
-        <span v-else key="moon" aria-hidden="true">🌙</span>
+        <TactileIcon v-if="resolvedTheme === 'light'" key="sun" name="sun" :size="16" />
+        <TactileIcon v-else key="moon" name="moon" :size="16" />
       </Transition>
     </button>
-  </Teleport>
 
-  <!-- 左侧栏来源区右上角：「+」添加源弹簧弹出菜单 -->
-  <Teleport to="#vue-rail-add-mount">
-    <div class="rail-add-wrap">
-      <button
-        type="button"
-        class="rail-add-btn"
-        title="添加片库来源"
-        @click.stop="addMenuOpen = !addMenuOpen"
-      >
-        +
-      </button>
-      <Transition name="cinema-pop">
-        <div v-if="addMenuOpen" class="rail-add-popover">
-          <button type="button" class="rap-item" @click="handleCommandAction('add-folder')">
-            <span>📂</span><span>添加本机目录</span>
-          </button>
-          <button type="button" class="rap-item" @click="handleCommandAction('open-eco')">
-            <span>☁️</span><span>挂载 WebDAV / NAS</span>
-          </button>
-          <button type="button" class="rap-item" @click="handleCommandAction('add-online')">
-            <span>🌍</span><span>添加在线站点源</span>
-          </button>
-        </div>
-      </Transition>
-    </div>
-  </Teleport>
-
-  <!-- 左侧栏底部：统一「⚙️ 偏好设置」入口 -->
-  <Teleport to="#vue-rail-settings-mount">
     <button
       type="button"
-      class="rail-nav-btn"
-      title="偏好设置、片库管理、存储、迁移、安全与体检 (Ctrl+,)"
-      @click="settingsModalOpen = true"
+      class="icon-pill-btn"
+      title="进入 Nior 主机模式 2.0（F10 切换）"
+      @click="clickProxy('console-btn')"
     >
-      <span class="rail-icon">⚙️</span>
-      <span>偏好设置</span>
+      <TactileIcon name="tv" :size="17" />
     </button>
   </Teleport>
 
-  <!-- 虚拟滚动海报墙直接挂载到主页面 #vue-wall-mount 容器 -->
+  <!-- 虚拟滚动 100% 全宽无限海报画廊 -->
   <Teleport to="#vue-wall-mount">
     <VirtualPosterGrid
       :items="wallItems"
@@ -539,15 +681,32 @@ onBeforeUnmount(() => {
     />
   </Teleport>
 
-  <!-- 统一偏好设置与治理中心（收口原顶栏 7 项低频管理入口） -->
+  <!-- 底部悬浮毛玻璃 Dock 岛（滚屏自动微隐 + 水银滑移背板） -->
+  <FloatingDock
+    v-if="!consoleModeActive"
+    :active-id="activeDockId"
+    :download-count="activeDownloadCount"
+    @select="onDockSelect"
+  />
+
+  <!-- Nior 全协议下载中心（原生 librqbit BT/磁链/种子边下边播 + HTTP + ED2K/Alist） -->
+  <DownloadHubModal
+    :visible="downloadModalOpen"
+    @close="downloadModalOpen = false"
+    @play-stream="handleBtStreamPlay"
+    @active-count-change="(n) => (activeDownloadCount = n)"
+    @toast="showLocalToast"
+  />
+
+  <!-- 统一偏好设置与治理中心 -->
   <SettingsCenterModal
     :visible="settingsModalOpen"
     :preview-enabled="previewEnabled"
-    :sidebar-collapsed="sidebarCollapsed"
+    :sidebar-collapsed="!sourcePopoverOpen"
     :splash-enabled="splashEnabled"
     @close="settingsModalOpen = false"
     @update:preview-enabled="syncPreviewToggle"
-    @update:sidebar-collapsed="(v) => (sidebarCollapsed = v)"
+    @update:sidebar-collapsed="(v) => setSourcePopover(!v)"
     @update:splash-enabled="updateSplashEnabled"
     @replay-splash="replaySplashNow"
     @trigger-action="handleCommandAction"
@@ -562,8 +721,12 @@ onBeforeUnmount(() => {
     @toast="showLocalToast"
   />
 
-  <!-- Nior 方案 A「光束启幕」程序启动视觉动画 -->
-  <NiorSplashOverlay :visible="splashVisible" @done="splashVisible = false" />
+  <!-- Nior 方案 A「光束启幕」门控开屏动画（最短 2.05s 且等待首屏封面就绪后谢幕） -->
+  <NiorSplashOverlay
+    :visible="splashVisible"
+    :content-ready="splashContentReady"
+    @done="splashVisible = false"
+  />
 
   <!-- 全局 Ctrl+K 极简命令面板 -->
   <CommandPaletteModal
@@ -616,46 +779,49 @@ onBeforeUnmount(() => {
 </template>
 
 <style scoped>
-.rail-add-wrap {
+.quick-add-wrap {
   position: relative;
 }
-.rail-add-popover {
+.quick-add-popover {
   position: fixed;
-  margin-top: 6px;
-  left: 16px;
-  width: 192px;
+  top: 58px;
+  left: 168px;
+  width: 214px;
   padding: 6px;
-  border-radius: 13px;
+  border-radius: 14px;
   background: var(--cinema-glass-bg);
   border: 1px solid var(--cinema-glass-border);
   box-shadow: var(--cinema-shadow-modal);
-  backdrop-filter: blur(22px) saturate(160%);
-  z-index: 60;
+  backdrop-filter: blur(24px) saturate(170%);
+  z-index: 65;
   display: flex;
   flex-direction: column;
   gap: 2px;
 }
 .rap-item {
   width: 100%;
-  height: 34px;
+  height: 36px;
   padding: 0 10px;
   border: none;
-  border-radius: 8px;
+  border-radius: 9px;
   background: transparent;
   color: var(--txt);
   font-size: 13px;
   font-weight: 500;
   display: flex;
   align-items: center;
-  gap: 8px;
+  gap: 9px;
   cursor: pointer;
-  transition: background-color 0.14s ease, transform 0.14s var(--cinema-spring);
+  transition:
+    background-color 0.14s ease,
+    color 0.14s ease,
+    transform 0.14s var(--cinema-spring);
 }
 .rap-item:hover {
   background: var(--blue-soft);
   color: var(--blue-ink);
 }
 .rap-item:active {
-  transform: scale(0.97);
+  transform: scale(0.96);
 }
 </style>

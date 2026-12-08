@@ -659,3 +659,68 @@ export const consoleApi = {
     tauriInvoke<TagUsageView[]>('list_dimension_tags', { dimensionId }),
   listSources: () => tauriInvoke<SourceView[]>('list_sources'),
 };
+
+// ---------------------------------------------------------------------------
+// Nior 全协议下载中心 API（librqbit 原生磁链/种子 + 边下边播 + HTTP + ED2K/Alist）
+// ---------------------------------------------------------------------------
+
+export interface ParsedLinkView {
+  protocol: 'magnet' | 'torrent' | 'ed2k' | 'http' | 'unknown';
+  rawUri: string;
+  displayName: string;
+  sizeBytes: number | null;
+  hash: string | null;
+  isVideoLikely: boolean;
+}
+
+export interface UnifiedDownloadTaskView {
+  id: string;
+  engine: string;
+  protocol: string;
+  name: string;
+  state: string;
+  progress: number;
+  downloadedBytes: number;
+  totalBytes: number;
+  speedBps: number;
+  peers: number;
+  canStream: boolean;
+  streamUrl: string | null;
+  destPath: string | null;
+  rawUri: string | null;
+  error: string | null;
+}
+
+export interface AlistSettingsView {
+  endpoint: string;
+  hasToken: boolean;
+  targetPath: string;
+  tool: string;
+  downloadDir: string;
+}
+
+export interface BtStreamPlayView {
+  itemId: string;
+  title: string;
+  streamUrl: string;
+}
+
+export const dlApi = {
+  parseLinks: (rawText: string) => tauriInvoke<ParsedLinkView[]>('dl_parse_links', { rawText }),
+  submitLinks: (rawText: string, preferAlist = false) =>
+    tauriInvoke<string>('dl_submit_links', { rawText, preferAlist }),
+  pickAndAddTorrent: () => tauriInvoke<string>('dl_pick_and_add_torrent'),
+  listTasks: () => tauriInvoke<UnifiedDownloadTaskView[]>('dl_list_tasks'),
+  taskAction: (taskId: string, action: 'pause' | 'resume' | 'delete' | 'forget' | 'open_folder') =>
+    tauriInvoke<void>('dl_task_action', { taskId, action }),
+  playBtStream: (taskId: string) => tauriInvoke<BtStreamPlayView>('dl_play_bt_stream', { taskId }),
+  openExternalUri: (uri: string) => tauriInvoke<void>('dl_open_external_uri', { uri }),
+  alistSettings: () => tauriInvoke<AlistSettingsView>('dl_alist_settings'),
+  saveAlistSettings: (endpoint: string, token: string, targetPath: string, tool: string) =>
+    tauriInvoke<AlistSettingsView>('dl_save_alist_settings', {
+      endpoint,
+      token,
+      targetPath,
+      tool,
+    }),
+};

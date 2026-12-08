@@ -15,6 +15,7 @@ pub mod mpv;
 pub mod multimodal;
 pub mod nfo;
 pub mod online_site;
+pub mod p2p_download;
 pub mod player;
 pub mod shaders;
 pub mod source_plugin;

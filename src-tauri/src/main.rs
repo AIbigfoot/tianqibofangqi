@@ -33,6 +33,7 @@ pub(crate) use state::AppState;
 
 use commands::ai::*;
 use commands::cinema_pro::*;
+use commands::download_hub::*;
 use commands::ecosystem::*;
 use commands::library::*;
 use commands::multi::*;
@@ -69,6 +70,10 @@ fn main() {
             let window = app
                 .get_webview_window("main")
                 .ok_or("主窗口 main 未创建")?;
+            // 显式以 256px PNG 刷新 Windows 任务栏 ICON_BIG 与标题栏 ICON_SMALL，彻底穿透旧图标缓存
+            if let Ok(icon) = tauri::image::Image::from_bytes(include_bytes!("../icons/icon.png")) {
+                let _ = window.set_icon(icon);
+            }
             let parent = window.hwnd().map_err(|e| e.to_string())?.0 as i64;
 
             // 存储目录：先解析并完成待迁移的元数据，再打开数据库（避免复制正在使用的库）
@@ -437,6 +442,15 @@ fn main() {
             lan_server_start,
             lan_server_stop,
             check_app_update,
+            dl_parse_links,
+            dl_submit_links,
+            dl_pick_and_add_torrent,
+            dl_list_tasks,
+            dl_task_action,
+            dl_play_bt_stream,
+            dl_open_external_uri,
+            dl_alist_settings,
+            dl_save_alist_settings,
             privacy_status,
             privacy_set_pin,
             privacy_verify_pin,

@@ -131,29 +131,108 @@ body {
   background: var(--bg);
 }
 
-/* 左侧极简毛玻璃边栏 */
-.source-nav {
-  flex: none;
-  width: 224px !important;
+/* 浮动片源选择卡片（零常驻左侧栏，点击左上角片源药丸弹簧展开） */
+.source-nav.source-popover {
+  position: fixed !important;
+  top: 62px;
+  left: 18px;
+  width: 268px !important;
+  max-height: 66vh;
+  z-index: 55;
+  border-radius: 16px;
+  background: var(--cinema-glass-bg) !important;
+  backdrop-filter: blur(28px) saturate(180%);
+  -webkit-backdrop-filter: blur(28px) saturate(180%);
+  border: 1px solid var(--cinema-glass-border) !important;
+  box-shadow: var(--cinema-shadow-modal);
+  opacity: 0;
+  transform: translateY(-8px) scale(0.96);
+  transform-origin: top left;
+  pointer-events: none;
+  transition:
+    opacity 0.2s var(--cinema-ease),
+    transform 0.28s var(--cinema-spring);
+  overflow: hidden;
   display: flex;
   flex-direction: column;
-  min-height: 0;
-  background: var(--bg-sidebar) !important;
-  backdrop-filter: blur(24px) saturate(160%);
-  -webkit-backdrop-filter: blur(24px) saturate(160%);
-  border-right: 1px solid var(--line-soft) !important;
-  transition:
-    width 0.28s var(--cinema-ease),
-    opacity 0.22s var(--cinema-ease),
-    transform 0.28s var(--cinema-ease);
-  overflow: hidden;
 }
 
-.app-shell.sidebar-collapsed .source-nav {
-  width: 0 !important;
-  border-right-color: transparent !important;
-  opacity: 0;
-  pointer-events: none;
+.source-nav.source-popover.open {
+  opacity: 1;
+  transform: translateY(0) scale(1);
+  pointer-events: auto;
+}
+
+.sp-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 12px 12px 8px 14px;
+  border-bottom: 1px solid var(--line-soft);
+  flex: none;
+}
+
+.sp-title {
+  font-size: 12px;
+  font-weight: 700;
+  color: var(--txt-faint);
+  letter-spacing: 0.4px;
+}
+
+/* 彻底藏起原始磁盘路径与长 URL，保持画廊级极简观感 */
+.source-nav.source-popover .source-item-sub {
+  display: none !important;
+}
+.source-nav.source-popover .source-group {
+  margin: 10px 8px 4px !important;
+  font-size: 10.5px !important;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.4px;
+}
+
+/* 左上角片源切换药丸按钮 */
+.source-pill-btn {
+  height: 34px;
+  padding: 0 11px 0 6px;
+  border-radius: 999px;
+  border: 1px solid var(--line-soft);
+  background: var(--bg-pill);
+  color: var(--txt);
+  font-size: 13px;
+  font-weight: 600;
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  cursor: pointer;
+  white-space: nowrap;
+  transition:
+    background-color 0.16s ease,
+    border-color 0.16s ease,
+    transform 0.16s var(--cinema-spring),
+    box-shadow 0.18s ease;
+}
+.source-pill-btn:hover {
+  background: var(--bg-pill-hover);
+  border-color: var(--line);
+  transform: translateY(-0.5px);
+}
+.source-pill-btn:active {
+  transform: scale(0.95);
+}
+.source-pill-btn.open {
+  background: var(--blue-soft);
+  border-color: var(--blue-border);
+  color: var(--blue-ink);
+}
+.source-pill-count {
+  padding: 1px 7px;
+  border-radius: 999px;
+  background: var(--bg-surface);
+  color: var(--txt-faint);
+  font-size: 11px;
+  font-family: ui-monospace, Consolas, monospace;
+  font-weight: 600;
 }
 
 .rail-brand {
@@ -666,11 +745,11 @@ body {
 }
 
 /* ============================================================================
- * 虚拟滚动海报画廊（60fps · 双皮肤实体画框质感）
+ * 虚拟滚动海报画廊（100% 全宽 · 底部为悬浮 Dock 留出呼吸空间）
  * ============================================================================ */
 .wall {
   background: var(--bg) !important;
-  padding: 20px 24px 32px !important;
+  padding: 20px 28px 92px !important;
 }
 
 .vwall-root {

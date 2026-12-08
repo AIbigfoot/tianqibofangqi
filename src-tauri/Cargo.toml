@@ -12,7 +12,7 @@ publish = false
 tauri-build = { version = "2", features = [] }
 
 [dependencies]
-tauri = { version = "2", features = ["tray-icon"] }
+tauri = { version = "2", features = ["tray-icon", "image-png"] }
 tauri-plugin-dialog = "2"
 tauri-plugin-global-shortcut = "2"
 serde = { version = "1", features = ["derive"] }
@@ -21,6 +21,8 @@ image = { version = "0.25", default-features = false, features = ["jpeg", "png",
 keyring = { version = "3", features = ["windows-native"] }
 sha2 = "0.10"
 ureq = { version = "2", features = ["tls", "gzip"] }
+librqbit = { version = "8", default-features = false, features = ["default-tls", "http-api", "tracing-subscriber-utils"] }
+tokio = { version = "1", features = ["rt-multi-thread", "sync", "time"] }
 
 # 组合根依赖：把 L1 服务与 L3 适配器、L4 基础设施接起来
 cinema-domain = { path = "../crates/domain" }

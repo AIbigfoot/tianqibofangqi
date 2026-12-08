@@ -40,6 +40,13 @@ const commands = computed<PaletteCommand[]>(() => [
     keywords: 'ai whisper subtitle search image lan 字幕 搜片 遥控',
   },
   {
+    id: 'open-download',
+    icon: '⬇️',
+    label: '打开 Nior 全协议下载中心',
+    hint: '原生磁链 / .torrent 种子边下边播 · HTTP · ED2K 与 Alist 离线',
+    keywords: 'download magnet torrent bt ed2k aria2 alist 下载 磁链 种子 电驴',
+  },
+  {
     id: 'open-eco',
     icon: '🌐',
     label: '打开生态与资产治理中心',
