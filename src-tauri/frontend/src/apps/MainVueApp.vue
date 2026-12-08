@@ -12,6 +12,8 @@ import VirtualPosterGrid from '@/components/VirtualPosterGrid.vue';
 import PinLockOverlay from '@/components/PinLockOverlay.vue';
 import PrivacyShieldModal from '@/components/PrivacyShieldModal.vue';
 import AiHubModal from '@/components/AiHubModal.vue';
+import CinemaDoctorModal from '@/components/CinemaDoctorModal.vue';
+import { startGamepadConsoleLoop } from '@/composables/useGamepadConsole';
 
 const wallItems = shallowRef<ItemView[]>([]);
 const wallTotal = ref(0);
@@ -23,6 +25,8 @@ const selectedSet = shallowRef<Set<string>>(new Set());
 
 const privacyModalOpen = ref(false);
 const aiHubModalOpen = ref(false);
+const doctorModalOpen = ref(false);
+let stopGamepad: (() => void) | null = null;
 const privacyStatus = ref<PrivacyStatusView>({
   pinEnabled: false,
   locked: false,
@@ -108,6 +112,9 @@ window.__CINEMA_VUE__ = {
   openAiHubModal() {
     aiHubModalOpen.value = true;
   },
+  openDoctorModal() {
+    doctorModalOpen.value = true;
+  },
   syncPrivacyLock,
 };
 
@@ -118,7 +125,7 @@ function onApplyAiSearch(items: ItemView[], total: number, explanation: string) 
 }
 
 onMounted(async () => {
-
+  stopGamepad = startGamepadConsoleLoop();
   for (const ev of ['mousemove', 'keydown', 'mousedown', 'wheel'] as const) {
     window.addEventListener(ev, touchActivity, { passive: true });
   }
@@ -151,6 +158,7 @@ onMounted(async () => {
 });
 
 onBeforeUnmount(() => {
+  stopGamepad?.();
   for (const ev of ['mousemove', 'keydown', 'mousedown', 'wheel'] as const) {
     window.removeEventListener(ev, touchActivity);
   }
@@ -194,6 +202,15 @@ onBeforeUnmount(() => {
     :visible="aiHubModalOpen"
     @close="aiHubModalOpen = false"
     @apply-search-results="onApplyAiSearch"
+    @toast="showLocalToast"
+  />
+
+  <!-- 影院体检面板（Cinema Doctor） -->
+  <CinemaDoctorModal
+    :visible="doctorModalOpen"
+    @close="doctorModalOpen = false"
+    @open-ai="aiHubModalOpen = true"
+    @open-privacy="privacyModalOpen = true"
     @toast="showLocalToast"
   />
 

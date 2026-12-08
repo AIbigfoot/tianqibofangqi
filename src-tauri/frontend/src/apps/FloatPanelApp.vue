@@ -2,17 +2,22 @@
 import { computed, nextTick, onBeforeUnmount, onMounted, ref } from 'vue';
 import {
   cinemaApi,
+  formatDuration,
+  proApi,
   tauriEmit,
   tauriListen,
+  type BookmarkView,
   type FloatEngineItem,
   type FloatOnlineSubtitle,
   type FloatPanelPayload,
+  type VideoPresetView,
 } from '@/api/cinema';
 
 const WIDTH: Record<FloatPanelPayload['kind'], number> = {
   more: 220,
   settings: 340,
   subtitle: 392,
+  picture: 410,
   privacy: 440,
   failure: 440,
   external: 420,
@@ -28,6 +33,112 @@ const subQuery = ref('');
 const extPath = ref('');
 const pickedEngine = ref<FloatEngineItem | null>(null);
 const loadingSubUrl = ref<string | null>(null);
+
+// Step 4: 画质超分 / EQ / 旋转 / A-B循环 / 书签
+const presets = ref<VideoPresetView[]>([
+  { id: 'original', name: '原画直出', description: '' },
+  { id: 'anime4k', name: 'Anime4K 动漫超分', description: '' },
+  { id: 'sharpen', name: '写实锐化 (CAS)', description: '' },
+  { id: 'hdr_cinema', name: 'HDR 电影映射', description: '' },
+  { id: 'night_boost', name: '暗部提亮', description: '' },
+]);
+const activePreset = ref('original');
+const eqB = ref(0);
+const eqC = ref(0);
+const eqS = ref(0);
+const eqG = ref(0);
+const rotateDeg = ref(0);
+const hflipOn = ref(false);
+const loopAMs = ref<number | null>(null);
+const loopBMs = ref<number | null>(null);
+const bmLabel = ref('');
+const picNote = ref('');
+const bookmarks = ref<BookmarkView[]>([]);
+
+async function pickPreset(id: string) {
+  try {
+    activePreset.value = await proApi.applyPreset(id);
+    picNote.value = `已切换画质预设：${presets.value.find((p) => p.id === activePreset.value)?.name || activePreset.value}`;
+  } catch (err) {
+    picNote.value = String(err);
+  }
+}
+
+function pushEq() {
+  void proApi.setEq(eqB.value, eqC.value, eqS.value, eqG.value);
+}
+
+function resetEq() {
+  eqB.value = 0;
+  eqC.value = 0;
+  eqS.value = 0;
+  eqG.value = 0;
+  pushEq();
+}
+
+function cycleRotate() {
+  rotateDeg.value = (rotateDeg.value + 90) % 360;
+  void proApi.setGeometry(rotateDeg.value, hflipOn.value);
+}
+
+function toggleFlip() {
+  hflipOn.value = !hflipOn.value;
+  void proApi.setGeometry(rotateDeg.value, hflipOn.value);
+}
+
+function setLoopA() {
+  loopAMs.value = payload.value?.picture?.positionMs ?? 0;
+  void proApi.setAbLoop(loopAMs.value, loopBMs.value);
+  picNote.value = `已设 A 点：${formatDuration(loopAMs.value) || '0:00'}`;
+}
+
+function setLoopB() {
+  loopBMs.value = payload.value?.picture?.positionMs ?? 0;
+  void proApi.setAbLoop(loopAMs.value, loopBMs.value);
+  picNote.value = `A-B 循环已生效（至 ${formatDuration(loopBMs.value) || '0:00'}）`;
+}
+
+function clearLoop() {
+  loopAMs.value = null;
+  loopBMs.value = null;
+  void proApi.setAbLoop(null, null);
+  picNote.value = '已清除 A-B 循环';
+}
+
+async function captureFrame() {
+  try {
+    const path = await proApi.captureScreenshot();
+    picNote.value = `高清截图已保存：${path}`;
+  } catch (err) {
+    picNote.value = String(err);
+  }
+}
+
+async function addCurrentBookmark() {
+  const itemId = payload.value?.picture?.itemId;
+  const pos = payload.value?.picture?.positionMs ?? 0;
+  if (!itemId) return;
+  try {
+    await proApi.addBookmark(itemId, pos, bmLabel.value.trim() || `精彩时刻 ${formatDuration(pos) || '0:00'}`);
+    bmLabel.value = '';
+    bookmarks.value = await proApi.listBookmarks(itemId);
+    send('picture-bookmarks-changed');
+    picNote.value = '已添加精彩时间点书签';
+    void fitWindow();
+  } catch (err) {
+    picNote.value = String(err);
+  }
+}
+
+async function removeBookmark(id: string) {
+  const itemId = payload.value?.picture?.itemId;
+  await proApi.deleteBookmark(id);
+  if (itemId) {
+    bookmarks.value = await proApi.listBookmarks(itemId);
+    send('picture-bookmarks-changed');
+    void fitWindow();
+  }
+}
 
 let lastAwake = 0;
 let unlisten: (() => void) | null = null;
@@ -106,6 +217,9 @@ onMounted(async () => {
       forwardVal.value = data.settings.forward != null ? String(data.settings.forward) : '';
       delayVal.value = data.settings.delay != null ? String(data.settings.delay) : '';
       soundVal.value = !!data.settings.sound;
+    } else if (data.kind === 'picture' && data.picture) {
+      if (data.picture.preset) activePreset.value = data.picture.preset;
+      bookmarks.value = Array.isArray(data.picture.bookmarks) ? data.picture.bookmarks : [];
     } else if (data.kind === 'privacy' && data.privacy?.engines) {
       const engines = data.privacy.engines;
       pickedEngine.value =
@@ -200,6 +314,10 @@ onBeforeUnmount(() => {
         <button class="btn" type="button" title="延后 0.5 秒" @click="send('subtitle-delay', { deltaMs: 500 })">+0.5s</button>
         <button class="btn primary" type="button" style="margin-left: auto" @click="send('subtitle-pick-local')">加载本地…</button>
       </div>
+      <div class="search" style="gap: 6px; margin-bottom: 6px">
+        <button class="btn" type="button" @click="send('subtitle-export', { format: 'srt' })">导出双语 .srt</button>
+        <button class="btn" type="button" @click="send('subtitle-export', { format: 'ass' })">导出双语 .ass</button>
+      </div>
 
       <div class="sub-title">在线字幕</div>
       <div class="search">
@@ -228,6 +346,76 @@ onBeforeUnmount(() => {
         </button>
       </div>
       <div class="note">字幕来源：迅雷影音字幕库，点选后立即挂载</div>
+    </template>
+
+    <!-- 画质超分 / 实时调色 / A-B循环 / 精彩书签（Step 4） -->
+    <template v-else-if="kind === 'picture'">
+      <div class="head">
+        <span class="title">画质超分与影院工具箱</span>
+        <button class="close" type="button" title="收起" @click="send('close')">×</button>
+      </div>
+
+      <div class="sub-title">GLSL 一键画质预设（热切换）</div>
+      <div class="search" style="flex-wrap: wrap; gap: 5px; margin-bottom: 6px">
+        <button
+          v-for="p in presets"
+          :key="p.id"
+          type="button"
+          class="btn"
+          :class="{ primary: activePreset === p.id }"
+          @click="pickPreset(p.id)"
+        >
+          {{ p.name }}
+        </button>
+      </div>
+
+      <div class="sub-title" style="display: flex; justify-content: space-between; align-items: center">
+        <span>实时画面调色 (EQ)</span>
+        <button class="btn" style="height: 22px; font-size: 11px" type="button" @click="resetEq">归零</button>
+      </div>
+      <div class="eq-grid">
+        <label class="eq-item"><span>亮度 {{ eqB }}</span><input v-model.number="eqB" type="range" min="-50" max="50" @input="pushEq" /></label>
+        <label class="eq-item"><span>对比 {{ eqC }}</span><input v-model.number="eqC" type="range" min="-50" max="50" @input="pushEq" /></label>
+        <label class="eq-item"><span>饱和 {{ eqS }}</span><input v-model.number="eqS" type="range" min="-50" max="50" @input="pushEq" /></label>
+        <label class="eq-item"><span>伽马 {{ eqG }}</span><input v-model.number="eqG" type="range" min="-50" max="50" @input="pushEq" /></label>
+      </div>
+
+      <div class="sub-title">画面几何 · A-B 循环 · 高清截图</div>
+      <div class="search" style="flex-wrap: wrap; gap: 5px; margin-bottom: 6px">
+        <button class="btn" type="button" @click="cycleRotate">旋转 {{ rotateDeg }}°</button>
+        <button class="btn" :class="{ primary: hflipOn }" type="button" @click="toggleFlip">水平镜像</button>
+        <button class="btn" :class="{ primary: loopAMs !== null }" type="button" @click="setLoopA">设 A 点</button>
+        <button class="btn" :class="{ primary: loopBMs !== null }" type="button" @click="setLoopB">设 B 点</button>
+        <button v-if="loopAMs !== null || loopBMs !== null" class="btn" type="button" @click="clearLoop">清循环</button>
+        <button class="btn primary" type="button" style="margin-left: auto" @click="captureFrame">高清截图</button>
+      </div>
+
+      <div class="sub-title">精彩时间点书签</div>
+      <div class="search" style="margin-bottom: 6px">
+        <input
+          v-model="bmLabel"
+          class="input grow"
+          type="text"
+          placeholder="书签备注（留空自动以时间命名）"
+          @keydown.enter="addCurrentBookmark"
+        />
+        <button class="btn primary" type="button" @click="addCurrentBookmark">打点</button>
+      </div>
+      <div v-if="bookmarks.length" class="list" style="max-height: 110px">
+        <div v-for="bm in bookmarks" :key="bm.id" class="track">
+          <button
+            class="btn"
+            style="height: 22px; padding: 0 6px; font-family: monospace"
+            type="button"
+            @click="send('picture-seek', { positionMs: bm.positionMs })"
+          >
+            {{ formatDuration(bm.positionMs) || '0:00' }}
+          </button>
+          <span class="name">{{ bm.label }}</span>
+          <button class="close" style="margin-left: 0" type="button" title="删除" @click="removeBookmark(bm.id)">×</button>
+        </div>
+      </div>
+      <div v-if="picNote" class="status">{{ picNote }}</div>
     </template>
 
     <!-- 隐私告知 -->
@@ -535,5 +723,21 @@ p {
   font-size: 12px;
   color: #b7c1d4;
   line-height: 1.5;
+}
+.eq-grid {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 6px 10px;
+  margin-bottom: 6px;
+}
+.eq-item {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  font-size: 11px;
+  color: #b7c1d4;
+}
+.eq-item input {
+  width: 100%;
 }
 </style>

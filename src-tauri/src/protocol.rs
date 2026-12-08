@@ -22,6 +22,8 @@ pub enum AssetRoute {
     Poster(String),
     /// 截图原图：`/shot/<file_name>`
     Shot(String),
+    /// 进度条缩略图雪碧图：`/sprite/<item_id>`
+    Sprite(String),
 }
 
 /// 解析自定义协议路径（兼容 `cinema-asset://localhost/thumb/id` 与 Windows WebView2
@@ -38,6 +40,7 @@ pub fn parse_asset_route(uri_path: &str) -> Option<AssetRoute> {
         "thumb" => Some(AssetRoute::Thumb(decoded)),
         "poster" => Some(AssetRoute::Poster(decoded)),
         "shot" => Some(AssetRoute::Shot(decoded)),
+        "sprite" => Some(AssetRoute::Sprite(decoded)),
         _ => None,
     }
 }

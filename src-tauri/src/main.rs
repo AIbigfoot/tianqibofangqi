@@ -30,6 +30,7 @@ use cinema_infra::tag_repo::DimensionRepo;
 pub(crate) use state::AppState;
 
 use commands::ai::*;
+use commands::cinema_pro::*;
 use commands::library::*;
 use commands::multi::*;
 use commands::online::*;
@@ -382,6 +383,18 @@ fn main() {
             player_set_subtitle_delay,
             get_hwdec_mode,
             set_hwdec_mode,
+            video_presets,
+            player_apply_preset,
+            player_set_eq,
+            player_set_geometry,
+            player_set_ab_loop,
+            player_capture_screenshot,
+            list_bookmarks,
+            add_bookmark,
+            delete_bookmark,
+            get_timeline_sprite,
+            cinema_doctor_report,
+            cinema_doctor_clear_thumbs,
             privacy_status,
             privacy_set_pin,
             privacy_verify_pin,

@@ -1006,7 +1006,8 @@ pub(crate) fn default_float_size(kind: &str) -> FloatPanelSize {
     match kind {
         "settings" => FloatPanelSize { width: 340.0, height: 280.0 },
         "more" => FloatPanelSize { width: 220.0, height: 148.0 },
-        "subtitle" => FloatPanelSize { width: 380.0, height: 250.0 },
+        "subtitle" => FloatPanelSize { width: 392.0, height: 300.0 },
+        "picture" => FloatPanelSize { width: 410.0, height: 440.0 },
         "privacy" | "failure" => FloatPanelSize { width: 440.0, height: 320.0 },
         "external" => FloatPanelSize { width: 420.0, height: 220.0 },
         _ => FloatPanelSize { width: 360.0, height: 280.0 },
