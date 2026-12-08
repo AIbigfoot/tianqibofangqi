@@ -1458,6 +1458,10 @@ function updateTimeUi(positionMs, durationMs) {
 
 // ---- 播放器设置：快进 / 预览偏好（localStorage，本机生效） ----
 
+const SKIP_INTRO_KEY = 'nior.skipIntroSec';
+let skipIntroSec = readNumberPref(SKIP_INTRO_KEY, 0, 0, 600);
+let miniPlayerActive = false;
+
 const FORWARD_KEY = 'cinema.forwardSeconds';
 const PREVIEW_DELAY_KEY = 'cinema.previewDelaySeconds';
 const PREVIEW_SOUND_KEY = 'cinema.previewSound';
@@ -1566,6 +1570,7 @@ function floatPayload() {
       delay: previewDelaySeconds,
       sound: previewSoundOn,
       rate: playbackRate,
+      skipIntroSec,
     },
     subtitle: {
       stateText: track
@@ -1673,6 +1678,29 @@ function handleFloatAction(msg) {
       } else {
         onRateChanged(targetRate);
         pushFloatPanel();
+      }
+      break;
+    }
+    case 'settings-skip-intro': {
+      skipIntroSec = Math.max(0, Math.min(600, Math.round(Number(msg.sec) || 0)));
+      try {
+        localStorage.setItem(SKIP_INTRO_KEY, String(skipIntroSec));
+      } catch (err) { /* ignore */ }
+      pushFloatPanel();
+      pushPlayerBarState();
+      showToast(skipIntroSec > 0 ? `已设定跳过片头：前 ${skipIntroSec} 秒` : '已关闭固定跳过片头（仍支持章节自动识别）');
+      break;
+    }
+    case 'subtitle-style': {
+      const overlay = els['subtitle-overlay'];
+      if (overlay) {
+        if (typeof msg.scale === 'number') {
+          overlay.style.fontSize = `${Math.round(msg.scale * 100)}%`;
+        }
+        if (typeof msg.posPct === 'number') {
+          const bottomPx = Math.max(24, Math.round((100 - msg.posPct) * 6 + 32));
+          overlay.style.setProperty('--sub-bottom', `${bottomPx}px`);
+        }
       }
       break;
     }
@@ -1866,6 +1894,8 @@ function pushPlayerBarState() {
     rate: formatRate(playbackRate),
     rateOpen: rateOverlayOpen,
     forwardSeconds,
+    skipIntroSec,
+    miniActive: miniPlayerActive,
     pictureOpen: floatPanelKind === 'picture',
     subtitleOpen: floatPanelKind === 'subtitle' || floatPanelKind === 'privacy' || floatPanelKind === 'failure' || floatPanelKind === 'external',
     settingsOpen: floatPanelKind === 'settings',
@@ -1970,10 +2000,26 @@ function handlePlayerBarAction(msg) {
     case 'capture':
       revealPlayerBar();
       if (invoke) {
-        invoke('capture_screenshot')
+        invoke('player_capture_screenshot', { slot: null })
           .then((path) => showToast(`📷 高清截图已保存：${path}`))
           .catch((err) => showToast(String(err)));
       }
+      break;
+    case 'mini-toggle':
+      revealPlayerBar();
+      if (invoke) {
+        invoke('toggle_mini_player', {})
+          .then((active) => {
+            miniPlayerActive = !!active;
+            pushPlayerBarState();
+            showToast(miniPlayerActive ? '已进入置顶迷你小窗（Mini Player）' : '已还原主窗口');
+          })
+          .catch((err) => showToast(String(err)));
+      }
+      break;
+    case 'wheel-vol':
+      revealPlayerBar();
+      changeVolume(Number(msg && msg.value) || 0);
       break;
     case 'seek-input':
       seeking = true;
@@ -2182,6 +2228,12 @@ function handlePlayerKey(key, target) {
         void closePlayer();
       }
       return true;
+    case '[':
+      if (invoke) invoke('player_step_subtitle', { dir: -1 }).catch(() => {});
+      return true;
+    case ']':
+      if (invoke) invoke('player_step_subtitle', { dir: 1 }).catch(() => {});
+      return true;
     case 'm':
     case 'M':
       revealPlayerBar();
@@ -2227,6 +2279,7 @@ async function closePlayer() {
   // 若先 await 后端，界面就会停在黑屏上（正是用户反馈的那种「黑屏且没有返回」）。
   const id = playingId;
   playingId = null;
+  miniPlayerActive = false;
   if (window.__CINEMA_VUE__ && window.__CINEMA_VUE__.setPlayingState) {
     window.__CINEMA_VUE__.setPlayingState(false);
   }
@@ -3007,6 +3060,11 @@ async function loadSeriesPeers(itemId, seriesNames, seq) {
 
 async function openDetail(item) {
   stopPreview();
+  if (window.__CINEMA_VUE__ && window.__CINEMA_VUE__.handlesDetail && window.__CINEMA_VUE__.openDetailModal) {
+    detailItem = item;
+    window.__CINEMA_VUE__.openDetailModal(item);
+    return;
+  }
   detailItem = item;
   const seq = (detailSeq += 1);
   els['detail-modal'].classList.remove('hidden');
@@ -7820,6 +7878,8 @@ async function bindNativeEvents() {
     0x4B: 'k',
     0x4C: 'l',
     0x4D: 'm',
+    0xDB: '[',
+    0xDD: ']',
   };
   await listen('player-key', (event) => {
     const key = VK_TO_KEY[Number(event && event.payload)];
@@ -8343,6 +8403,20 @@ async function initPrivacyAndHwdec() {
       }
       if (closedAny) stopPreview();
       return closedAny;
+    },
+    openTagBrowse(label, value) {
+      void openTagBrowse(label, value);
+    },
+    addItemToMulti(itemId) {
+      const found = items.find((it) => it.id === itemId);
+      if (found) {
+        if (!inMulti) {
+          selectedIds = [itemId];
+          void enterMulti();
+        } else {
+          void addCardToMulti(found);
+        }
+      }
     },
   };
 

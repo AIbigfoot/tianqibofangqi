@@ -25,6 +25,7 @@ const WIDTH: Record<FloatPanelPayload['kind'], number> = {
 
 const RATE_PRESETS = [0.5, 0.75, 1, 1.25, 1.5, 2, 3];
 const STEP_PRESETS = [5, 10, 15, 30];
+const SKIP_PRESETS = [0, 60, 90, 120];
 
 const payload = ref<FloatPanelPayload | null>(null);
 const sheetRef = ref<HTMLElement | null>(null);
@@ -33,6 +34,9 @@ const forwardVal = ref('10');
 const delayVal = ref('1');
 const soundVal = ref(false);
 const rateVal = ref(1);
+const skipIntroSec = ref(0);
+const subScalePct = ref(100);
+const subPosPct = ref(95);
 const subQuery = ref('');
 const extPath = ref('');
 const pickedEngine = ref<FloatEngineItem | null>(null);
@@ -187,6 +191,20 @@ function pickStep(sec: number) {
   saveSettings();
 }
 
+function pickSkipIntro(sec: number) {
+  skipIntroSec.value = sec;
+  send('settings-skip-intro', { sec });
+}
+
+function pushSubStyle() {
+  void proApi.setSubtitleStyle(subScalePct.value / 100, subPosPct.value).catch(() => {});
+  send('subtitle-style', { scale: subScalePct.value / 100, posPct: subPosPct.value });
+}
+
+function stepSub(dir: number) {
+  void proApi.stepSubtitle(dir).catch(() => {});
+}
+
 function loadOnline(item: FloatOnlineSubtitle) {
   loadingSubUrl.value = item.url || null;
   send('subtitle-load', {
@@ -232,6 +250,8 @@ onMounted(async () => {
       delayVal.value = data.settings.delay != null ? String(data.settings.delay) : '';
       soundVal.value = !!data.settings.sound;
       rateVal.value = typeof data.settings.rate === 'number' ? data.settings.rate : 1;
+      const sk = (data.settings as Record<string, unknown>).skipIntroSec;
+      if (typeof sk === 'number') skipIntroSec.value = sk;
     } else if (data.kind === 'picture' && data.picture) {
       if (data.picture.preset) activePreset.value = data.picture.preset;
       bookmarks.value = Array.isArray(data.picture.bookmarks) ? data.picture.bookmarks : [];
@@ -317,6 +337,20 @@ onBeforeUnmount(() => {
         <span class="unit">秒</span>
       </div>
 
+      <div class="sub-title">跳过片头（OP / 追剧自动提示）</div>
+      <div class="row" style="gap: 5px; margin-bottom: 10px">
+        <button
+          v-for="s in SKIP_PRESETS"
+          :key="s"
+          type="button"
+          class="pill-opt step-opt"
+          :class="{ active: skipIntroSec === s }"
+          @click="pickSkipIntro(s)"
+        >
+          {{ s === 0 ? '关闭' : `${s}s` }}
+        </button>
+      </div>
+
       <div class="sub-title">悬停预览</div>
       <div class="row">
         <label class="label" for="fp-delay">停留延迟</label>
@@ -370,9 +404,23 @@ onBeforeUnmount(() => {
         <button class="btn" type="button" title="延后 0.5 秒" @click="send('subtitle-delay', { deltaMs: 500 })">+0.5s</button>
         <button class="btn primary" type="button" style="margin-left: auto" @click="send('subtitle-pick-local')">加载本地…</button>
       </div>
-      <div class="search" style="gap: 6px; margin-bottom: 6px">
-        <button class="btn" type="button" @click="send('subtitle-export', { format: 'srt' })">导出双语 .srt</button>
-        <button class="btn" type="button" @click="send('subtitle-export', { format: 'ass' })">导出双语 .ass</button>
+      <div class="search" style="gap: 6px; margin-bottom: 6px; flex-wrap: wrap">
+        <button class="btn" type="button" title="跳回上一句字幕（快捷键 [ ）" @click="stepSub(-1)">⏮ 上一句 [</button>
+        <button class="btn" type="button" title="跳至下一句字幕（快捷键 ] ）" @click="stepSub(1)">下一句 ] ⏭</button>
+        <button class="btn" type="button" @click="send('subtitle-export', { format: 'srt' })">导出 .srt</button>
+        <button class="btn" type="button" @click="send('subtitle-export', { format: 'ass' })">导出 .ass</button>
+      </div>
+
+      <div class="sub-title">字幕外观实时调节（nPlayer / IINA）</div>
+      <div class="eq-grid">
+        <label class="eq-item">
+          <span>字号 {{ subScalePct }}%</span>
+          <input v-model.number="subScalePct" type="range" min="70" max="160" step="5" @input="pushSubStyle" />
+        </label>
+        <label class="eq-item">
+          <span>垂直位置 {{ subPosPct }}%</span>
+          <input v-model.number="subPosPct" type="range" min="65" max="100" step="1" @input="pushSubStyle" />
+        </label>
       </div>
 
       <div class="sub-title">在线字幕</div>

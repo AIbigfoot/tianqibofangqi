@@ -1013,3 +1013,171 @@ pub(crate) fn library_stats(state: State<'_, AppState>) -> std::result::Result<L
     })
 }
 
+/// 清除单条影片的续播进度（Infuse / Plex 顶部「继续观看」横排一键移出）。
+#[tauri::command]
+pub(crate) fn clear_item_progress(
+    state: State<'_, AppState>,
+    item_id: String,
+) -> std::result::Result<(), String> {
+    let db = state.db.lock().map_err(|_| "数据库锁不可用".to_string())?;
+    let id = ItemId::from(item_id);
+    cinema_infra::repo::PlaybackRepo::clear(db.conn(), &id).map_err(|e| e.to_string())
+}
+
+/// 在系统资源管理器中定位并高亮该本地视频文件。
+#[tauri::command]
+pub(crate) fn reveal_item_in_explorer(
+    state: State<'_, AppState>,
+    item_id: String,
+) -> std::result::Result<(), String> {
+    let (item, src) = load_item(&state, &item_id)?;
+    let full = match (src.kind, item.rel_path.as_deref()) {
+        (SourceKind::LocalFolder, Some(rel)) => {
+            let p = PathBuf::from(rel);
+            if p.is_absolute() {
+                p
+            } else {
+                PathBuf::from(&src.location).join(rel)
+            }
+        }
+        _ => return Err("仅本地磁盘影片支持定位文件所在目录".into()),
+    };
+    if !full.exists() {
+        return Err(format!("文件当前不可访问：{}", full.display()));
+    }
+    #[cfg(windows)]
+    {
+        let _ = std::process::Command::new("explorer")
+            .arg(format!("/select,{}", full.to_string_lossy()))
+            .spawn();
+    }
+    Ok(())
+}
+
+/// 文件夹目录浏览视图节点（SenPlayer 风格「海报墙 / 目录直达」双轨视图）。
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct FolderGroupView {
+    pub(crate) folder_path: String,
+    pub(crate) display_name: String,
+    pub(crate) source_name: String,
+    pub(crate) item_count: usize,
+    pub(crate) sample_item_id: Option<String>,
+    pub(crate) items: Vec<FolderItemEntryView>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct FolderItemEntryView {
+    pub(crate) id: String,
+    pub(crate) title: String,
+    pub(crate) file_name: String,
+    pub(crate) duration_ms: Option<i64>,
+    pub(crate) size_bytes: Option<u64>,
+    pub(crate) has_poster: bool,
+    pub(crate) position_ms: i64,
+    pub(crate) watched: bool,
+}
+
+#[tauri::command]
+pub(crate) fn list_folder_entries(
+    state: State<'_, AppState>,
+    source_id: Option<String>,
+) -> std::result::Result<Vec<FolderGroupView>, String> {
+    let db = state.db.lock().map_err(|_| "数据库锁不可用".to_string())?;
+    let sources = MediaSourceRepo::list(db.conn()).map_err(|e| e.to_string())?;
+    let src_map: std::collections::HashMap<String, (String, String)> = sources
+        .into_iter()
+        .map(|s| (s.id.0, (s.name, s.location)))
+        .collect();
+
+    let mut groups: std::collections::BTreeMap<String, FolderGroupView> = std::collections::BTreeMap::new();
+    let sql = if source_id.as_deref().is_some_and(|s| !s.is_empty()) {
+        "SELECT m.id, m.source_id, m.title, m.rel_path, m.duration_ms, m.size_bytes, m.poster_id,
+                COALESCE(p.position_ms, 0), COALESCE(p.watched, 0)
+         FROM media_item m
+         LEFT JOIN playback_state p ON p.item_id = m.id
+         WHERE m.source_id = ?1
+         ORDER BY m.rel_path ASC, m.title ASC
+         LIMIT 4000"
+    } else {
+        "SELECT m.id, m.source_id, m.title, m.rel_path, m.duration_ms, m.size_bytes, m.poster_id,
+                COALESCE(p.position_ms, 0), COALESCE(p.watched, 0)
+         FROM media_item m
+         LEFT JOIN playback_state p ON p.item_id = m.id
+         ORDER BY m.source_id ASC, m.rel_path ASC, m.title ASC
+         LIMIT 4000"
+    };
+
+    let mut stmt = db.conn().prepare(sql).map_err(|e| e.to_string())?;
+    let mut rows = if let Some(sid) = source_id.as_deref().filter(|s| !s.is_empty()) {
+        stmt.query([sid]).map_err(|e| e.to_string())?
+    } else {
+        stmt.query([]).map_err(|e| e.to_string())?
+    };
+
+    while let Some(row) = rows.next().map_err(|e| e.to_string())? {
+        let id: String = row.get(0).map_err(|e| e.to_string())?;
+        let sid: String = row.get(1).map_err(|e| e.to_string())?;
+        let title: String = row.get(2).map_err(|e| e.to_string())?;
+        let rel_path: Option<String> = row.get(3).map_err(|e| e.to_string())?;
+        let duration_ms: Option<i64> = row.get(4).map_err(|e| e.to_string())?;
+        let size_bytes: Option<i64> = row.get(5).map_err(|e| e.to_string())?;
+        let poster_id: Option<String> = row.get(6).map_err(|e| e.to_string())?;
+        let position_ms: i64 = row.get(7).map_err(|e| e.to_string())?;
+        let watched: i64 = row.get(8).map_err(|e| e.to_string())?;
+
+        let (src_name, src_loc) = src_map
+            .get(&sid)
+            .cloned()
+            .unwrap_or_else(|| ("未知来源".into(), String::new()));
+
+        let (folder_key, folder_display, file_name) = match rel_path.as_deref() {
+            Some(rp) if !rp.trim().is_empty() => {
+                let norm = rp.replace('\\', "/");
+                if let Some(pos) = norm.rfind('/') {
+                    let dir = &norm[..pos];
+                    let fname = &norm[pos + 1..];
+                    let key = format!("{src_name}::{dir}");
+                    let disp = dir.rsplit('/').next().filter(|s| !s.is_empty()).unwrap_or(dir);
+                    (key, format!("{src_name} / {disp}"), fname.to_string())
+                } else {
+                    (format!("{src_name}::/"), format!("{src_name}（根目录）"), norm)
+                }
+            }
+            _ => (
+                format!("{src_name}::online"),
+                if src_loc.is_empty() { src_name.clone() } else { format!("{src_name} · 在线源") },
+                title.clone(),
+            ),
+        };
+
+        let entry = groups.entry(folder_key.clone()).or_insert_with(|| FolderGroupView {
+            folder_path: folder_key,
+            display_name: folder_display,
+            source_name: src_name.clone(),
+            item_count: 0,
+            sample_item_id: None,
+            items: Vec::new(),
+        });
+        entry.item_count += 1;
+        if entry.sample_item_id.is_none() && poster_id.is_some() {
+            entry.sample_item_id = Some(id.clone());
+        }
+        entry.items.push(FolderItemEntryView {
+            id,
+            title,
+            file_name,
+            duration_ms,
+            size_bytes: size_bytes.map(|n| n.max(0) as u64),
+            has_poster: poster_id.is_some(),
+            position_ms,
+            watched: watched != 0,
+        });
+    }
+
+    let mut out: Vec<FolderGroupView> = groups.into_values().collect();
+    out.sort_by(|a, b| b.item_count.cmp(&a.item_count).then_with(|| a.display_name.cmp(&b.display_name)));
+    Ok(out)
+}
+
