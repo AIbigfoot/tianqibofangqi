@@ -52,6 +52,7 @@ const activeSourceLabel = ref('全部片库');
 const previewEnabled = ref(true);
 const addMenuOpen = ref(false);
 const consoleModeActive = ref(false);
+const playingActive = ref(false);
 const filterOpen = ref(false);
 const activeDownloadCount = ref(0);
 
@@ -61,13 +62,21 @@ const splashEnabled = ref(
 );
 const splashVisible = ref(splashEnabled.value);
 
+/**
+ * 底部 FloatingDock 单一真相源（互斥视图切换状态机）：
+ * 任意时刻只能处于 'library' | 'ai' | 'download' | 'eco' | 'settings' 之一，
+ * 从根本上杜绝多弹窗叠加导致 A → B → A 切换失效的问题。
+ */
+const activeDockView = ref<DockAction>('library');
+
+const aiHubModalOpen = computed(() => activeDockView.value === 'ai');
+const downloadModalOpen = computed(() => activeDockView.value === 'download');
+const ecosystemModalOpen = computed(() => activeDockView.value === 'eco');
+const settingsModalOpen = computed(() => activeDockView.value === 'settings');
+
 const privacyModalOpen = ref(false);
-const aiHubModalOpen = ref(false);
 const doctorModalOpen = ref(false);
-const ecosystemModalOpen = ref(false);
-const settingsModalOpen = ref(false);
 const paletteModalOpen = ref(false);
-const downloadModalOpen = ref(false);
 
 const sizeOptions = [
   { value: 'large', label: '大', title: '大海报视图' },
@@ -76,11 +85,8 @@ const sizeOptions = [
 ];
 
 const activeDockId = computed<DockAction>(() => {
-  if (aiHubModalOpen.value) return 'ai';
-  if (downloadModalOpen.value) return 'download';
-  if (ecosystemModalOpen.value) return 'eco';
-  if (settingsModalOpen.value || privacyModalOpen.value || doctorModalOpen.value) return 'settings';
-  return 'library';
+  if (privacyModalOpen.value || doctorModalOpen.value) return 'settings';
+  return activeDockView.value;
 });
 
 const privacyStatus = ref<PrivacyStatusView>({
@@ -117,7 +123,7 @@ function updateSplashEnabled(val: boolean) {
 }
 
 function replaySplashNow() {
-  settingsModalOpen.value = false;
+  activeDockView.value = 'library';
   splashVisible.value = false;
   setTimeout(() => {
     splashVisible.value = true;
@@ -227,46 +233,48 @@ function toggleFilterPanel() {
   }, 20);
 }
 
-function onDockSelect(action: DockAction) {
+function switchDockView(action: DockAction) {
   setSourcePopover(false);
   addMenuOpen.value = false;
-  switch (action) {
-    case 'library':
+  paletteModalOpen.value = false;
+  privacyModalOpen.value = false;
+  doctorModalOpen.value = false;
+
+  if (action === 'library') {
+    if (activeDockView.value === 'library') {
       document.getElementById('wall')?.scrollTo({ top: 0, behavior: 'smooth' });
-      break;
-    case 'ai':
-      aiHubModalOpen.value = true;
-      break;
-    case 'download':
-      downloadModalOpen.value = true;
-      break;
-    case 'eco':
-      ecosystemModalOpen.value = true;
-      break;
-    case 'settings':
-      settingsModalOpen.value = true;
-      break;
+    } else {
+      activeDockView.value = 'library';
+    }
+    return;
   }
+
+  activeDockView.value = action;
+}
+
+function onDockSelect(action: DockAction) {
+  switchDockView(action);
 }
 
 function handleCommandAction(action: string, ev?: MouseEvent) {
   addMenuOpen.value = false;
   setSourcePopover(false);
+  paletteModalOpen.value = false;
   switch (action) {
     case 'toggle-theme':
       toggleQuickTheme(ev);
       break;
     case 'open-ai':
-      aiHubModalOpen.value = true;
+      switchDockView('ai');
       break;
     case 'open-download':
-      downloadModalOpen.value = true;
+      switchDockView('download');
       break;
     case 'open-eco':
-      ecosystemModalOpen.value = true;
+      switchDockView('eco');
       break;
     case 'open-settings':
-      settingsModalOpen.value = true;
+      switchDockView('settings');
       break;
     case 'privacy':
       privacyModalOpen.value = true;
@@ -275,47 +283,89 @@ function handleCommandAction(action: string, ev?: MouseEvent) {
       doctorModalOpen.value = true;
       break;
     case 'add-folder':
+      switchDockView('library');
       clickProxy('add-btn');
       break;
     case 'add-online':
+      switchDockView('library');
       clickProxy('online-btn');
       break;
     case 'manage-sources':
+      switchDockView('library');
       clickProxy('manage-btn');
       break;
     case 'storage':
+      switchDockView('library');
       clickProxy('storage-btn');
       break;
     case 'metadata':
+      switchDockView('library');
       clickProxy('meta-btn');
       break;
     case 'data-migrate':
+      switchDockView('library');
       clickProxy('data-btn');
       break;
     case 'console':
+      switchDockView('library');
       clickProxy('console-btn');
       break;
     case 'toggle-sidebar':
+      if (activeDockView.value !== 'library') switchDockView('library');
       setSourcePopover(!sourcePopoverOpen.value);
       break;
     case 'toggle-multi':
+      switchDockView('library');
       clickProxy('multi-toggle');
       break;
   }
 }
 
 function onGlobalKeyDown(ev: KeyboardEvent) {
-  if ((ev.ctrlKey || ev.metaKey) && ev.key.toLowerCase() === 'k') {
+  if (playingActive.value) return;
+  const mod = ev.ctrlKey || ev.metaKey;
+  if (mod && ev.key.toLowerCase() === 'k') {
     ev.preventDefault();
     paletteModalOpen.value = !paletteModalOpen.value;
     return;
   }
-  if ((ev.ctrlKey || ev.metaKey) && ev.key === ',') {
+  if (mod && ev.key === ',') {
     ev.preventDefault();
-    settingsModalOpen.value = !settingsModalOpen.value;
+    switchDockView(activeDockView.value === 'settings' ? 'library' : 'settings');
     return;
   }
+  if (mod && !ev.altKey && !ev.shiftKey) {
+    const map: Record<string, DockAction> = {
+      '1': 'library',
+      '2': 'ai',
+      '3': 'download',
+      '4': 'eco',
+      '5': 'settings',
+    };
+    const hit = map[ev.key];
+    if (hit) {
+      ev.preventDefault();
+      switchDockView(hit);
+      return;
+    }
+  }
   if (ev.key === 'Escape') {
+    if (paletteModalOpen.value) {
+      paletteModalOpen.value = false;
+      return;
+    }
+    if (privacyModalOpen.value) {
+      privacyModalOpen.value = false;
+      return;
+    }
+    if (doctorModalOpen.value) {
+      doctorModalOpen.value = false;
+      return;
+    }
+    if (activeDockView.value !== 'library') {
+      activeDockView.value = 'library';
+      return;
+    }
     if (addMenuOpen.value) addMenuOpen.value = false;
     if (sourcePopoverOpen.value) setSourcePopover(false);
   }
@@ -340,6 +390,14 @@ window.__CINEMA_VUE__ = {
   handlesConsole: true,
   setConsoleMode(active) {
     consoleModeActive.value = active;
+  },
+  setPlayingState(active) {
+    playingActive.value = active;
+    if (active) {
+      activeDockView.value = 'library';
+      sourcePopoverOpen.value = false;
+      addMenuOpen.value = false;
+    }
   },
   setWallItems(items, total) {
     wallItems.value = items;
@@ -368,13 +426,13 @@ window.__CINEMA_VUE__ = {
     privacyModalOpen.value = true;
   },
   openAiHubModal() {
-    aiHubModalOpen.value = true;
+    switchDockView('ai');
   },
   openDoctorModal() {
     doctorModalOpen.value = true;
   },
   openEcosystemModal() {
-    ecosystemModalOpen.value = true;
+    switchDockView('eco');
   },
   syncPrivacyLock,
 };
@@ -681,9 +739,9 @@ onBeforeUnmount(() => {
     />
   </Teleport>
 
-  <!-- 底部悬浮毛玻璃 Dock 岛（滚屏自动微隐 + 水银滑移背板） -->
+  <!-- 底部悬浮毛玻璃 Dock 岛（互斥视图切换控制器；播放或主机模式时自动隐藏） -->
   <FloatingDock
-    v-if="!consoleModeActive"
+    v-if="!consoleModeActive && !playingActive"
     :active-id="activeDockId"
     :download-count="activeDownloadCount"
     @select="onDockSelect"
@@ -692,7 +750,7 @@ onBeforeUnmount(() => {
   <!-- Nior 全协议下载中心（原生 librqbit BT/磁链/种子边下边播 + HTTP + ED2K/Alist） -->
   <DownloadHubModal
     :visible="downloadModalOpen"
-    @close="downloadModalOpen = false"
+    @close="switchDockView('library')"
     @play-stream="handleBtStreamPlay"
     @active-count-change="(n) => (activeDownloadCount = n)"
     @library-changed="onEcoLibraryChanged"
@@ -705,7 +763,7 @@ onBeforeUnmount(() => {
     :preview-enabled="previewEnabled"
     :sidebar-collapsed="!sourcePopoverOpen"
     :splash-enabled="splashEnabled"
-    @close="settingsModalOpen = false"
+    @close="switchDockView('library')"
     @update:preview-enabled="syncPreviewToggle"
     @update:sidebar-collapsed="(v) => setSourcePopover(!v)"
     @update:splash-enabled="updateSplashEnabled"
@@ -748,7 +806,7 @@ onBeforeUnmount(() => {
   <!-- AI 影院大脑控制中心 -->
   <AiHubModal
     :visible="aiHubModalOpen"
-    @close="aiHubModalOpen = false"
+    @close="switchDockView('library')"
     @apply-search-results="onApplyAiSearch"
     @toast="showLocalToast"
   />
@@ -757,7 +815,7 @@ onBeforeUnmount(() => {
   <CinemaDoctorModal
     :visible="doctorModalOpen"
     @close="doctorModalOpen = false"
-    @open-ai="aiHubModalOpen = true"
+    @open-ai="switchDockView('ai')"
     @open-privacy="privacyModalOpen = true"
     @toast="showLocalToast"
   />
@@ -765,7 +823,7 @@ onBeforeUnmount(() => {
   <!-- 生态与资产治理中心 -->
   <EcosystemHubModal
     :visible="ecosystemModalOpen"
-    @close="ecosystemModalOpen = false"
+    @close="switchDockView('library')"
     @library-changed="onEcoLibraryChanged"
     @toast="showLocalToast"
   />

@@ -541,7 +541,7 @@ async function removeSub(id: string) {
 <style scoped>
 .eco-card {
   width: min(820px, 94vw);
-  max-height: 88vh;
+  max-height: calc(100vh - 108px);
   display: flex;
   flex-direction: column;
   gap: 12px;

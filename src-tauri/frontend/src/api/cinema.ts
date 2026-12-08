@@ -723,11 +723,25 @@ export interface TorrentFileItemView {
   isSubtitle: boolean;
 }
 
+export interface TorrentInspectView {
+  source: string;
+  isFilePath: boolean;
+  name: string;
+  infoHash: string;
+  totalBytes: number;
+  files: TorrentFileItemView[];
+}
+
 export const dlApi = {
   parseLinks: (rawText: string) => tauriInvoke<ParsedLinkView[]>('dl_parse_links', { rawText }),
-  submitLinks: (rawText: string, preferAlist = false) =>
-    tauriInvoke<string>('dl_submit_links', { rawText, preferAlist }),
+  submitLinks: (rawText: string, preferAlist = false, videoOnly = true) =>
+    tauriInvoke<string>('dl_submit_links', { rawText, preferAlist, videoOnly }),
   pickAndAddTorrent: () => tauriInvoke<string>('dl_pick_and_add_torrent'),
+  inspectTorrent: (source: string, isFilePath: boolean) =>
+    tauriInvoke<TorrentInspectView>('dl_inspect_torrent', { source, isFilePath }),
+  pickTorrentForInspect: () => tauriInvoke<TorrentInspectView | null>('dl_pick_torrent_for_inspect'),
+  submitBtWithFiles: (source: string, isFilePath: boolean, onlyFiles: number[]) =>
+    tauriInvoke<string>('dl_submit_bt_with_files', { source, isFilePath, onlyFiles }),
   listTasks: () => tauriInvoke<UnifiedDownloadTaskView[]>('dl_list_tasks'),
   taskAction: (taskId: string, action: 'pause' | 'resume' | 'delete' | 'forget' | 'open_folder') =>
     tauriInvoke<void>('dl_task_action', { taskId, action }),

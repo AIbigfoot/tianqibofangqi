@@ -41,6 +41,66 @@ const KEY_VIDEO_DL_DIR: &str = "video_download.dir";
 const KEY_VIDEO_SPEED_KBPS: &str = "video_download.speed_limit_kbps";
 const KEY_VIDEO_AUTO_IMPORT: &str = "video_download.auto_import";
 
+/// 默认仅下载视频与字幕的正则过滤（自动跳过 .txt / .url / .html / .jpg / .exe / 广告图文）
+const VIDEO_AND_SUB_REGEX: &str =
+    r"(?i)\.(mp4|mkv|avi|mov|wmv|flv|webm|m4v|ts|m2ts|rmvb|mpg|mpeg|srt|ass|ssa|vtt|sub|idx)$";
+
+/// 主视频体积阈值：当种子内存在 >= 15MB 的主视频时，自动剔除 < 15MB 的贴片宣传/Sample 小视频
+const MAIN_VIDEO_MIN_BYTES: u64 = 15 * 1024 * 1024;
+
+/// 预检种子文件清单（尚未写入磁盘前返回给前端供用户勾选）
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TorrentInspectView {
+    pub source: String,
+    pub is_file_path: bool,
+    pub name: String,
+    pub info_hash: String,
+    pub total_bytes: u64,
+    pub files: Vec<TorrentFileItemView>,
+}
+
+fn is_promo_or_sample_name(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    lower.contains("sample")
+        || lower.contains("宣传")
+        || lower.contains("广告")
+        || lower.contains("扫码")
+        || lower.contains("trailer")
+}
+
+/// 智能默认勾选策略：
+/// 1. 仅选中视频 + 字幕文件；
+/// 2. 若种子内存在 >= 15MB 的主视频，自动排除 < 15MB 的广告贴片/Sample 视频；
+/// 3. 若整个种子不含任何视频/字幕（例如纯压缩包），兜底全选。
+fn compute_smart_default_indices(
+    files: &[librqbit::api::TorrentDetailsResponseFile],
+) -> Vec<usize> {
+    let has_main_video = files
+        .iter()
+        .any(|f| is_video_filename(&f.name) && f.length >= MAIN_VIDEO_MIN_BYTES);
+
+    let mut picked = Vec::new();
+    for (idx, f) in files.iter().enumerate() {
+        let is_vid = is_video_filename(&f.name);
+        let is_sub = is_subtitle_filename(&f.name);
+        if is_sub {
+            picked.push(idx);
+        } else if is_vid {
+            if has_main_video && (f.length < MAIN_VIDEO_MIN_BYTES || is_promo_or_sample_name(&f.name))
+            {
+                continue;
+            }
+            picked.push(idx);
+        }
+    }
+    if picked.is_empty() {
+        (0..files.len()).collect()
+    } else {
+        picked
+    }
+}
+
 struct BtRuntime {
     api: Arc<Api>,
     stream_port: u16,
@@ -249,12 +309,17 @@ pub(crate) fn dl_parse_links(raw_text: String) -> Vec<ParsedLinkView> {
 }
 
 /// 提交多行混合链接到最合适的下载引擎（原生 BT / HTTP / Alist 离线 / ED2K 队列）。
+///
+/// `video_only` 默认开启 (`true`)：BT/磁链自动过滤掉 .txt/.url/.html/.jpg/广告贴片等垃圾文件，
+/// 仅下载主视频与字幕文件（避免默认下载种子内所有无关内容）。
 #[tauri::command]
 pub(crate) async fn dl_submit_links(
     state: State<'_, AppState>,
     raw_text: String,
     prefer_alist: Option<bool>,
+    video_only: Option<bool>,
 ) -> Result<String, String> {
+    let only_video_sub = video_only.unwrap_or(true);
     let lines: Vec<String> = raw_text
         .lines()
         .map(str::trim)
@@ -299,17 +364,49 @@ pub(crate) async fn dl_submit_links(
                 let mut opts = AddTorrentOptions::default();
                 opts.overwrite = true;
                 opts.output_folder = Some(video_dir.to_string_lossy().into_owned());
-                api.api_add_torrent(AddTorrent::from_url(enriched), Some(opts))
-                    .await
-                    .map_err(|e| format!("添加磁链失败：{e}"))?;
+                if only_video_sub {
+                    opts.only_files_regex = Some(VIDEO_AND_SUB_REGEX.to_string());
+                }
+                let res = api
+                    .api_add_torrent(AddTorrent::from_url(enriched.clone()), Some(opts))
+                    .await;
+                if let Err(err) = res {
+                    if only_video_sub {
+                        // 若该种子不含任何视频/字幕文件，回退为不限正则兜底添加
+                        let mut fallback = AddTorrentOptions::default();
+                        fallback.overwrite = true;
+                        fallback.output_folder = Some(video_dir.to_string_lossy().into_owned());
+                        api.api_add_torrent(AddTorrent::from_url(enriched), Some(fallback))
+                            .await
+                            .map_err(|e| format!("添加磁链失败：{e}（{err}）"))?;
+                    } else {
+                        return Err(format!("添加磁链失败：{err}"));
+                    }
+                }
                 bt_added += 1;
             }
             LinkProtocol::Torrent => {
                 let bytes = std::fs::read(&raw).map_err(|e| format!("读取 .torrent 文件失败：{e}"))?;
                 let (api, _, _) = ensure_bt_runtime_with(video_dir.clone(), speed_kbps).await?;
+                let smart_indices = if only_video_sub {
+                    let mut inspect_opts = AddTorrentOptions::default();
+                    inspect_opts.list_only = true;
+                    api.api_add_torrent(AddTorrent::from_bytes(bytes.clone()), Some(inspect_opts))
+                        .await
+                        .ok()
+                        .and_then(|resp| resp.details.files)
+                        .map(|files| compute_smart_default_indices(&files))
+                } else {
+                    None
+                };
                 let mut opts = AddTorrentOptions::default();
                 opts.overwrite = true;
                 opts.output_folder = Some(video_dir.to_string_lossy().into_owned());
+                if let Some(indices) = smart_indices {
+                    opts.only_files = Some(indices);
+                } else if only_video_sub {
+                    opts.only_files_regex = Some(VIDEO_AND_SUB_REGEX.to_string());
+                }
                 api.api_add_torrent(AddTorrent::from_bytes(bytes), Some(opts))
                     .await
                     .map_err(|e| format!("解析 .torrent 种子失败：{e}"))?;
@@ -424,7 +521,7 @@ pub(crate) async fn dl_submit_links(
     Ok(summary.join(" · "))
 }
 
-/// 弹出原生文件选择器导入本地 `.torrent` 种子文件并立即开下。
+/// 弹出原生文件选择器导入本地 `.torrent` 种子文件并立即开下（默认仅下视频与字幕）。
 #[tauri::command]
 pub(crate) async fn dl_pick_and_add_torrent(
     app: AppHandle,
@@ -446,7 +543,140 @@ pub(crate) async fn dl_pick_and_add_torrent(
     let path = file
         .into_path()
         .map_err(|_| "仅支持本地种子路径".to_string())?;
-    dl_submit_links(state, path.to_string_lossy().into_owned(), Some(false)).await
+    dl_submit_links(state, path.to_string_lossy().into_owned(), Some(false), Some(true)).await
+}
+
+/// 下载前预检磁链或 `.torrent` 种子内的完整文件清单（`list_only: true`，零落盘、不开始下载），
+/// 并默认仅预选「主视频 + 字幕」，自动取消勾选广告图文/TXT/Sample 贴片。
+#[tauri::command]
+pub(crate) async fn dl_inspect_torrent(
+    state: State<'_, AppState>,
+    source: String,
+    is_file_path: bool,
+) -> Result<TorrentInspectView, String> {
+    let trimmed = source.trim().to_string();
+    if trimmed.is_empty() {
+        return Err("请先输入磁链地址或选择 .torrent 文件".into());
+    }
+    let (video_dir, speed_kbps) = {
+        let db = state.db.lock().map_err(|_| "数据库锁不可用".to_string())?;
+        (resolve_video_download_dir(&db)?, read_speed_limit_kbps(&db))
+    };
+    let (api, _, _) = ensure_bt_runtime_with(video_dir, speed_kbps).await?;
+
+    let mut opts = AddTorrentOptions::default();
+    opts.list_only = true;
+
+    let resp = if is_file_path {
+        let bytes = std::fs::read(&trimmed).map_err(|e| format!("读取 .torrent 文件失败：{e}"))?;
+        api.api_add_torrent(AddTorrent::from_bytes(bytes), Some(opts))
+            .await
+            .map_err(|e| format!("解析种子文件清单失败：{e}"))?
+    } else {
+        let enriched = enrich_magnet_with_trackers(&trimmed);
+        tokio::time::timeout(
+            std::time::Duration::from_secs(25),
+            api.api_add_torrent(AddTorrent::from_url(enriched), Some(opts)),
+        )
+        .await
+        .map_err(|_| "磁链元数据拉取超时（25s），节点较少，可直接点击「开始下载」并在队列中随时选文件".to_string())?
+        .map_err(|e| format!("解析磁链元数据失败：{e}"))?
+    };
+
+    let raw_files = resp.details.files.unwrap_or_default();
+    let smart_set: HashSet<usize> = compute_smart_default_indices(&raw_files).into_iter().collect();
+    let total_bytes: u64 = raw_files.iter().map(|f| f.length).sum();
+    let files = raw_files
+        .into_iter()
+        .enumerate()
+        .map(|(index, f)| {
+            let is_video = is_video_filename(&f.name);
+            let is_subtitle = is_subtitle_filename(&f.name);
+            TorrentFileItemView {
+                index,
+                name: f.name,
+                length: f.length,
+                included: smart_set.contains(&index),
+                is_video,
+                is_subtitle,
+            }
+        })
+        .collect();
+
+    Ok(TorrentInspectView {
+        source: trimmed,
+        is_file_path,
+        name: resp
+            .details
+            .name
+            .unwrap_or_else(|| format!("Torrent {}", &resp.details.info_hash[..8.min(resp.details.info_hash.len())])),
+        info_hash: resp.details.info_hash,
+        total_bytes,
+        files,
+    })
+}
+
+/// 弹出原生文件选择器选取 `.torrent` 并立即解析其文件清单（不直接开下，先给用户确认勾选）。
+#[tauri::command]
+pub(crate) async fn dl_pick_torrent_for_inspect(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<Option<TorrentInspectView>, String> {
+    let picked = tauri::async_runtime::spawn_blocking(move || {
+        app.dialog()
+            .file()
+            .set_title("选择 .torrent 种子文件（先预览选文件）")
+            .add_filter("BitTorrent 种子", &["torrent"])
+            .blocking_pick_file()
+    })
+    .await
+    .map_err(|e| format!("打开种子文件选择器失败：{e}"))?;
+
+    let Some(file) = picked else {
+        return Ok(None);
+    };
+    let path = file
+        .into_path()
+        .map_err(|_| "仅支持本地种子路径".to_string())?;
+    let inspected = dl_inspect_torrent(state, path.to_string_lossy().into_owned(), true).await?;
+    Ok(Some(inspected))
+}
+
+/// 按用户确认勾选的文件索引启动 BT / 磁链下载（精确落盘至视频下载目录，绝不下载未勾选的垃圾文件）。
+#[tauri::command]
+pub(crate) async fn dl_submit_bt_with_files(
+    state: State<'_, AppState>,
+    source: String,
+    is_file_path: bool,
+    only_files: Vec<usize>,
+) -> Result<String, String> {
+    if only_files.is_empty() {
+        return Err("请至少勾选 1 个要下载的文件".into());
+    }
+    let (video_dir, speed_kbps) = {
+        let db = state.db.lock().map_err(|_| "数据库锁不可用".to_string())?;
+        (resolve_video_download_dir(&db)?, read_speed_limit_kbps(&db))
+    };
+    let (api, _, _) = ensure_bt_runtime_with(video_dir.clone(), speed_kbps).await?;
+
+    let count = only_files.len();
+    let mut opts = AddTorrentOptions::default();
+    opts.overwrite = true;
+    opts.output_folder = Some(video_dir.to_string_lossy().into_owned());
+    opts.only_files = Some(only_files);
+
+    if is_file_path {
+        let bytes = std::fs::read(source.trim()).map_err(|e| format!("读取 .torrent 文件失败：{e}"))?;
+        api.api_add_torrent(AddTorrent::from_bytes(bytes), Some(opts))
+            .await
+            .map_err(|e| format!("添加种子任务失败：{e}"))?;
+    } else {
+        let enriched = enrich_magnet_with_trackers(source.trim());
+        api.api_add_torrent(AddTorrent::from_url(enriched), Some(opts))
+            .await
+            .map_err(|e| format!("添加磁链任务失败：{e}"))?;
+    }
+    Ok(format!("已开始精准下载（仅下载已选 {count} 个文件）"))
 }
 
 /// 列出所有下载任务（原生 librqbit BT 任务 + HTTP 直链 + ED2K 队列）。
@@ -497,7 +727,7 @@ pub(crate) async fn dl_list_tasks() -> Result<Vec<UnifiedDownloadTaskView>, Stri
                 0.0
             };
 
-            // 找出种子内最大的视频文件，生成「边下边播」HTTP Range 串流地址
+            // 找出种子内已勾选的最大视频文件，生成「边下边播」HTTP Range 串流地址
             let best_video_idx = api
                 .api_torrent_details(TorrentIdOrHash::Id(tid))
                 .ok()
@@ -506,8 +736,15 @@ pub(crate) async fn dl_list_tasks() -> Result<Vec<UnifiedDownloadTaskView>, Stri
                     files
                         .iter()
                         .enumerate()
-                        .filter(|(_, f)| is_video_filename(&f.name))
+                        .filter(|(_, f)| f.included && is_video_filename(&f.name))
                         .max_by_key(|(_, f)| f.length)
+                        .or_else(|| {
+                            files
+                                .iter()
+                                .enumerate()
+                                .filter(|(_, f)| is_video_filename(&f.name))
+                                .max_by_key(|(_, f)| f.length)
+                        })
                         .or_else(|| files.iter().enumerate().max_by_key(|(_, f)| f.length))
                         .map(|(idx, _)| idx)
                 });
@@ -775,7 +1012,7 @@ pub(crate) struct VideoDownloadSettingsView {
     pub(crate) auto_import: bool,
 }
 
-#[derive(Serialize)]
+#[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct TorrentFileItemView {
     pub(crate) index: usize,

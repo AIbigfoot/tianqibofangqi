@@ -36,6 +36,7 @@ interface TauriGlobal {
 interface CinemaVueBridge {
   handlesConsole: boolean;
   setConsoleMode: (active: boolean) => void;
+  setPlayingState?: (active: boolean) => void;
   setWallItems: (items: import('./api/cinema').ItemView[], total: number) => void;
   setWallSize: (size: 'large' | 'mid' | 'small') => void;
   setSelectMode: (on: boolean, selectedIds: string[]) => void;

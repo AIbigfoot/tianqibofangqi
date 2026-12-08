@@ -169,8 +169,20 @@ function showConnecting(text) {
  */
 function showPlayerError(text) {
   els['pc-title'].textContent = text;
+  const noteEl = els['player-connecting']?.querySelector('.pc-note');
+  if (noteEl) {
+    if (String(playingId || '').startsWith('bt-stream-')) {
+      noteEl.innerHTML = '磁链边下边播需要等待首段视频分片就绪。<br />可点击下方返回海报墙或回到下载中心查看节点速度。';
+    } else {
+      noteEl.innerHTML = '请确认视频文件完整且路径可访问；若为在线资源，请检查网络或代理设置。';
+    }
+  }
   els['player-connecting'].classList.remove('hidden');
   els['player-connecting'].classList.add('error');
+  // 立即隐藏原生 mpv 子窗口并收起控制条，确保「返回海报墙」按钮 100% 可点击不被截获
+  if (invoke) invoke('hide_player_host').catch(() => {});
+  closeFloatPanel();
+  closeRateOverlay();
 }
 
 function hidePlayerError() {
@@ -1296,6 +1308,9 @@ async function play(itemId, startMs, item) {
   // 先进入播放页并把控制条亮出来：在线源解析要联网，断网时可能长时间不回，
   // 不能让用户对着黑屏却没有「返回」的出口。
   playingId = itemId;
+  if (window.__CINEMA_VUE__ && window.__CINEMA_VUE__.setPlayingState) {
+    window.__CINEMA_VUE__.setPlayingState(true);
+  }
   paused = false;
   playerReserveCss = 0;
   currentDurationMs = 0;
@@ -1936,8 +1951,11 @@ function handlePlayerBarAction(msg) {
       break;
     case 'subtitle':
       subTarget = null;
-      if (floatPanelKind === 'subtitle') closeSubtitleMenu();
-      else openSubtitleMenu();
+      if (['subtitle', 'privacy', 'failure', 'external'].includes(floatPanelKind)) {
+        closeFloatPanel();
+      } else {
+        openSubtitleMenu();
+      }
       break;
     case 'add-multi':
       addToMulti();
@@ -2155,6 +2173,15 @@ function handlePlayerKey(key, target) {
       revealPlayerBar();
       changeVolume(-5);
       return true;
+    case 'Escape':
+      if (floatPanelKind) {
+        closeFloatPanel();
+      } else if (rateOverlayOpen) {
+        closeRateOverlay();
+      } else {
+        void closePlayer();
+      }
+      return true;
     case 'm':
     case 'M':
       revealPlayerBar();
@@ -2200,6 +2227,9 @@ async function closePlayer() {
   // 若先 await 后端，界面就会停在黑屏上（正是用户反馈的那种「黑屏且没有返回」）。
   const id = playingId;
   playingId = null;
+  if (window.__CINEMA_VUE__ && window.__CINEMA_VUE__.setPlayingState) {
+    window.__CINEMA_VUE__.setPlayingState(false);
+  }
   playerReserveCss = 0;
   currentDurationMs = 0;
   lastPositionMs = 0;
@@ -7780,6 +7810,7 @@ async function bindNativeEvents() {
   });
   // 原生画面窗口截获的方向键：焦点落在画面上时页面收不到 keydown，由后端转发虚拟键码
   const VK_TO_KEY = {
+    0x1B: 'Escape',
     0x20: ' ',
     0x25: 'ArrowLeft',
     0x26: 'ArrowUp',

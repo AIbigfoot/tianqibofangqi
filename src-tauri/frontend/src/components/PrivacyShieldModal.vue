@@ -105,7 +105,7 @@ async function lockNow() {
 
 <template>
   <Transition name="cinema-modal">
-    <div v-if="visible" class="modal" @click.self="emit('close')">
+    <div v-if="visible" class="modal modal-top" @click.self="emit('close')">
       <div class="modal-card storage-card">
         <h3>安全、隐私与硬件解码</h3>
 

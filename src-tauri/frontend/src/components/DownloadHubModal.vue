@@ -7,6 +7,7 @@ import {
   type AlistSettingsView,
   type ParsedLinkView,
   type TorrentFileItemView,
+  type TorrentInspectView,
   type UnifiedDownloadTaskView,
   type VideoDownloadSettingsView,
 } from '@/api/cinema';
@@ -34,8 +35,29 @@ const linkText = ref('');
 const parsedPreview = ref<ParsedLinkView[]>([]);
 const submitting = ref(false);
 const preferAlist = ref(false);
+const videoOnly = ref(true);
 const tasks = ref<UnifiedDownloadTaskView[]>([]);
 const clipboardHint = ref('');
+
+// 下载前预检确认框（先解析种子/磁链文件清单，仅默认勾选主视频与字幕，确认后再开下）
+const inspecting = ref(false);
+const pendingInspect = ref<TorrentInspectView | null>(null);
+const inspectSelected = ref<Set<number>>(new Set());
+
+const firstMagnetLink = computed(() => {
+  const line = linkText.value
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .find((l) => /^magnet:\?/i.test(l));
+  return line || '';
+});
+
+const inspectSelectedBytes = computed(() => {
+  if (!pendingInspect.value) return 0;
+  return pendingInspect.value.files
+    .filter((f) => inspectSelected.value.has(f.index))
+    .reduce((sum, f) => sum + f.length, 0);
+});
 
 // 独立视频下载目录配置（与元数据/杂项下载完全解耦）
 const videoCfg = ref<VideoDownloadSettingsView>({
@@ -252,10 +274,11 @@ async function submitLinks() {
   if (!linkText.value.trim() || submitting.value) return;
   submitting.value = true;
   try {
-    const msg = await dlApi.submitLinks(linkText.value, preferAlist.value);
+    const msg = await dlApi.submitLinks(linkText.value, preferAlist.value, videoOnly.value);
     emit('toast', msg || '任务已添加');
     linkText.value = '';
     parsedPreview.value = [];
+    pendingInspect.value = null;
     await refreshTasks();
   } catch (err) {
     emit('toast', String(err));
@@ -265,13 +288,83 @@ async function submitLinks() {
 }
 
 async function importTorrentFile() {
+  if (inspecting.value || submitting.value) return;
+  inspecting.value = true;
+  try {
+    const res = await dlApi.pickTorrentForInspect();
+    if (res) {
+      pendingInspect.value = res;
+      inspectSelected.value = new Set(res.files.filter((f) => f.included).map((f) => f.index));
+    }
+  } catch (err) {
+    emit('toast', String(err));
+  } finally {
+    inspecting.value = false;
+  }
+}
+
+async function inspectMagnetBeforeDownload() {
+  if (!firstMagnetLink.value || inspecting.value) return;
+  inspecting.value = true;
+  try {
+    const res = await dlApi.inspectTorrent(firstMagnetLink.value, false);
+    pendingInspect.value = res;
+    inspectSelected.value = new Set(res.files.filter((f) => f.included).map((f) => f.index));
+  } catch (err) {
+    emit('toast', String(err));
+  } finally {
+    inspecting.value = false;
+  }
+}
+
+function toggleInspectIdx(idx: number) {
+  const next = new Set(inspectSelected.value);
+  if (next.has(idx)) next.delete(idx);
+  else next.add(idx);
+  inspectSelected.value = next;
+}
+
+function inspectPickSmartVideo() {
+  if (!pendingInspect.value) return;
+  const files = pendingInspect.value.files;
+  const hasMain = files.some((f) => f.isVideo && f.length >= 15 * 1024 * 1024);
+  const picks = files
+    .filter((f) => {
+      if (f.isSubtitle) return true;
+      if (!f.isVideo) return false;
+      if (hasMain && f.length < 15 * 1024 * 1024) return false;
+      return true;
+    })
+    .map((f) => f.index);
+  inspectSelected.value = new Set(picks.length ? picks : files.map((f) => f.index));
+}
+
+function inspectPickAll() {
+  if (!pendingInspect.value) return;
+  inspectSelected.value = new Set(pendingInspect.value.files.map((f) => f.index));
+}
+
+async function confirmInspectDownload() {
+  if (!pendingInspect.value || submitting.value) return;
+  const chosen = Array.from(inspectSelected.value).sort((a, b) => a - b);
+  if (!chosen.length) {
+    emit('toast', '请至少勾选 1 个要下载的文件');
+    return;
+  }
   submitting.value = true;
   try {
-    const msg = await dlApi.pickAndAddTorrent();
-    if (msg) {
-      emit('toast', msg);
-      await refreshTasks();
+    const msg = await dlApi.submitBtWithFiles(
+      pendingInspect.value.source,
+      pendingInspect.value.isFilePath,
+      chosen,
+    );
+    emit('toast', msg);
+    if (!pendingInspect.value.isFilePath) {
+      linkText.value = '';
+      parsedPreview.value = [];
     }
+    pendingInspect.value = null;
+    await refreshTasks();
   } catch (err) {
     emit('toast', String(err));
   } finally {
@@ -456,15 +549,74 @@ onBeforeUnmount(() => {
             </div>
 
             <div class="dl-actions-row">
-              <button class="btn primary" type="button" :disabled="submitting" @click="submitLinks">
+              <button class="btn primary" type="button" :disabled="submitting || inspecting" @click="submitLinks">
                 {{ submitting ? '正在启动...' : '开始下载' }}
               </button>
-              <button class="btn" type="button" :disabled="submitting" @click="importTorrentFile">
-                📂 导入 .torrent 种子
+              <button
+                v-if="firstMagnetLink"
+                class="btn"
+                type="button"
+                :disabled="inspecting || submitting"
+                title="先解析磁链文件清单，自由勾选要下载的视频后再写入磁盘"
+                @click="inspectMagnetBeforeDownload"
+              >
+                {{ inspecting ? '正在拉取元数据...' : '📋 预选文件' }}
               </button>
+              <button class="btn" type="button" :disabled="submitting || inspecting" @click="importTorrentFile">
+                {{ inspecting ? '解析中...' : '📂 导入 .torrent 选文件' }}
+              </button>
+              <label class="dl-check" title="开启后 BT/磁链自动过滤广告图文、TXT、HTML 与贴片小视频，仅下主视频与字幕">
+                <input v-model="videoOnly" type="checkbox" />
+                <span>🎬 仅下视频与字幕</span>
+              </label>
               <label v-if="alist.endpoint" class="dl-check">
                 <input v-model="preferAlist" type="checkbox" />
                 <span>优先推至 Alist 离线</span>
+              </label>
+            </div>
+          </div>
+
+          <!-- 下载前预检选文件确认卡片（零落盘先选文件，默认仅勾选主视频与字幕） -->
+          <div v-if="pendingInspect" class="dl-inspect-card">
+            <div class="dl-file-head">
+              <div>
+                <div style="font-size: 13px; font-weight: 700">
+                  📋 确认下载文件 · {{ pendingInspect.name }}
+                </div>
+                <div class="muted" style="font-size: 11.5px; margin-top: 2px">
+                  已选 {{ inspectSelected.size }} / {{ pendingInspect.files.length }} 个文件（共
+                  {{ formatBytes(inspectSelectedBytes) }} / {{ formatBytes(pendingInspect.totalBytes) }}）· 已自动过滤垃圾广告文件
+                </div>
+              </div>
+              <div class="grow" />
+              <button class="btn dl-mini" type="button" @click="inspectPickSmartVideo">🎬 仅选主视频与字幕</button>
+              <button class="btn ghost dl-mini" type="button" @click="inspectPickAll">全选</button>
+              <button class="btn ghost dl-mini" type="button" @click="pendingInspect = null">取消</button>
+              <button
+                class="btn primary dl-mini"
+                type="button"
+                :disabled="submitting"
+                @click="confirmInspectDownload"
+              >
+                {{ submitting ? '启动中...' : '确认开始下载' }}
+              </button>
+            </div>
+            <div class="dl-file-list">
+              <label
+                v-for="f in pendingInspect.files"
+                :key="f.index"
+                class="dl-file-row"
+                :class="{ picked: inspectSelected.has(f.index) }"
+              >
+                <input
+                  type="checkbox"
+                  :checked="inspectSelected.has(f.index)"
+                  @change="toggleInspectIdx(f.index)"
+                />
+                <span v-if="f.isVideo" class="dl-tag-vid">VIDEO</span>
+                <span v-else-if="f.isSubtitle" class="dl-tag-sub">SUB</span>
+                <span class="dl-file-name" :title="f.name">{{ f.name }}</span>
+                <span class="dl-prev-size">{{ formatBytes(f.length) }}</span>
               </label>
             </div>
           </div>
@@ -649,7 +801,7 @@ onBeforeUnmount(() => {
 <style scoped>
 .dl-card {
   width: min(820px, 94vw);
-  max-height: 86vh;
+  max-height: calc(100vh - 108px);
   display: flex;
   flex-direction: column;
   gap: 12px;
@@ -912,6 +1064,16 @@ onBeforeUnmount(() => {
   border-radius: 10px;
   background: var(--bg-surface);
   border: 1px solid var(--line);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.dl-inspect-card {
+  padding: 12px 14px;
+  border-radius: 14px;
+  background: var(--bg-surface);
+  border: 1.5px solid var(--blue);
+  box-shadow: 0 0 0 3px var(--cinema-accent-glow);
   display: flex;
   flex-direction: column;
   gap: 8px;
