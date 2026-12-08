@@ -13,6 +13,7 @@ import PinLockOverlay from '@/components/PinLockOverlay.vue';
 import PrivacyShieldModal from '@/components/PrivacyShieldModal.vue';
 import AiHubModal from '@/components/AiHubModal.vue';
 import CinemaDoctorModal from '@/components/CinemaDoctorModal.vue';
+import EcosystemHubModal from '@/components/EcosystemHubModal.vue';
 import { startGamepadConsoleLoop } from '@/composables/useGamepadConsole';
 
 const wallItems = shallowRef<ItemView[]>([]);
@@ -26,6 +27,7 @@ const selectedSet = shallowRef<Set<string>>(new Set());
 const privacyModalOpen = ref(false);
 const aiHubModalOpen = ref(false);
 const doctorModalOpen = ref(false);
+const ecosystemModalOpen = ref(false);
 let stopGamepad: (() => void) | null = null;
 const privacyStatus = ref<PrivacyStatusView>({
   pinEnabled: false,
@@ -115,6 +117,9 @@ window.__CINEMA_VUE__ = {
   openDoctorModal() {
     doctorModalOpen.value = true;
   },
+  openEcosystemModal() {
+    ecosystemModalOpen.value = true;
+  },
   syncPrivacyLock,
 };
 
@@ -142,6 +147,19 @@ onMounted(async () => {
         if (!hidden) void syncPrivacyLock();
       }),
     );
+    unlisteners.push(
+      await tauriListen<{ url: string; title: string }>('cinema://userscript-push', (ev) => {
+        if (ev?.url) {
+          showLocalToast(`收到浏览器油猴推送：${ev.title || ev.url}`);
+          const onlineInput = document.getElementById('online-url') as HTMLInputElement | null;
+          const onlineModal = document.getElementById('online-modal');
+          if (onlineInput && onlineModal) {
+            onlineInput.value = ev.url;
+            onlineModal.classList.remove('hidden');
+          }
+        }
+      }),
+    );
   }
 
   idleTimer = setInterval(async () => {
@@ -156,6 +174,10 @@ onMounted(async () => {
     }
   }, 15_000);
 });
+
+function onEcoLibraryChanged() {
+  window.dispatchEvent(new CustomEvent('cinema-refresh'));
+}
 
 onBeforeUnmount(() => {
   stopGamepad?.();
@@ -211,6 +233,14 @@ onBeforeUnmount(() => {
     @close="doctorModalOpen = false"
     @open-ai="aiHubModalOpen = true"
     @open-privacy="privacyModalOpen = true"
+    @toast="showLocalToast"
+  />
+
+  <!-- 生态与资产治理中心（WebDAV / NFO / 去重重命名 / 下载闭环 / 插件订阅） -->
+  <EcosystemHubModal
+    :visible="ecosystemModalOpen"
+    @close="ecosystemModalOpen = false"
+    @library-changed="onEcoLibraryChanged"
     @toast="showLocalToast"
   />
 

@@ -598,6 +598,15 @@ impl MediaItemRepo {
         Ok(())
     }
 
+    /// 安全重命名后同步更新条目的相对路径。
+    pub fn set_rel_path(conn: &Connection, id: &ItemId, rel_path: &str) -> Result<()> {
+        conn.execute(
+            "UPDATE media_item SET rel_path = ?2, updated_at = ?3 WHERE id = ?1",
+            params![id.as_str(), rel_path, now_ms()],
+        )?;
+        Ok(())
+    }
+
     /// 回填入库时间。仅用于**导入**：`upsert` 的插入路径以当前时间为入库时间，
     /// 而「最近添加」排序要按原库的入库时间还原（PRD FR-07）。
     pub fn set_created_at(conn: &Connection, id: &ItemId, created_at: i64) -> Result<()> {
@@ -1811,5 +1820,90 @@ mod tests {
         assert_eq!(stats.done, 1);
         assert_eq!(stats.pending, 1);
         assert_eq!(stats.last_scraped_at, Some(111));
+    }
+}
+
+
+// ---------------------------------------------------------------------------
+// subscription（追更订阅 · Step 5）
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Subscription {
+    pub id: String,
+    /// `actor` | `series` | `keyword` | `plugin`
+    pub kind: String,
+    pub name: String,
+    pub query: String,
+    pub plugin_id: Option<String>,
+    pub last_checked_at: Option<i64>,
+    pub last_count: i64,
+    pub created_at: i64,
+}
+
+pub struct SubscriptionRepo;
+
+impl SubscriptionRepo {
+    pub fn add(
+        conn: &Connection,
+        kind: &str,
+        name: &str,
+        query: &str,
+        plugin_id: Option<&str>,
+    ) -> Result<Subscription> {
+        let now = now_ms();
+        let id = format!("sub-{now}");
+        conn.execute(
+            "INSERT INTO subscription (id, kind, name, query, plugin_id, last_checked_at, last_count, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, NULL, 0, ?6)",
+            params![id, kind.trim(), name.trim(), query.trim(), plugin_id, now],
+        )?;
+        Ok(Subscription {
+            id,
+            kind: kind.trim().to_owned(),
+            name: name.trim().to_owned(),
+            query: query.trim().to_owned(),
+            plugin_id: plugin_id.map(str::to_owned),
+            last_checked_at: None,
+            last_count: 0,
+            created_at: now,
+        })
+    }
+
+    pub fn list(conn: &Connection) -> Result<Vec<Subscription>> {
+        let mut stmt = conn.prepare(
+            "SELECT id, kind, name, query, plugin_id, last_checked_at, last_count, created_at
+             FROM subscription ORDER BY created_at DESC",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok(Subscription {
+                id: row.get(0)?,
+                kind: row.get(1)?,
+                name: row.get(2)?,
+                query: row.get(3)?,
+                plugin_id: row.get(4)?,
+                last_checked_at: row.get(5)?,
+                last_count: row.get(6)?,
+                created_at: row.get(7)?,
+            })
+        })?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    pub fn update_check(conn: &Connection, id: &str, count: i64) -> Result<()> {
+        conn.execute(
+            "UPDATE subscription SET last_checked_at = ?2, last_count = ?3 WHERE id = ?1",
+            params![id, now_ms(), count],
+        )?;
+        Ok(())
+    }
+
+    pub fn delete(conn: &Connection, id: &str) -> Result<usize> {
+        let n = conn.execute("DELETE FROM subscription WHERE id = ?1", params![id])?;
+        Ok(n)
     }
 }

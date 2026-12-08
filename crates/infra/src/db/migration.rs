@@ -84,6 +84,11 @@ pub const MIGRATIONS: &[Migration] = &[
         name: "0011_bookmarks",
         sql: include_str!("../../migrations/0011_bookmarks.sql"),
     },
+    Migration {
+        version: 12,
+        name: "0012_subscriptions",
+        sql: include_str!("../../migrations/0012_subscriptions.sql"),
+    },
 ];
 
 /// 旧库自愈：`0003_metadata` 曾被改写成最终形态，但已登记 version=3 的库不会重跑，

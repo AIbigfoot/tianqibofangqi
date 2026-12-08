@@ -591,6 +591,25 @@ pub(crate) fn prepare_open_player(
     item_id: &str,
 ) -> std::result::Result<OpenPrepared, String> {
     let (item, src) = load_item(state, item_id)?;
+    // WebDAV / 云盘挂载源：直接携带加密 Basic Auth 请求头流式直出给 libmpv，零落盘秒开
+    if src.kind == SourceKind::CloudDrive {
+        let url = item
+            .url
+            .clone()
+            .filter(|u| !u.trim().is_empty())
+            .ok_or_else(|| "云盘条目缺少远程地址".to_string())?;
+        let cfg = {
+            let db = state.db.lock().map_err(|_| "数据库锁不可用".to_string())?;
+            crate::commands::ecosystem::load_webdav_config(&db, &src)
+        };
+        let ref_ = cinema_adapters::webdav::playable_ref_for_webdav(&url, Some(&cfg));
+        return Ok(OpenPrepared {
+            item,
+            ref_,
+            facts: None,
+            stream: None,
+        });
+    }
     let provider = provider_for(&src, state.prober.as_ref(), &state.downloads)
         .map_err(|e| e.reason().to_string())?;
     // 已下载完成的在线条目直接播本地成品，避免每次点开都重新边下边播

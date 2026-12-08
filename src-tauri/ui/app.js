@@ -24,7 +24,7 @@ const DPR = window.devicePixelRatio || 1;
 
 const els = {};
 [
-  'add-btn', 'data-btn', 'online-btn', 'manage-btn', 'meta-btn', 'ai-hub-btn', 'doctor-btn', 'privacy-btn', 'preview-toggle', 'stats',
+  'add-btn', 'data-btn', 'online-btn', 'manage-btn', 'meta-btn', 'ai-hub-btn', 'eco-btn', 'doctor-btn', 'privacy-btn', 'preview-toggle', 'stats',
   'manage-modal', 'manage-list', 'manage-close', 'manage-close-2',
   'manage-summary', 'manage-source-count', 'manage-detail',
   'manage-progress', 'manage-progress-text', 'manage-progress-pct', 'manage-progress-fill',
@@ -8261,6 +8261,13 @@ async function initPrivacyAndHwdec() {
     if (els['doctor-btn']) {
       els['doctor-btn'].addEventListener('click', () => window.__CINEMA_VUE__.openDoctorModal());
     }
+    if (els['eco-btn']) {
+      els['eco-btn'].addEventListener('click', () => window.__CINEMA_VUE__.openEcosystemModal());
+    }
+    window.addEventListener('cinema-refresh', () => {
+      void refresh();
+      void reloadFilters();
+    });
     return;
   }
 

@@ -42,6 +42,7 @@ interface CinemaVueBridge {
   openPrivacyModal: () => void;
   openAiHubModal: () => void;
   openDoctorModal: () => void;
+  openEcosystemModal: () => void;
   syncPrivacyLock: () => Promise<void>;
 }
 
