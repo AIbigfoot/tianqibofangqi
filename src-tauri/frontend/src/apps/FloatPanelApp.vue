@@ -15,7 +15,7 @@ import {
 
 const WIDTH: Record<FloatPanelPayload['kind'], number> = {
   more: 220,
-  settings: 340,
+  settings: 368,
   subtitle: 392,
   picture: 410,
   privacy: 440,
@@ -23,12 +23,16 @@ const WIDTH: Record<FloatPanelPayload['kind'], number> = {
   external: 420,
 };
 
+const RATE_PRESETS = [0.5, 0.75, 1, 1.25, 1.5, 2, 3];
+const STEP_PRESETS = [5, 10, 15, 30];
+
 const payload = ref<FloatPanelPayload | null>(null);
 const sheetRef = ref<HTMLElement | null>(null);
 
 const forwardVal = ref('10');
 const delayVal = ref('1');
 const soundVal = ref(false);
+const rateVal = ref(1);
 const subQuery = ref('');
 const extPath = ref('');
 const pickedEngine = ref<FloatEngineItem | null>(null);
@@ -173,6 +177,16 @@ function saveSettings() {
   });
 }
 
+function pickRate(r: number) {
+  rateVal.value = r;
+  send('settings-rate', { rate: r });
+}
+
+function pickStep(sec: number) {
+  forwardVal.value = String(sec);
+  saveSettings();
+}
+
 function loadOnline(item: FloatOnlineSubtitle) {
   loadingSubUrl.value = item.url || null;
   send('subtitle-load', {
@@ -217,6 +231,7 @@ onMounted(async () => {
       forwardVal.value = data.settings.forward != null ? String(data.settings.forward) : '';
       delayVal.value = data.settings.delay != null ? String(data.settings.delay) : '';
       soundVal.value = !!data.settings.sound;
+      rateVal.value = typeof data.settings.rate === 'number' ? data.settings.rate : 1;
     } else if (data.kind === 'picture' && data.picture) {
       if (data.picture.preset) activePreset.value = data.picture.preset;
       bookmarks.value = Array.isArray(data.picture.bookmarks) ? data.picture.bookmarks : [];
@@ -253,30 +268,71 @@ onBeforeUnmount(() => {
       </div>
     </template>
 
-    <!-- 播放设置 -->
+    <!-- 统一一级齿轮播放设置（YouTube 风格：倍速 + 步长 + 悬停预览 + 多屏同播一站直达） -->
     <template v-else-if="kind === 'settings'">
       <div class="head">
         <span class="title">播放设置</span>
+        <span class="state">当前 {{ rateVal }}×</span>
         <button class="close" type="button" title="收起" @click="send('close')">×</button>
       </div>
-      <div class="row">
-        <label class="label" for="fp-forward">快进 / 快退</label>
-        <input id="fp-forward" v-model="forwardVal" class="input" type="number" min="1" max="300" step="1" @keydown.enter="saveSettings" />
+
+      <div class="sub-title">播放速度</div>
+      <div class="pill-grid">
+        <button
+          v-for="r in RATE_PRESETS"
+          :key="r"
+          type="button"
+          class="pill-opt"
+          :class="{ active: Math.abs(rateVal - r) < 0.01 }"
+          @click="pickRate(r)"
+        >
+          {{ r === 1 ? '正常' : `${r}×` }}
+        </button>
+      </div>
+
+      <div class="sub-title">快进 / 快退步长</div>
+      <div class="row" style="gap: 5px; margin-bottom: 10px">
+        <button
+          v-for="s in STEP_PRESETS"
+          :key="s"
+          type="button"
+          class="pill-opt step-opt"
+          :class="{ active: Number(forwardVal) === s }"
+          @click="pickStep(s)"
+        >
+          {{ s }}s
+        </button>
+        <input
+          id="fp-forward"
+          v-model="forwardVal"
+          class="input"
+          style="width: 58px; margin-left: auto; text-align: center"
+          type="number"
+          min="1"
+          max="300"
+          step="1"
+          title="自定义步长（秒）"
+          @keydown.enter="saveSettings"
+        />
         <span class="unit">秒</span>
       </div>
+
+      <div class="sub-title">悬停预览</div>
       <div class="row">
-        <label class="label" for="fp-delay">停留预览</label>
-        <input id="fp-delay" v-model="delayVal" class="input" type="number" min="0.5" max="10" step="0.5" @keydown.enter="saveSettings" />
+        <label class="label" for="fp-delay">停留延迟</label>
+        <input id="fp-delay" v-model="delayVal" class="input" style="width: 72px" type="number" min="0.5" max="10" step="0.5" @keydown.enter="saveSettings" />
         <span class="unit">秒</span>
+        <label class="toggle-inline">
+          <input id="fp-sound" v-model="soundVal" type="checkbox" />
+          <span>预览声音</span>
+        </label>
       </div>
-      <div class="row">
-        <label class="label" for="fp-sound">预览声音</label>
-        <input id="fp-sound" v-model="soundVal" type="checkbox" />
+
+      <div class="actions" style="justify-content: space-between; margin-top: 10px">
+        <button class="btn multi-btn" type="button" @click="send('more-multi')">📺 加入多屏同播</button>
+        <button class="btn primary" type="button" @click="saveSettings">保存设置</button>
       </div>
-      <div class="actions">
-        <button class="btn primary" type="button" @click="saveSettings">保存</button>
-      </div>
-      <div class="note">设置保存在本机，经典模式与主机模式同时生效</div>
+      <div class="note">设置保存在本机，经典模式与 Nior 主机模式同步生效</div>
     </template>
 
     <!-- 字幕面板 -->
@@ -739,5 +795,56 @@ p {
 }
 .eq-item input {
   width: 100%;
+}
+.pill-grid {
+  display: grid;
+  grid-template-columns: repeat(7, 1fr);
+  gap: 4px;
+  margin-bottom: 10px;
+}
+.pill-opt {
+  height: 28px;
+  padding: 0 4px;
+  border-radius: 8px;
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  background: rgba(255, 255, 255, 0.05);
+  color: #d6deec;
+  font-size: 11.5px;
+  font-weight: 600;
+  font-family: ui-monospace, Consolas, monospace;
+  cursor: pointer;
+  transition: background 0.15s ease, border-color 0.15s ease, color 0.15s ease, transform 0.14s ease;
+}
+.pill-opt:hover {
+  background: rgba(255, 255, 255, 0.14);
+  color: #fff;
+}
+.pill-opt:active {
+  transform: scale(0.94);
+}
+.pill-opt.active {
+  background: rgba(239, 68, 68, 0.24);
+  border-color: rgba(239, 68, 68, 0.72);
+  color: #fecaca;
+}
+.step-opt {
+  padding: 0 9px;
+}
+.toggle-inline {
+  margin-left: auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 12px;
+  color: #c5cfe0;
+  cursor: pointer;
+}
+.multi-btn {
+  background: rgba(255, 255, 255, 0.08);
+  border-color: rgba(255, 255, 255, 0.18);
+}
+.multi-btn:hover {
+  border-color: #6aa2ff;
+  background: rgba(106, 162, 255, 0.18);
 }
 </style>

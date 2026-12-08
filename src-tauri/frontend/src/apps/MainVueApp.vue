@@ -695,6 +695,7 @@ onBeforeUnmount(() => {
     @close="downloadModalOpen = false"
     @play-stream="handleBtStreamPlay"
     @active-count-change="(n) => (activeDownloadCount = n)"
+    @library-changed="onEcoLibraryChanged"
     @toast="showLocalToast"
   />
 
