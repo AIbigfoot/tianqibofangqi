@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { ref, watch } from 'vue';
+import SlidingSegmented from '@/components/SlidingSegmented.vue';
 import {
   ecoApi,
   tauriInvoke,
@@ -24,6 +25,12 @@ const emit = defineEmits<{
 
 type TabId = 'vfs' | 'govern' | 'download' | 'plugins';
 const activeTab = ref<TabId>('vfs');
+const ecoTabOptions = [
+  { value: 'vfs', label: '云盘 / NAS 与 NFO' },
+  { value: 'govern', label: '去重与安全重命名' },
+  { value: 'download', label: '下载 · 刮削 · 油猴' },
+  { value: 'plugins', label: '插件与订阅追更' },
+];
 
 // Tab 1: WebDAV + NFO
 const davName = ref('');
@@ -327,20 +334,13 @@ async function removeSub(id: string) {
           <button class="btn ghost" type="button" @click="emit('close')">关闭</button>
         </div>
 
-        <div class="eco-tabs">
-          <button class="eco-tab" :class="{ on: activeTab === 'vfs' }" type="button" @click="activeTab = 'vfs'">
-            云盘 / NAS 与 NFO
-          </button>
-          <button class="eco-tab" :class="{ on: activeTab === 'govern' }" type="button" @click="activeTab = 'govern'">
-            去重与安全重命名
-          </button>
-          <button class="eco-tab" :class="{ on: activeTab === 'download' }" type="button" @click="activeTab = 'download'">
-            下载闭环 · 刮削 · 油猴
-          </button>
-          <button class="eco-tab" :class="{ on: activeTab === 'plugins' }" type="button" @click="activeTab = 'plugins'">
-            插件生态与订阅追更
-          </button>
-        </div>
+        <SlidingSegmented
+          :model-value="activeTab"
+          :options="ecoTabOptions"
+          size="sm"
+          block
+          @update:model-value="(v) => (activeTab = v as TabId)"
+        />
 
         <!-- Tab 1: WebDAV + NFO -->
         <div v-if="activeTab === 'vfs'" class="eco-body">
@@ -583,15 +583,15 @@ async function removeSub(id: string) {
   gap: 10px;
 }
 .eco-box {
-  padding: 12px;
-  border-radius: 10px;
-  background: rgba(255, 255, 255, 0.035);
-  border: 1px solid rgba(255, 255, 255, 0.08);
+  padding: 13px 14px;
+  border-radius: 12px;
+  background: var(--bg-pill);
+  border: 1px solid var(--line-soft);
 }
 .eco-title {
   font-size: 13px;
   font-weight: 600;
-  color: #eef2ff;
+  color: var(--txt);
 }
 .eco-list {
   display: flex;
@@ -600,9 +600,9 @@ async function removeSub(id: string) {
   overflow-y: auto;
 }
 .eco-item {
-  padding: 7px 10px;
-  border-radius: 8px;
-  background: rgba(255, 255, 255, 0.04);
-  border: 1px solid rgba(255, 255, 255, 0.07);
+  padding: 8px 10px;
+  border-radius: 9px;
+  background: var(--bg-surface);
+  border: 1px solid var(--line-soft);
 }
 </style>

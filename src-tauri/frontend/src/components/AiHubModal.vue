@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { onBeforeUnmount, onMounted, ref, watch } from 'vue';
+import SlidingSegmented from '@/components/SlidingSegmented.vue';
 import {
   aiApi,
   tauriListen,
@@ -28,6 +29,13 @@ const emit = defineEmits<{
 
 type TabId = 'asr' | 'search' | 'multimodal' | 'lan' | 'tools';
 const activeTab = ref<TabId>('asr');
+const aiTabOptions = [
+  { value: 'asr', label: 'GPU 字幕' },
+  { value: 'search', label: '自然语言' },
+  { value: 'multimodal', label: '🔍 相似/以图' },
+  { value: 'lan', label: '📡 多端/遥控' },
+  { value: 'tools', label: '标签与联网' },
+];
 
 // Tab 4: 多模态语义相似 & 以图搜片 (v1.0.0)
 const mmStatus = ref<MultimodalStatusView | null>(null);
@@ -347,48 +355,13 @@ onBeforeUnmount(() => {
           <button class="btn ghost" type="button" @click="emit('close')">关闭</button>
         </div>
 
-        <div class="ai-tabs">
-          <button
-            class="ai-tab"
-            :class="{ on: activeTab === 'asr' }"
-            type="button"
-            @click="activeTab = 'asr'"
-          >
-            GPU 实时字幕与模型
-          </button>
-          <button
-            class="ai-tab"
-            :class="{ on: activeTab === 'search' }"
-            type="button"
-            @click="activeTab = 'search'"
-          >
-            自然语言搜片
-          </button>
-          <button
-            class="ai-tab"
-            :class="{ on: activeTab === 'multimodal' }"
-            type="button"
-            @click="activeTab = 'multimodal'"
-          >
-            🔍 相似 / 以图搜片
-          </button>
-          <button
-            class="ai-tab"
-            :class="{ on: activeTab === 'lan' }"
-            type="button"
-            @click="activeTab = 'lan'"
-          >
-            📡 多端串流 / 遥控
-          </button>
-          <button
-            class="ai-tab"
-            :class="{ on: activeTab === 'tools' }"
-            type="button"
-            @click="activeTab = 'tools'"
-          >
-            标签归一与联网
-          </button>
-        </div>
+        <SlidingSegmented
+          :model-value="activeTab"
+          :options="aiTabOptions"
+          size="sm"
+          block
+          @update:model-value="(v) => (activeTab = v as TabId)"
+        />
 
         <!-- Tab 1: GPU 实时字幕与模型管理 -->
         <div v-if="activeTab === 'asr'" class="ai-body">
@@ -679,8 +652,8 @@ onBeforeUnmount(() => {
             <div v-if="lanStatus?.running" class="ai-result-card">
               <div style="display: flex; align-items: center; justify-content: space-between; gap: 10px">
                 <div>
-                  <div style="font-size: 12px; color: #cbd5e1">同一 Wi-Fi 下手机/平板浏览器打开：</div>
-                  <div style="font-size: 16px; font-weight: 700; color: #93c5fd; margin-top: 2px">
+                  <div style="font-size: 12px; color: var(--txt-dim)">同一 Wi-Fi 下手机/平板浏览器打开：</div>
+                  <div style="font-size: 16px; font-weight: 700; color: var(--blue-ink); margin-top: 2px">
                     {{ lanStatus.lanUrl }}
                   </div>
                 </div>
@@ -759,14 +732,14 @@ onBeforeUnmount(() => {
   padding: 4px 10px;
   border-radius: 999px;
   font-size: 11px;
-  background: rgba(255, 255, 255, 0.06);
-  border: 1px solid rgba(255, 255, 255, 0.1);
-  color: #9ba8bf;
+  background: var(--bg-pill);
+  border: 1px solid var(--line-soft);
+  color: var(--txt-dim);
 }
 .ai-pill.ok {
-  background: rgba(34, 197, 94, 0.14);
-  border-color: rgba(34, 197, 94, 0.35);
-  color: #86efac;
+  background: rgba(22, 163, 74, 0.13);
+  border-color: rgba(22, 163, 74, 0.32);
+  color: var(--green);
 }
 .ai-list {
   display: flex;
@@ -779,13 +752,13 @@ onBeforeUnmount(() => {
   justify-content: space-between;
   gap: 12px;
   padding: 10px 12px;
-  border-radius: 10px;
-  background: rgba(255, 255, 255, 0.04);
-  border: 1px solid rgba(255, 255, 255, 0.08);
+  border-radius: 12px;
+  background: var(--bg-pill);
+  border: 1px solid var(--line-soft);
 }
 .ai-row.active {
-  border-color: rgba(106, 162, 255, 0.55);
-  background: rgba(106, 162, 255, 0.1);
+  border-color: var(--blue-border);
+  background: var(--blue-soft);
 }
 .ai-row-info {
   flex: 1;
@@ -797,39 +770,39 @@ onBeforeUnmount(() => {
   gap: 6px;
   font-size: 13px;
   font-weight: 600;
-  color: #eef2ff;
+  color: var(--txt);
 }
 .ai-row-desc {
   margin-top: 3px;
   font-size: 11px;
-  color: rgba(205, 216, 236, 0.65);
+  color: var(--txt-faint);
 }
 .ai-badge {
-  padding: 1px 6px;
-  border-radius: 5px;
+  padding: 2px 7px;
+  border-radius: 6px;
   font-size: 10px;
   font-weight: 600;
-  background: rgba(255, 255, 255, 0.1);
-  color: #cbd5e1;
+  background: var(--bg-pill-hover);
+  color: var(--txt-dim);
 }
 .ai-badge.rec {
-  background: rgba(245, 158, 11, 0.22);
-  color: #fcd34d;
+  background: rgba(217, 130, 24, 0.16);
+  color: var(--gold);
 }
 .ai-badge.on {
-  background: rgba(106, 162, 255, 0.28);
-  color: #bfdbfe;
+  background: var(--blue-soft);
+  color: var(--blue-ink);
 }
 .ai-badge.ok {
-  background: rgba(34, 197, 94, 0.22);
-  color: #86efac;
+  background: rgba(22, 163, 74, 0.15);
+  color: var(--green);
 }
 .ai-prog {
   margin-top: 6px;
   position: relative;
   height: 16px;
   border-radius: 999px;
-  background: rgba(255, 255, 255, 0.1);
+  background: var(--bg-pill-hover);
   overflow: hidden;
   display: flex;
   align-items: center;
@@ -841,17 +814,18 @@ onBeforeUnmount(() => {
   left: 0;
   top: 0;
   bottom: 0;
-  background: linear-gradient(90deg, #3b82f6, #8b5cf6);
+  background: linear-gradient(90deg, var(--blue), #8b5cf6);
 }
 .ai-prog span {
   position: relative;
   z-index: 1;
+  color: #ffffff;
 }
 .ai-sub-box {
-  padding: 12px;
-  border-radius: 10px;
-  background: rgba(255, 255, 255, 0.03);
-  border: 1px solid rgba(255, 255, 255, 0.08);
+  padding: 13px 14px;
+  border-radius: 12px;
+  background: var(--bg-pill);
+  border: 1px solid var(--line-soft);
 }
 .ai-chips {
   display: flex;
@@ -859,22 +833,26 @@ onBeforeUnmount(() => {
   gap: 6px;
 }
 .ai-chip {
-  padding: 5px 10px;
+  padding: 5px 11px;
   border-radius: 999px;
-  border: 1px solid rgba(255, 255, 255, 0.12);
-  background: rgba(255, 255, 255, 0.05);
-  color: #cbd5e1;
+  border: 1px solid var(--line-soft);
+  background: var(--bg-surface);
+  color: var(--txt-dim);
   font-size: 12px;
   cursor: pointer;
+  transition: border-color 0.16s ease, color 0.16s ease, transform 0.14s var(--cinema-spring);
 }
 .ai-chip:hover {
-  border-color: #6aa2ff;
-  color: #fff;
+  border-color: var(--blue-border);
+  color: var(--blue-ink);
+}
+.ai-chip:active {
+  transform: scale(0.95);
 }
 .ai-result-card {
-  padding: 12px;
-  border-radius: 10px;
-  background: rgba(106, 162, 255, 0.1);
-  border: 1px solid rgba(106, 162, 255, 0.35);
+  padding: 13px 14px;
+  border-radius: 12px;
+  background: var(--blue-soft);
+  border: 1px solid var(--blue-border);
 }
 </style>
