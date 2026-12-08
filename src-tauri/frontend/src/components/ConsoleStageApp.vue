@@ -118,6 +118,106 @@ const clockText = ref('');
 let clockTimer: ReturnType<typeof setInterval> | null = null;
 let heroTimer: ReturnType<typeof setTimeout> | null = null;
 
+// Kodi Arctic Zephyr / Titan Bingie 风格：可自定义大屏首页货架顺序/显隐 + 电影推进动态剧幕
+type HomeShelfKey = 'continue' | 'ai-rec' | 'recent' | 'top-rated' | 'discover';
+interface ShelfPref {
+  id: HomeShelfKey;
+  label: string;
+  enabled: boolean;
+}
+const DEFAULT_SHELF_PREFS: ShelfPref[] = [
+  { id: 'continue', label: '继续观看', enabled: true },
+  { id: 'ai-rec', label: '✨ AI 影评精选', enabled: true },
+  { id: 'recent', label: '最近入库', enabled: true },
+  { id: 'top-rated', label: '高分佳作', enabled: true },
+  { id: 'discover', label: '漫游探索', enabled: true },
+];
+const CONSOLE_PREFS_KEY = 'nior.consoleShelves.v1';
+const shelfPrefs = ref<ShelfPref[]>(loadShelfPrefs());
+const ambientMotion = ref(true);
+const customizeOpen = ref(false);
+const heroOverview = ref('');
+const heroSpecRes = ref('');
+const overviewCache = new Map<string, { overview: string; res: string }>();
+let dwellTimer: ReturnType<typeof setTimeout> | null = null;
+
+function loadShelfPrefs(): ShelfPref[] {
+  try {
+    const raw = localStorage.getItem(CONSOLE_PREFS_KEY);
+    if (!raw) return DEFAULT_SHELF_PREFS.map((p) => ({ ...p }));
+    const parsed = JSON.parse(raw) as ShelfPref[];
+    if (Array.isArray(parsed) && parsed.length === DEFAULT_SHELF_PREFS.length) {
+      return parsed;
+    }
+  } catch {
+    /* ignore */
+  }
+  return DEFAULT_SHELF_PREFS.map((p) => ({ ...p }));
+}
+
+function saveShelfPrefs() {
+  try {
+    localStorage.setItem(CONSOLE_PREFS_KEY, JSON.stringify(shelfPrefs.value));
+  } catch {
+    /* ignore */
+  }
+}
+
+function toggleShelfPref(idx: number) {
+  const row = shelfPrefs.value[idx];
+  if (!row) return;
+  row.enabled = !row.enabled;
+  saveShelfPrefs();
+}
+
+function moveShelfPref(idx: number, delta: number) {
+  const nextIdx = idx + delta;
+  if (nextIdx < 0 || nextIdx >= shelfPrefs.value.length) return;
+  const copy = shelfPrefs.value.slice();
+  const [moved] = copy.splice(idx, 1);
+  if (!moved) return;
+  copy.splice(nextIdx, 0, moved);
+  shelfPrefs.value = copy;
+  saveShelfPrefs();
+}
+
+function resetShelfPrefs() {
+  shelfPrefs.value = DEFAULT_SHELF_PREFS.map((p) => ({ ...p }));
+  saveShelfPrefs();
+}
+
+watch(
+  () => heroItem.value?.id,
+  (id) => {
+    if (dwellTimer) clearTimeout(dwellTimer);
+    heroOverview.value = '';
+    heroSpecRes.value = '';
+    if (!id) return;
+    const cached = overviewCache.get(id);
+    if (cached) {
+      heroOverview.value = cached.overview;
+      heroSpecRes.value = cached.res;
+      return;
+    }
+    dwellTimer = setTimeout(async () => {
+      try {
+        const d = await cinemaApi.itemDetail(id);
+        const entry = {
+          overview: d.overview || '',
+          res: d.resolution || '',
+        };
+        overviewCache.set(id, entry);
+        if (heroItem.value?.id === id) {
+          heroOverview.value = entry.overview;
+          heroSpecRes.value = entry.res;
+        }
+      } catch {
+        /* ignore */
+      }
+    }, 900);
+  },
+);
+
 function updateClock() {
   const d = new Date();
   clockText.value = `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`;
@@ -153,48 +253,61 @@ function recToShelfItem(r: RecommendItemView): ShelfItem {
 
 const shelves = computed<ShelfRow[]>(() => {
   if (activeSection.value === 'home') {
+    const builders: Record<HomeShelfKey, () => ShelfRow | null> = {
+      continue: () =>
+        continueItems.value.length
+          ? {
+              id: 'continue',
+              title: '继续观看',
+              subtitle: '上次看到一半的精彩片段',
+              wide: true,
+              items: continueItems.value.map(toShelfItem),
+            }
+          : null,
+      'ai-rec': () =>
+        recItems.value.length
+          ? {
+              id: 'ai-rec',
+              title: '✨ AI 影评精选',
+              subtitle: recIsLlm.value ? '大模型提炼高赞核心看点' : '智能热度与高赞精选',
+              wide: true,
+              items: recItems.value.map(recToShelfItem),
+            }
+          : null,
+      recent: () =>
+        recentItems.value.length
+          ? {
+              id: 'recent',
+              title: '最近入库',
+              subtitle: '最新加入 Nior 影院片库',
+              items: recentItems.value.map(toShelfItem),
+            }
+          : null,
+      'top-rated': () =>
+        topRatedItems.value.length
+          ? {
+              id: 'top-rated',
+              title: '高分佳作',
+              subtitle: '口碑殿堂级珍藏',
+              items: topRatedItems.value.map(toShelfItem),
+            }
+          : null,
+      discover: () =>
+        randomItems.value.length
+          ? {
+              id: 'discover',
+              title: '漫游探索',
+              subtitle: '随机发现被遗忘的好片',
+              items: randomItems.value.map(toShelfItem),
+            }
+          : null,
+    };
+
     const out: ShelfRow[] = [];
-    if (continueItems.value.length) {
-      out.push({
-        id: 'continue',
-        title: '继续观看',
-        subtitle: '上次看到一半的精彩片段',
-        wide: true,
-        items: continueItems.value.map(toShelfItem),
-      });
-    }
-    if (recItems.value.length) {
-      out.push({
-        id: 'ai-rec',
-        title: '✨ AI 影评精选',
-        subtitle: recIsLlm.value ? '大模型提炼高赞核心看点' : '智能热度与高赞精选',
-        wide: true,
-        items: recItems.value.map(recToShelfItem),
-      });
-    }
-    if (recentItems.value.length) {
-      out.push({
-        id: 'recent',
-        title: '最近入库',
-        subtitle: '最新加入 Nior 影院片库',
-        items: recentItems.value.map(toShelfItem),
-      });
-    }
-    if (topRatedItems.value.length) {
-      out.push({
-        id: 'top-rated',
-        title: '高分佳作',
-        subtitle: '口碑殿堂级珍藏',
-        items: topRatedItems.value.map(toShelfItem),
-      });
-    }
-    if (randomItems.value.length) {
-      out.push({
-        id: 'discover',
-        title: '漫游探索',
-        subtitle: '随机发现被遗忘的好片',
-        items: randomItems.value.map(toShelfItem),
-      });
+    for (const pref of shelfPrefs.value) {
+      if (!pref.enabled) continue;
+      const built = builders[pref.id]?.();
+      if (built) out.push(built);
     }
     return out;
   }
@@ -712,14 +825,15 @@ onBeforeUnmount(() => {
   window.removeEventListener('keydown', onKeyDown);
   if (clockTimer) clearInterval(clockTimer);
   if (heroTimer) clearTimeout(heroTimer);
+  if (dwellTimer) clearTimeout(dwellTimer);
 });
 </script>
 
 <template>
   <Transition name="cinema-fade">
     <div v-if="visible" class="c2-root" role="application" aria-label="Nior 主机模式 2.0">
-      <!-- 全出血双层交叉淡化电影剧幕背景 -->
-      <div class="c2-backdrop" aria-hidden="true">
+      <!-- 全出血双层交叉淡化电影剧幕背景（支持 Ken-Burns 缓慢电影推进感） -->
+      <div class="c2-backdrop" :class="{ kenburns: ambientMotion }" aria-hidden="true">
         <div
           class="c2-bg-layer"
           :class="{ on: heroBgActive === 'a' }"
@@ -781,14 +895,48 @@ onBeforeUnmount(() => {
             <span class="c2-sep">·</span>
             <span>{{ totalLibrary }} 部影片</span>
           </div>
+          <button
+            type="button"
+            class="c2-mini-btn"
+            title="自定义大屏首页货架顺序与电影剧幕动效（Kodi Widgets 风格）"
+            @click="customizeOpen = !customizeOpen"
+          >
+            🎛 自定义货架
+          </button>
           <div class="c2-hud-clock">{{ clockText }}</div>
         </header>
+
+        <!-- Kodi 风格大屏货架自定义浮层 -->
+        <div v-if="customizeOpen" class="c2-custom-panel">
+          <div style="display: flex; align-items: center; justify-content: space-between; margin-bottom: 10px">
+            <strong style="font-size: 13.5px">🎛 自定义首页大屏货架</strong>
+            <button type="button" class="c2-mini-btn" @click="customizeOpen = false">完成</button>
+          </div>
+          <div class="c2-custom-list">
+            <div v-for="(p, idx) in shelfPrefs" :key="p.id" class="c2-custom-row">
+              <label style="display: flex; align-items: center; gap: 8px; flex: 1; cursor: pointer">
+                <input type="checkbox" :checked="p.enabled" @change="toggleShelfPref(idx)" />
+                <span>{{ p.label }}</span>
+              </label>
+              <button type="button" class="c2-ord-btn" :disabled="idx === 0" @click="moveShelfPref(idx, -1)">↑</button>
+              <button type="button" class="c2-ord-btn" :disabled="idx === shelfPrefs.length - 1" @click="moveShelfPref(idx, 1)">↓</button>
+            </div>
+          </div>
+          <label style="display: flex; align-items: center; gap: 8px; margin-top: 10px; font-size: 12px; color: #b8c2d6; cursor: pointer">
+            <input v-model="ambientMotion" type="checkbox" />
+            <span>启用剧幕 Ken-Burns 电影推进动效</span>
+          </label>
+          <div style="margin-top: 10px; display: flex; justify-content: flex-end">
+            <button type="button" class="c2-mini-btn" @click="resetShelfPrefs">恢复默认顺序</button>
+          </div>
+        </div>
 
         <!-- 顶部 52vh 电影巨幕 Hero Spotlight -->
         <section class="c2-hero">
           <Transition name="cinema-fade" mode="out-in">
             <div v-if="heroItem" :key="heroItem.id" class="c2-hero-content">
               <div class="c2-hero-badges">
+                <span v-if="heroSpecRes" class="c2-chip blue">{{ heroSpecRes }}</span>
                 <span v-if="heroItem.code" class="c2-chip accent">{{ heroItem.code }}</span>
                 <span v-if="heroItem.rating" class="c2-chip gold">★ {{ heroItem.rating.toFixed(1) }}</span>
                 <span v-if="heroItem.durationMs" class="c2-chip">{{ formatDuration(heroItem.durationMs) }}</span>
@@ -807,6 +955,9 @@ onBeforeUnmount(() => {
 
               <p v-if="heroItem.highlight" class="c2-hero-highlight">
                 ✨ {{ heroItem.highlight }}
+              </p>
+              <p v-else-if="heroOverview" class="c2-hero-overview">
+                {{ heroOverview }}
               </p>
 
               <div class="c2-hero-actions">
@@ -1712,5 +1863,71 @@ onBeforeUnmount(() => {
   font-size: 12px;
   color: rgba(248, 250, 252, 0.45);
   margin-right: 4px;
+}
+
+.c2-backdrop.kenburns .c2-bg-layer.on {
+  animation: c2KenBurns 20s ease-in-out infinite alternate;
+}
+@keyframes c2KenBurns {
+  0% {
+    transform: scale(1.03) translate3d(0, 0, 0);
+  }
+  100% {
+    transform: scale(1.11) translate3d(-1.4%, -0.8%, 0);
+  }
+}
+
+.c2-hero-overview {
+  margin: 0;
+  max-width: 640px;
+  font-size: 14px;
+  line-height: 1.65;
+  color: rgba(241, 245, 249, 0.78);
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+
+.c2-custom-panel {
+  position: fixed;
+  top: 66px;
+  right: 32px;
+  z-index: 40;
+  width: 300px;
+  padding: 14px 16px;
+  border-radius: 16px;
+  background: rgba(14, 18, 28, 0.92);
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  box-shadow: 0 22px 54px rgba(0, 0, 0, 0.65);
+  backdrop-filter: blur(24px);
+  color: #f1f5f9;
+}
+.c2-custom-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.c2-custom-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 8px;
+  border-radius: 9px;
+  background: rgba(255, 255, 255, 0.05);
+  font-size: 12.5px;
+}
+.c2-ord-btn {
+  width: 24px;
+  height: 24px;
+  border-radius: 6px;
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  background: rgba(255, 255, 255, 0.06);
+  color: #e2e8f0;
+  cursor: pointer;
+}
+.c2-ord-btn:disabled {
+  opacity: 0.35;
+  cursor: default;
 }
 </style>

@@ -66,6 +66,41 @@ export interface SeriesPeerView {
   hasPoster: boolean;
 }
 
+export interface SourceView {
+  id: string;
+  name: string;
+  location: string;
+  kind: string;
+  state: string;
+  itemCount: number;
+  onlineCount: number;
+  downloadedCount: number;
+  downloadingCount: number;
+  lastError: string | null;
+  extraRoots: string[];
+}
+
+export interface SourceMetaStatsView {
+  sourceId: string;
+  total: number;
+  poster: number;
+  externalCode: number;
+  releaseDate: number;
+  actor: number;
+  director: number;
+  maker: number;
+  series: number;
+  category: number;
+  trailer: number;
+  screenshots: number;
+  comments: number;
+  duration: number;
+  done: number;
+  failed: number;
+  pending: number;
+  noCode: number;
+}
+
 export interface FolderItemEntryView {
   id: string;
   title: string;
@@ -243,6 +278,10 @@ export const cinemaApi = {
   revealItemInExplorer: (itemId: string) => tauriInvoke<void>('reveal_item_in_explorer', { itemId }),
   listFolderEntries: (sourceId: string | null) =>
     tauriInvoke<FolderGroupView[]>('list_folder_entries', { sourceId }),
+  listSources: () => tauriInvoke<SourceView[]>('list_sources'),
+  sourceMetadataStats: () => tauriInvoke<SourceMetaStatsView[]>('source_metadata_stats'),
+  scanSource: (sourceId: string) => tauriInvoke<unknown>('scan_source', { sourceId }),
+  clearSource: (sourceId: string) => tauriInvoke<void>('clear_source', { sourceId }),
 
   getHwdecMode: () => tauriInvoke<HwdecMode>('get_hwdec_mode'),
   setHwdecMode: (mode: string) => tauriInvoke<HwdecMode>('set_hwdec_mode', { mode }),
@@ -538,6 +577,22 @@ export interface SubscriptionView {
 export const ecoApi = {
   addWebDavSource: (name: string, url: string, username: string, password: string) =>
     tauriInvoke<WebDavImportReportView>('add_webdav_source', { name, url, username, password }),
+  addMediaServerSource: (
+    kind: 'jellyfin' | 'emby',
+    name: string,
+    endpoint: string,
+    username: string,
+    password: string,
+    apiKey: string,
+  ) =>
+    tauriInvoke<WebDavImportReportView>('add_media_server_source', {
+      kind,
+      name,
+      endpoint,
+      username,
+      password,
+      apiKey,
+    }),
 
   nfoImportLocal: (sourceId: string | null = null) =>
     tauriInvoke<NfoSyncReportView>('nfo_import_local', { sourceId }),
