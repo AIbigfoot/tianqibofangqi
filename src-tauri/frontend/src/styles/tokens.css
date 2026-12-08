@@ -1,0 +1,193 @@
+/* Apple TV / Infuse 暗黑毛玻璃设计变量与 Vue 3 丝滑动效 */
+:root {
+  --cinema-glass-bg: rgba(18, 21, 30, 0.82);
+  --cinema-glass-border: rgba(255, 255, 255, 0.12);
+  --cinema-accent: #6aa2ff;
+  --cinema-accent-glow: rgba(106, 162, 255, 0.28);
+  --cinema-ease: cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+/* Vue 3 <Transition> 丝滑过场动效 */
+.cinema-fade-enter-active,
+.cinema-fade-leave-active {
+  transition: opacity 0.22s var(--cinema-ease);
+}
+.cinema-fade-enter-from,
+.cinema-fade-leave-to {
+  opacity: 0;
+}
+
+.cinema-modal-enter-active,
+.cinema-modal-leave-active {
+  transition: opacity 0.22s var(--cinema-ease), transform 0.24s var(--cinema-ease);
+}
+.cinema-modal-enter-from,
+.cinema-modal-leave-to {
+  opacity: 0;
+  transform: scale(0.96) translateY(8px);
+}
+
+/* 虚拟滚动海报墙容器 */
+.vwall-root {
+  position: relative;
+  width: 100%;
+  min-height: 100%;
+}
+
+.vwall-row {
+  position: absolute;
+  top: 0;
+  left: 0;
+  width: 100%;
+  display: grid;
+  gap: 18px;
+  align-items: start;
+  box-sizing: border-box;
+}
+
+.vwall-card {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  border-radius: 14px;
+  background: rgba(255, 255, 255, 0.035);
+  border: 1px solid rgba(255, 255, 255, 0.07);
+  overflow: hidden;
+  cursor: pointer;
+  transition:
+    transform 0.24s var(--cinema-ease),
+    box-shadow 0.24s var(--cinema-ease),
+    border-color 0.2s ease;
+  will-change: transform;
+}
+
+.vwall-card:hover {
+  transform: translateY(-4px) scale(1.015);
+  border-color: rgba(130, 178, 255, 0.45);
+  box-shadow:
+    0 18px 40px rgba(0, 0, 0, 0.55),
+    0 0 0 1px rgba(130, 178, 255, 0.16);
+  z-index: 2;
+}
+
+.vwall-card.selected {
+  border-color: var(--cinema-accent);
+  box-shadow: 0 0 0 2px var(--cinema-accent-glow), 0 12px 28px rgba(0, 0, 0, 0.45);
+}
+
+.vwall-card.missing {
+  opacity: 0.56;
+}
+
+.vwall-poster {
+  position: relative;
+  width: 100%;
+  aspect-ratio: 16 / 10;
+  overflow: hidden;
+  background: #141720;
+}
+
+.vwall-poster img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: block;
+  transition: transform 0.36s var(--cinema-ease), opacity 0.24s ease;
+}
+
+.vwall-card:hover .vwall-poster img {
+  transform: scale(1.04);
+}
+
+.vwall-badge {
+  position: absolute;
+  padding: 2px 7px;
+  border-radius: 6px;
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 1.4;
+  background: rgba(8, 10, 16, 0.76);
+  backdrop-filter: blur(8px);
+  color: #eef2ff;
+  border: 1px solid rgba(255, 255, 255, 0.1);
+  pointer-events: none;
+}
+
+.vwall-badge.dur { right: 8px; bottom: 8px; }
+.vwall-badge.ep { left: 8px; bottom: 8px; background: rgba(45, 95, 220, 0.82); }
+.vwall-badge.dl { left: 8px; top: 8px; }
+.vwall-badge.dl.downloaded { background: rgba(22, 163, 74, 0.84); }
+.vwall-badge.dl.downloading { background: rgba(217, 119, 6, 0.88); }
+.vwall-badge.watched { right: 8px; top: 8px; background: rgba(255, 255, 255, 0.16); }
+
+.vwall-check {
+  position: absolute;
+  left: 8px;
+  top: 8px;
+  width: 22px;
+  height: 22px;
+  border-radius: 7px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 13px;
+  font-weight: 700;
+  background: rgba(10, 12, 18, 0.72);
+  border: 1.5px solid rgba(255, 255, 255, 0.35);
+  color: #fff;
+  z-index: 3;
+}
+
+.vwall-card.selected .vwall-check {
+  background: var(--cinema-accent);
+  border-color: var(--cinema-accent);
+}
+
+.vwall-progress {
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  height: 3px;
+  background: rgba(255, 255, 255, 0.18);
+}
+
+.vwall-progress-fill {
+  height: 100%;
+  background: linear-gradient(90deg, #6aa2ff, #a78bfa);
+}
+
+.vwall-meta {
+  padding: 10px 12px 11px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.vwall-title {
+  font-size: 13px;
+  font-weight: 600;
+  color: #eef2f9;
+  line-height: 1.35;
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+  min-height: 35px;
+}
+
+.vwall-sub {
+  font-size: 11px;
+  color: rgba(214, 224, 245, 0.56);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.vwall-footer-pill {
+  margin: 14px auto 24px;
+  text-align: center;
+  font-size: 12px;
+  color: rgba(214, 224, 245, 0.45);
+}

@@ -75,7 +75,7 @@ powershell -ExecutionPolicy Bypass -File scripts/dev-sandbox.ps1 -Run
 
 - [x] **Step 0**：工程基线、剧集父子归组（schema v10）与生产库隔离沙盒
 - [x] **Step 1 (v0.2.0)**：`libmpv` `mpv_free` 泄漏修复 + 默认 GPU 硬解、千级片库分页与零拷贝 WebP 缩略图、字幕选择器与时间轴微调、全局老板键 / PIN 应用锁 / 凭据加密、CI/CD 自动打包
-- [ ] **Step 2 (v0.3.0)**：后端 Command 模块化拆解 + 前端现代化（Vue 3 + TypeScript + Vite + 虚拟滚动海报墙）
+- [x] **Step 2 (v0.3.0)**：后端 Command 模块化拆解 + 前端现代化（Vue 3 + TypeScript + Vite + `@tanstack/vue-virtual` 虚拟滚动海报墙）
 - [ ] **Step 3 (v0.4.0)**：真·端侧 GPU 实时双语 AI 字幕（Sherpa-ONNX SenseVoice / Whisper.cpp）+ 自然语言搜片 + AI 翻译打标
 - [ ] **Step 4 (v0.5.0)**：Anime4K / FSR 着色器预设、进度条缩略图雪碧图、手柄大屏原生适配、影院体检面板
 - [ ] **Step 5 (v0.8.0)**：WebDAV / SMB 云盘与 NAS、`.nfo` 双向兼容、qBittorrent/油猴联动、内置登录窗取 Cookie、在线站点插件引擎 + 本地流式代理

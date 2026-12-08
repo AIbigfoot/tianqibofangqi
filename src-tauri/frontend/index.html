@@ -1,0 +1,819 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>AI智能家庭影院</title>
+    <link rel="stylesheet" href="styles.css" />
+  </head>
+  <body>
+    <!-- M1：海报墙 + 悬停预览 + 播放页。自包含静态页，不依赖网络与构建步骤。 -->
+    <header id="topbar" class="topbar">
+      <div class="brand"><span class="mark">AI</span><span class="name">AI智能家庭影院</span></div>
+      <div class="adder">
+        <button id="add-btn" class="btn primary" title="选择本机文件夹，确认后自动扫描该目录入库">
+          添加目录
+        </button>
+        <button id="data-btn" class="btn" title="导出 / 导入库（迁移到其它机器）">数据迁移</button>
+        <button id="online-btn" class="btn" title="粘贴网站地址，自动解析目录和封面。不会下载完整视频">添加源</button>
+        <button id="manage-btn" class="btn" title="管理媒体源：扫描、合并目录、添加视频与清除（不删除硬盘文件）">库管理</button>
+        <button id="storage-btn" class="btn" title="配置库信息（元数据）与视频下载的存储位置">存储</button>
+        <button id="meta-btn" class="btn" title="配置元数据数据源（站点地址与 Cookie），并按需补齐元数据">元数据</button>
+        <button id="privacy-btn" class="btn" title="全局老板键、PIN 应用锁与 GPU 硬件解码设置">安全与解码</button>
+      </div>
+      <button id="console-btn" class="btn" title="主机模式：大屏 + 键盘导航（F10 切换）">主机模式</button>
+      <label class="switch" title="关闭后悬停只显示信息层，不自动播放预览">
+        <input id="preview-toggle" type="checkbox" checked />
+        <span>悬停预览</span>
+      </label>
+      <div id="stats" class="stats">—</div>
+    </header>
+
+    <!-- 检索区（FR-02 / FR-03）：搜索框 + 已选标签条 + 排序 + 海报尺寸 -->
+    <section id="searchbar" class="searchbar">
+      <input
+        id="search-input"
+        class="search-input"
+        type="text"
+        spellcheck="false"
+        placeholder="搜索标题 / 简介 / 标签名"
+      />
+      <button id="filter-toggle" class="btn" title="展开或收起维度标签面板">标签筛选</button>
+      <button id="tag-back" class="btn ghost hidden" title="回到打开标签前的页面">← 返回</button>
+      <button id="multi-toggle" class="btn" title="勾选影片：2 部以上可进入多屏播放，或批量清除入库记录">多选</button>
+      <div class="grow"></div>
+      <label class="field">
+        <span>排序</span>
+        <select id="sort-select" class="select">
+          <option value="recent_added">最近添加</option>
+          <option value="title">标题</option>
+          <option value="year">年份</option>
+          <option value="rating">评分</option>
+          <option value="duration">时长</option>
+          <option value="last_watched">最近观看</option>
+          <option value="random">随机打乱</option>
+        </select>
+      </label>
+      <div class="seg" id="size-group" role="group" aria-label="海报尺寸">
+        <button class="seg-btn" data-size="large">大</button>
+        <button class="seg-btn on" data-size="mid">中</button>
+        <button class="seg-btn" data-size="small">小</button>
+      </div>
+    </section>
+
+    <!-- 已选标签条：显示当前生效的标签，可单个移除或一键清空 -->
+    <div id="filter-bar" class="filter-bar hidden"></div>
+
+    <!-- 维度标签面板：维度与取值全部来自后端配置，新增维度无需改前端 -->
+    <div id="dims" class="dims hidden"></div>
+
+    <!-- 多选条（FR-06 进入方式 / 批量清除）：2 部以上可进入多屏，任意数量可清除入库记录 -->
+    <div id="select-bar" class="select-bar hidden">
+      <span id="select-count" class="sb-count">已选 0 部</span>
+      <span class="sb-hint">选择 2 部以上影片，点「进入多屏」；「清除所选」只删库内记录，不删视频文件</span>
+      <div class="grow"></div>
+      <button id="select-all" class="btn">全选</button>
+      <button id="select-enter" class="btn primary" disabled>进入多屏</button>
+      <button id="select-remove" class="btn" disabled>清除所选</button>
+      <button id="select-cancel" class="btn ghost">取消</button>
+    </div>
+
+    <!-- 多屏布局条（FR-06）：布局格位、同时播放上限、浏览库、退出 -->
+    <div id="multi-bar" class="multi-bar hidden">
+      <span class="mb-title">多屏播放</span>
+      <div id="layout-bar" class="layoutbar" role="group" aria-label="多屏布局"></div>
+      <div class="grow"></div>
+      <span id="multi-count" class="mb-count">0 路</span>
+      <label class="field">
+        <span>同时播放上限</span>
+        <select id="limit-select" class="select"></select>
+      </label>
+      <!-- 并发发声（默认关闭）：开启后多路同时出声，实时字幕也随之按格独立开启 -->
+      <label class="switch" title="开启后多路同时出声（不做自动压低）；关闭时只有发声窗口出声">
+        <input id="concurrent-audio" type="checkbox" />
+        <span>多路同时发声</span>
+      </label>
+      <button id="browse-btn" class="btn">浏览库</button>
+      <button id="exit-multi" class="btn">退出多屏</button>
+    </div>
+
+    <div id="library" class="library">
+      <aside id="source-nav" class="source-nav" aria-label="按来源浏览">
+        <div class="source-nav-title">片库</div>
+        <div id="source-nav-list" class="source-nav-list"></div>
+      </aside>
+      <main id="wall" class="wall">
+        <div id="empty" class="empty">
+          <div class="empty-title">还没有内容</div>
+          <div class="empty-sub">在上方点「添加目录」选择文件夹，确认后会自动扫描该目录入库。</div>
+        </div>
+        <div id="grid" class="grid hidden"></div>
+        <div id="vue-wall-mount"></div>
+      </main>
+    </div>
+
+    <!-- 多屏格位舞台：每格由原生画面窗口覆盖 .screen-area，格内控制条留在下方可交互 -->
+    <div id="multi-stage" class="multi-stage hidden"></div>
+
+    <div id="sources" class="sources"></div>
+
+    <!-- 续播选择弹层 -->
+    <div id="resume-modal" class="modal hidden">
+      <div class="modal-card">
+        <h3 id="resume-title">继续观看？</h3>
+        <p id="resume-desc" class="muted"></p>
+        <div class="modal-actions">
+          <button id="resume-continue" class="btn primary">继续观看</button>
+          <button id="resume-restart" class="btn">从头播放</button>
+          <button id="resume-cancel" class="btn ghost">取消</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- 退出多屏询问（FR-06）：必须由用户明确二选一，不设默认 -->
+    <div id="multi-exit-modal" class="modal hidden">
+      <div class="modal-card">
+        <h3>退出多屏播放</h3>
+        <p class="muted">请选择退出方式。</p>
+        <div class="modal-actions">
+          <button id="exit-keep" class="btn primary">保留进度并回到单路</button>
+          <button id="exit-stop" class="btn">全部停止</button>
+          <button id="exit-cancel" class="btn ghost">取消</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- 数据迁移（FR-07）：把一个目录作为导出包写出，或从导出包导入并合并 -->
+    <div id="data-modal" class="modal hidden">
+      <div class="modal-card">
+        <h3>数据迁移</h3>
+        <p class="muted">
+          导出会把用户标签、进度、收藏、设置与已生成字幕写成一个导出包；导入到新库后原样还原，
+          同一影片冲突时以本机数据为准，读不到的影片只标记「缺失」不丢弃。
+        </p>
+        <input
+          id="data-path"
+          class="dir-input"
+          type="text"
+          spellcheck="false"
+          placeholder="导出包目录，例如 D:\CinemaExport"
+        />
+        <div class="modal-actions">
+          <button id="data-export" class="btn primary">导出到此目录</button>
+          <button id="data-import" class="btn">从此目录导入</button>
+          <button id="data-cancel" class="btn ghost">取消</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- 库管理：左侧媒体源列表，右侧选中源的详情与操作。所有操作只改库内登记，不删硬盘文件 -->
+    <div id="manage-modal" class="modal hidden">
+      <div class="manage-panel" role="dialog" aria-modal="true" aria-label="库管理">
+        <header class="manage-head">
+          <span class="manage-mark">库</span>
+          <div class="manage-head-text">
+            <h3>库管理</h3>
+            <div class="manage-sub">在线源可刷新、可单独下载保存。清除只删库内记录，不删硬盘上的视频文件</div>
+          </div>
+          <div class="grow"></div>
+          <div id="manage-summary" class="manage-summary"></div>
+          <button id="manage-close" class="manage-x" type="button" title="关闭" aria-label="关闭">×</button>
+        </header>
+        <div class="manage-body">
+          <aside class="manage-side">
+            <div class="manage-side-head">
+              <span>媒体源</span>
+              <span id="manage-source-count" class="manage-side-count">0</span>
+            </div>
+            <div id="manage-list" class="manage-list" role="listbox" aria-label="媒体源列表"></div>
+          </aside>
+          <section id="manage-detail" class="manage-detail" aria-live="polite"></section>
+        </div>
+        <!-- 批量补齐进度：在库管理里点「补齐元数据」时直接可见 -->
+        <div id="manage-progress" class="meta-progress manage-progress hidden">
+          <div class="mp-head">
+            <span id="manage-progress-text">正在补齐元数据…</span>
+            <span id="manage-progress-pct" class="mp-pct">0%</span>
+          </div>
+          <div class="mp-bar"><div id="manage-progress-fill" class="mp-fill"></div></div>
+          <div id="manage-progress-current" class="mp-current"></div>
+        </div>
+        <footer class="manage-foot">
+          <span class="manage-foot-note">清除与解除合并只删库内记录，视频文件保留在原处</span>
+          <div class="grow"></div>
+          <button id="manage-close-2" class="btn ghost" type="button">关闭</button>
+        </footer>
+      </div>
+    </div>
+
+    <!-- 存储位置：视频文件与视频信息分开存放。
+         元数据目录放数据库（源、条目字段、评论、标签）、封面、截图与预告片，切换时自动迁移；
+         视频下载目录只放联网播放 / 下载的视频文件，与元数据无关 -->
+    <div id="storage-modal" class="modal hidden">
+      <div class="modal-card storage-card">
+        <h3>存储位置</h3>
+        <p class="muted">
+          视频文件与视频信息分开存放：库信息放在元数据目录；联网播放 / 下载的视频放在下载目录。
+          更改后需要重启生效。
+        </p>
+
+        <section class="storage-sec">
+          <div class="storage-sec-head">
+            <span class="storage-sec-title">元数据目录</span>
+            <span class="storage-sec-note">数据库（源、条目字段、评论、标签）、封面、截图、预告片</span>
+          </div>
+          <div class="storage-box">
+            <div class="storage-label">本次运行使用</div>
+            <div id="storage-current" class="storage-path">—</div>
+          </div>
+          <div id="storage-pending" class="storage-pending hidden">
+            <div class="storage-label">重启后切换到（自动迁移库信息）</div>
+            <div id="storage-pending-path" class="storage-path"></div>
+          </div>
+          <div id="storage-env" class="storage-warn hidden"></div>
+          <div class="storage-actions">
+            <button id="storage-pick" class="btn">更改位置…</button>
+            <button id="storage-reset" class="btn ghost">恢复默认</button>
+          </div>
+        </section>
+
+        <section class="storage-sec">
+          <div class="storage-sec-head">
+            <span class="storage-sec-title">视频下载目录</span>
+            <span class="storage-sec-note">联网播放 / 下载的视频文件，不参与库信息迁移</span>
+          </div>
+          <div class="storage-box">
+            <div class="storage-label">本次运行使用</div>
+            <div id="storage-download" class="storage-path">—</div>
+          </div>
+          <div id="storage-download-pending" class="storage-pending hidden">
+            <div class="storage-label">重启后切换到</div>
+            <div id="storage-download-pending-path" class="storage-path"></div>
+          </div>
+          <div id="storage-download-env" class="storage-warn hidden"></div>
+          <div class="storage-actions">
+            <button id="storage-pick-download" class="btn">更改位置…</button>
+            <button id="storage-reset-download" class="btn ghost">恢复默认</button>
+          </div>
+        </section>
+
+        <p class="muted storage-config">设置文件：<span id="storage-config-path">—</span></p>
+        <div class="modal-actions">
+          <button id="storage-cancel" class="btn ghost">取消</button>
+          <button id="storage-save" class="btn primary" disabled>保存并重启</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- 添加源：粘贴一个网站地址，自动找目录并翻页。不下载完整视频。 -->
+    <div id="online-modal" class="modal hidden">
+      <div class="modal-card">
+        <h3>添加源</h3>
+        <p class="muted">
+          粘贴一个网站地址，首页或站内任意一页都可以。程序会自己找到影片目录并顺着分页往下读，
+          把标题、封面、详情和截图放进片库，之后可以像本地影片一样点开在线播放。
+          这一步不会下载完整视频；想留下文件时，再单独点「下载保存」。
+          需要把 yt-dlp.exe 放在主程序同目录（或加入系统 PATH）。
+        </p>
+        <input
+          id="online-url"
+          class="online-url online-site-url"
+          type="text"
+          spellcheck="false"
+          placeholder="https://example.com"
+        />
+        <div id="online-result" class="online-result muted"></div>
+        <div class="modal-actions">
+          <button id="online-import" class="btn primary">添加源</button>
+          <button id="online-cancel" class="btn ghost">关闭</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- 元数据数据源设置：站点地址 + 登录 Cookie。保存即验证；Cookie 留空表示保留已保存的值 -->
+    <div id="meta-modal" class="modal hidden">
+      <div class="modal-card wide">
+        <h3>元数据数据源</h3>
+        <p class="muted">
+          按番号从数据源刮削：全名（番号 + 标题）、封面、截图、标签（类别 / 系列 / 片商 / 导演 / 演员）、
+          发行日期、演员、十条高赞短评与预告片。全部内容保存在本机。
+        </p>
+        <label class="meta-field">
+          <span>站点地址</span>
+          <input
+            id="meta-base"
+            class="dir-input"
+            type="text"
+            spellcheck="false"
+            placeholder="https://javdb575.com"
+          />
+        </label>
+        <label class="meta-field">
+          <span>登录 Cookie</span>
+          <textarea
+            id="meta-cookie"
+            class="online-url"
+            rows="4"
+            spellcheck="false"
+            placeholder="粘贴浏览器请求头里的 Cookie 整行"
+          ></textarea>
+        </label>
+        <div class="meta-steps">
+          获取步骤：浏览器登录站点 → 按 F12 打开开发者工具 → 切到 Network（网络）→
+          任选一个请求 → 复制请求头里 Cookie 的完整值粘贴到上面。
+          不填 Cookie 也能刮削标题、封面、截图、标签、日期与演员；短评与预告片需要登录。
+        </div>
+        <div id="meta-status" class="meta-status">—</div>
+        <!-- 推荐看点：基于 10 条高赞短评总结核心看点；选服务商 + 填密钥即可，地址由程序固化 -->
+        <div class="meta-section-title">推荐看点 · 大模型</div>
+        <p class="muted small">
+          主机模式的「推荐看点」横排会把每部影片已存的 10 条高赞短评与联网检索到的资料一起交给大模型，
+          综合成 200–300 字的核心看点并缓存，再次推荐到同一部影片时直接读取、不重复请求。
+          选择服务商、填入 API Key 即可；不配置则按高赞评论本地提炼。
+        </p>
+        <label class="meta-field">
+          <span>服务商</span>
+          <select id="llm-provider" class="select">
+            <option value="deepseek">DeepSeek</option>
+            <option value="openai">OpenAI</option>
+            <option value="custom">自定义（OpenAI 兼容）</option>
+          </select>
+        </label>
+        <label class="meta-field">
+          <span>API Key</span>
+          <input
+            id="llm-key"
+            class="dir-input"
+            type="password"
+            spellcheck="false"
+            placeholder="粘贴服务商的 API Key"
+          />
+        </label>
+        <label id="llm-model-preset" class="meta-field">
+          <span>模型</span>
+          <select id="llm-provider-model" class="select"></select>
+        </label>
+        <div id="llm-custom" class="hidden">
+          <label class="meta-field">
+            <span>接口地址</span>
+            <input
+              id="llm-base"
+              class="dir-input"
+              type="text"
+              spellcheck="false"
+              placeholder="https://api.example.com/v1"
+            />
+          </label>
+          <label class="meta-field">
+            <span>模型名称</span>
+            <input
+              id="llm-model"
+              class="dir-input"
+              type="text"
+              spellcheck="false"
+              placeholder="模型名称"
+            />
+          </label>
+        </div>
+        <div id="llm-status" class="meta-status">—</div>
+        <!-- 补齐进度：批处理期间实时更新（已处理 / 总数 + 当前条目） -->
+        <div id="meta-progress" class="meta-progress hidden">
+          <div class="mp-head">
+            <span id="meta-progress-text">正在补齐元数据…</span>
+            <span id="meta-progress-pct" class="mp-pct">0%</span>
+          </div>
+          <div class="mp-bar"><div id="meta-progress-fill" class="mp-fill"></div></div>
+          <div id="meta-progress-current" class="mp-current"></div>
+        </div>
+        <div class="modal-actions">
+          <button id="meta-save" class="btn primary">保存并验证</button>
+          <button id="meta-scrape-all" class="btn">补齐全库</button>
+          <button id="meta-close" class="btn ghost">关闭</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- 条目详情：单击海报进入。封面 / 截图 / 标签 / 发行日期 / 演员 / 高赞短评 / 预告片 -->
+    <div id="detail-modal" class="modal hidden">
+      <div class="detail-card">
+        <button id="detail-x" class="detail-x" type="button" title="关闭详情" aria-label="关闭">×</button>
+        <div class="detail-head">
+          <div id="detail-poster" class="detail-poster"></div>
+          <div class="detail-main">
+            <h3 id="detail-title">—</h3>
+            <div id="detail-meta" class="detail-meta">—</div>
+            <div id="detail-tags" class="detail-tags"></div>
+            <div class="detail-actions">
+              <button id="detail-play" class="btn primary">播放正片</button>
+              <button id="detail-trailer" class="btn" disabled>播放预告片</button>
+              <button id="detail-refresh" class="btn">从数据源更新</button>
+              <button id="detail-enrich" class="btn" title="用 JavLibrary / hanime.tv 补全简介、发行日期、评分与标签，只填空白字段">补全资料</button>
+              <button id="detail-download" class="btn hidden" title="把这一部保存到下载目录，并标为已下载。只是播放不会留下文件">下载保存</button>
+            </div>
+            <div id="detail-download-status" class="dl-inline hidden">
+              <div class="dl-inline-bar"><div id="detail-download-fill"></div></div>
+              <span id="detail-download-text">0%</span>
+            </div>
+            <div id="detail-state" class="detail-state"></div>
+            <div class="detail-hint">
+              上方依次为封面、番号与发行日期、标签（类别 / 系列 / 片商 / 导演 / 演员）；
+              下方可滚动查看截图与 10 条高赞短评；预告片点「播放预告片」或悬停海报自动播放。
+            </div>
+          </div>
+        </div>
+        <div id="detail-episodes" class="detail-section hidden">
+          <div class="detail-section-title">选集</div>
+          <div id="detail-episode-list" class="episode-list"></div>
+        </div>
+        <div id="detail-series-section" class="detail-section hidden">
+          <div class="detail-section-title">系列 <span id="detail-series-name" class="detail-series-name"></span></div>
+          <div id="detail-series-list" class="detail-series-list"></div>
+        </div>
+        <div class="detail-section">
+          <div class="detail-section-title">截图</div>
+          <div id="detail-shots" class="detail-shots"></div>
+        </div>
+        <div class="detail-section">
+          <div class="detail-section-title">高赞短评</div>
+          <div id="detail-comments" class="detail-comments"></div>
+        </div>
+      </div>
+    </div>
+
+    <!-- 联网下载任务：右下角常驻，显示每条的进度；没有任务时整块隐藏 -->
+    <div id="download-panel" class="download-panel hidden">
+      <div class="dlp-head">
+        <span id="dlp-title" class="dlp-title">下载任务</span>
+        <button id="dlp-pause" class="dlp-pause" type="button" title="暂停全部下载（正在下的这部会下完）">暂停全部</button>
+        <button id="dlp-min" class="dlp-x" type="button" title="最小化 / 展开">－</button>
+        <button id="dlp-close" class="dlp-x" type="button" title="关闭面板（下载继续）">×</button>
+      </div>
+      <div id="dlp-list" class="dlp-list"></div>
+    </div>
+
+    <!-- 预告片舞台：全屏遮罩 + 居中 16:9 画面区 + 画面下方进度条；
+         原生画面窗口只覆盖画面区，进度条留在页面层，点击遮罩或画面即关闭 -->
+    <div id="trailer-stage" class="trailer-stage hidden">
+      <div id="trailer-frame" class="trailer-frame"><span>预告片加载中…</span></div>
+      <div id="trailer-controls" class="trailer-controls">
+        <input id="trailer-seek" class="trailer-seek" type="range" min="0" max="1000" step="1" value="0" />
+        <div id="trailer-time" class="trailer-time">00:00 / --:--</div>
+        <button id="trailer-close" class="btn" type="button">关闭</button>
+      </div>
+    </div>
+
+    <!-- 图片放大：封面与截图点击后全屏查看；截图可左右切换，点击任意处关闭 -->
+    <div id="lightbox" class="lightbox hidden">
+      <button id="lightbox-prev" class="lightbox-nav prev hidden" type="button" title="上一张（←）" aria-label="上一张">‹</button>
+      <img id="lightbox-img" alt="放大预览" />
+      <button id="lightbox-next" class="lightbox-nav next hidden" type="button" title="下一张（→）" aria-label="下一张">›</button>
+      <div id="lightbox-count" class="lightbox-count hidden"></div>
+    </div>
+
+    <!-- 主机模式（Console）：可切换的大屏 / 键盘导航界面。默认关闭（硬约束 C6）。
+         播放时整层隐藏，让位后端原生画面窗口；悬停预览在多选 / 多屏 / 播放态下均不参与。
+         维度与取值仍全部来自后端，本层只做呈现与转发。 -->
+    <div id="console" class="console hidden">
+      <!-- 沉浸式环境底：随焦点影片封面缓慢虚化淡入，两层交替实现无闪断交叉淡化 -->
+      <div id="c-ambient" class="c-ambient" aria-hidden="true">
+        <div id="c-amb-a" class="c-amb-layer"></div>
+        <div id="c-amb-b" class="c-amb-layer"></div>
+        <div class="c-amb-veil"></div>
+      </div>
+
+      <div class="c-top">
+        <div class="c-brand"><span class="mark">AI</span><span class="name">AI智能家庭影院</span><span class="c-mode">主机模式</span></div>
+        <div class="grow"></div>
+        <span id="c-top-stats" class="c-stats">—</span>
+        <span id="c-clock" class="c-clock">--:--</span>
+        <button id="c-search-btn" class="c-icon" type="button" title="搜索（进入资源库）">搜索</button>
+        <button id="c-settings" class="c-icon" type="button" title="主机模式设置">设置</button>
+        <button id="c-to-classic" class="c-icon" type="button" title="回到经典界面（Esc）">经典界面</button>
+      </div>
+
+      <!-- 首页屏：推荐看点 + 封面卡行 + 分类胶囊行 + 宽幅卡行 -->
+      <div id="c-screen-home" class="c-screen">
+        <div class="c-row-wrap">
+          <div class="c-row-head">
+            <div class="c-row-title">推荐看点</div>
+            <div id="c-rec-status" class="c-rec-status">正在根据评论总结看点…</div>
+            <div class="grow"></div>
+            <button id="c-rec-refresh" class="c-rec-refresh" type="button" title="换一批推荐">换一批</button>
+          </div>
+          <div id="c-rec-row" class="c-row c-rec"></div>
+        </div>
+        <div class="c-row-wrap">
+          <div class="c-row-title">继续观看</div>
+          <div id="c-wide-row" class="c-row c-wide"></div>
+        </div>
+        <div class="c-row-wrap">
+          <div class="c-row-title">最近观看</div>
+          <div id="c-cover-row" class="c-row"></div>
+        </div>
+        <div id="c-chips" class="c-chips"></div>
+      </div>
+
+      <!-- 资源库屏：来源切换 + 居中搜索框 + 筛选胶囊行 + 大幅海报网格 -->
+      <div id="c-screen-lib" class="c-screen hidden">
+        <div id="c-source-row" class="c-source-row" aria-label="按来源浏览"></div>
+        <div class="c-lib-top">
+          <input
+            id="c-search"
+            class="c-search"
+            type="text"
+            spellcheck="false"
+            placeholder="搜索标题 / 简介 / 标签名"
+          />
+        </div>
+        <div id="c-chips-lib" class="c-chips"></div>
+        <div id="c-grid" class="c-grid"></div>
+      </div>
+
+      <!-- 空状态：空库与「筛选无结果」两种文案分开（沿用 FR-03 不自动放宽条件） -->
+      <div id="c-empty" class="c-empty hidden"></div>
+
+      <div class="c-hint">
+        <span class="c-badge"><i class="dot"></i>AI智能家庭影院</span>
+        <span id="c-focus-title" class="c-focus-title"></span>
+        <div class="grow"></div>
+        <span class="c-hint-item"><kbd>↑↓←→</kbd> 移动</span>
+        <span class="c-hint-item"><kbd>Enter</kbd> 确认</span>
+        <span class="c-hint-item"><kbd>Esc</kbd> 返回</span>
+        <span class="c-hint-item"><kbd>F10</kbd> 切换模式</span>
+      </div>
+
+      <!-- 主机模式设置浮层：只放安全的只读 / 布尔项；入库与数据迁移仍在经典界面完成 -->
+      <div id="c-settings-panel" class="c-settings hidden">
+        <div class="cs-head">
+          <span class="cs-title">主机模式设置</span>
+          <button id="c-settings-close" class="sm-x" type="button" title="收起">×</button>
+        </div>
+        <label class="switch cs-switch">
+          <input id="c-preview-toggle" type="checkbox" checked />
+          <span>悬停预览（经典界面生效）</span>
+        </label>
+        <div class="cs-row">
+          <span class="cs-label">海报尺寸</span>
+          <div class="seg" id="c-size-group" role="group" aria-label="海报尺寸">
+            <button type="button" class="seg-btn" data-size="large">大</button>
+            <button type="button" class="seg-btn on" data-size="mid">中</button>
+            <button type="button" class="seg-btn" data-size="small">小</button>
+          </div>
+        </div>
+        <p class="cs-note">
+          添加目录与数据迁移需要在经典界面完成。导播大屏只提供浏览与播放。
+        </p>
+        <button id="c-to-classic-2" class="btn primary cs-cta" type="button">回到经典界面</button>
+      </div>
+    </div>
+
+    <!-- 播放时的暗底：画面为原生窗口，字幕面板打开 / 实时字幕显示时画面向上收，
+         让出的条带由此层保持纯黑，不露出海报墙 -->
+    <div id="player-backdrop" class="player-backdrop hidden"></div>
+
+    <!-- 播放控制条：高度由后端 CONTROL_BAR_PX 换算，保证画面窗口恰好停在它上沿 -->
+    <div id="player-bar" class="player-bar hidden">
+      <div class="pb-title" id="pb-title">—</div>
+      <button id="pb-toggle" class="pb-btn pb-icon" title="播放 / 暂停" aria-label="播放 / 暂停">
+        <svg viewBox="0 0 24 24" width="16" height="16" aria-hidden="true">
+          <rect x="6" y="4" width="4" height="16" rx="1"></rect>
+          <rect x="14" y="4" width="4" height="16" rx="1"></rect>
+        </svg>
+      </button>
+      <input id="pb-seek" class="pb-seek" type="range" min="0" max="1000" step="1" value="0" />
+      <div class="pb-vol">
+        <button id="pb-mute" class="pb-btn pb-icon" type="button" title="静音（M）" aria-label="静音">音</button>
+        <input id="pb-volume" class="pb-volume" type="range" min="0" max="100" step="1" value="100" title="音量" />
+      </div>
+      <div class="pb-time" id="pb-time">00:00 / 00:00</div>
+      <button id="pb-subtitle" class="pb-btn" title="字幕">字幕</button>
+      <button id="pb-rate" class="pb-btn" title="倍速，当前 1×">倍速</button>
+      <button id="pb-more" class="pb-btn" title="更多">更多</button>
+      <button id="pb-close" class="pb-btn" title="返回海报墙">返回</button>
+    </div>
+
+    <!-- 连接中提示层：在线且未下载的条目需要联网解析播放地址，网络 / 代理不可用
+         时可能长时间拿不到画面；这一层始终给出状态与返回出口，避免出现
+         「整片黑屏、没有控制条、也没有任何提示」 -->
+    <div id="player-connecting" class="player-connecting hidden">
+      <div class="pc-spinner" aria-hidden="true"></div>
+      <div class="pc-title" id="pc-title">正在连接播放源…</div>
+      <p class="pc-note">
+        在线影片尚未下载，需要联网解析播放地址。<br />
+        若长时间没有画面，请检查网络，或确认代理 / VPN 已开启。
+      </p>
+      <button id="pc-back" class="btn" type="button">返回海报墙</button>
+    </div>
+
+    <!-- 播放器设置的可见界面在 floatpanel.html（透明悬浮窗，盖在画面上）。
+         这里的节点只给主页面读写偏好，播放中不再显示，以免把画面挤出黑边。 -->
+    <div id="player-settings" class="player-settings hidden">
+      <div class="pset-head">
+        <span class="pset-title">播放器设置</span>
+        <button id="pset-close" class="sm-x" type="button" title="收起">×</button>
+      </div>
+      <label class="pset-row">
+        <span class="pset-label">快进时长</span>
+        <input id="pset-forward" class="pset-input" type="number" min="1" max="600" step="1" />
+        <span class="pset-unit">秒（→ 键）</span>
+      </label>
+      <label class="pset-row">
+        <span class="pset-label">预览停留</span>
+        <input id="pset-preview-delay" class="pset-input" type="number" min="1" max="60" step="1" />
+        <span class="pset-unit">秒</span>
+      </label>
+      <label class="pset-row pset-check">
+        <input id="pset-preview-sound" type="checkbox" />
+        <span>预览播放声音</span>
+      </label>
+      <div class="pset-actions">
+        <button id="pset-save" class="btn primary" type="button">保存</button>
+      </div>
+      <div class="pset-note">设置保存在本机，经典模式与主机模式同时生效</div>
+    </div>
+
+    <!-- 实时字幕叠层：贴在画面区域底部、控制条上方；原文 + 译文两行 -->
+    <div id="subtitle-overlay" class="subtitle-overlay hidden">
+      <div id="sub-origin" class="sub-line origin hidden"></div>
+      <div id="sub-translation" class="sub-line translation hidden"></div>
+    </div>
+
+    <!-- 字幕菜单的可见界面在 floatpanel.html。没有可用轨道时，打开「字幕」会自动搜一次在线字幕。 -->
+    <div id="subtitle-menu" class="subtitle-menu hidden">
+      <div class="sm-head">
+        <span class="sm-title">字幕</span>
+        <span id="sm-state" class="sm-state">未挂载字幕</span>
+        <button id="sm-close" class="sm-x" type="button" title="收起">×</button>
+      </div>
+      <div id="sm-tracks" class="sm-tracks hidden"></div>
+      <div id="sm-notice" class="sm-notice hidden"></div>
+      <div class="sm-sub-title">在线字幕</div>
+      <div class="sm-online">
+        <div class="sm-online-search">
+          <input id="sm-online-query" class="sm-online-input" type="text" placeholder="番号或片名，留空自动识别" />
+          <button id="sm-online-search" class="btn primary" type="button">搜索</button>
+        </div>
+        <div id="sm-online-status" class="sm-online-status hidden"></div>
+        <div id="sm-online-list" class="sm-online-list hidden"></div>
+        <div class="sm-online-src">字幕来源：迅雷影音字幕库，点选后立即挂载</div>
+      </div>
+    </div>
+
+    <!-- 实时字幕：隐私告知 / 失败三出口 / 外挂字幕加载（FR-05） -->
+    <div id="subtitle-privacy" class="modal hidden">
+      <div class="modal-card wide">
+        <h3>开启实时字幕</h3>
+        <p class="muted">实时字幕会在播放时识别音频。开启前请确认音频是否会离开本机：</p>
+        <div id="sub-privacy-note" class="sm-note"></div>
+        <div id="sub-engine-list" class="sub-engines"></div>
+        <p class="muted sm-hint">选择本地引擎即为「仅本地模式」：识别完全离线，音频不会离开本机。</p>
+        <div class="modal-actions">
+          <button id="sub-privacy-confirm" class="btn primary">确认开启</button>
+          <button id="sub-privacy-cancel" class="btn ghost">取消</button>
+        </div>
+      </div>
+    </div>
+
+    <div id="subtitle-failure" class="modal hidden">
+      <div class="modal-card wide">
+        <h3>实时字幕生成失败</h3>
+        <p id="sub-failure-desc" class="muted"></p>
+        <p class="muted">播放与界面不受影响，可继续观看。</p>
+        <div class="modal-actions">
+          <button id="sub-fail-external" class="btn primary">加载外挂字幕</button>
+          <button id="sub-fail-dictation" class="btn">仅做原文听写</button>
+          <button id="sub-fail-close" class="btn ghost">关闭实时字幕</button>
+        </div>
+      </div>
+    </div>
+
+    <div id="subtitle-external" class="modal hidden">
+      <div class="modal-card wide">
+        <h3>加载外挂字幕</h3>
+        <p class="muted">请选择本地字幕文件（.srt / .ass / .vtt）或输入绝对路径：</p>
+        <div class="ext-row">
+          <input
+            id="sub-external-path"
+            class="dir-input"
+            type="text"
+            spellcheck="false"
+            placeholder="例如 D:\Movies\影片名.srt"
+          />
+          <button id="sub-external-browse" class="btn" type="button">浏览文件…</button>
+        </div>
+        <div class="modal-actions">
+          <button id="sub-external-confirm" class="btn primary">加载</button>
+          <button id="sub-external-cancel" class="btn ghost">取消</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- 悬停预览的信息层：预览不可用时在此标注原因（FR-02 / FR-06 三种降级态之一） -->
+    <div id="preview-note" class="preview-note hidden"></div>
+
+    <!-- 放大预览舞台：原生画面窗口覆盖 frame 区域，四周暗底与下方控制条留在页面层。
+         停留达到设定秒数后展开，画面内容为随机片段。 -->
+    <div id="preview-stage" class="preview-stage hidden">
+      <div class="ps-backdrop"></div>
+      <div id="preview-frame" class="ps-frame"></div>
+      <div id="preview-controls" class="ps-controls">
+        <div class="ps-info">
+          <div id="preview-title" class="ps-title">—</div>
+          <div class="ps-hint">随机片段预览 · 点击画面进入详情</div>
+        </div>
+        <button id="preview-sound" class="btn" type="button">声音：关</button>
+        <button id="preview-close" class="btn ghost" type="button">收起</button>
+      </div>
+    </div>
+
+    <!-- 扫描进度浮层（FR-01）：长扫描既要看得见，也要能中止。
+         刻意不做全屏遮罩——扫描期间用户仍可浏览影片墙。 -->
+    <div id="scan-overlay" class="scan-overlay hidden">
+      <div class="scan-card">
+        <h3 id="scan-title">正在扫描</h3>
+        <div class="scan-bar"><div id="scan-bar-fill" class="scan-bar-fill"></div></div>
+        <p id="scan-detail" class="scan-detail"></p>
+        <p id="scan-current" class="scan-current"></p>
+        <div class="modal-actions">
+          <button id="scan-cancel" class="btn ghost">取消扫描</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- 安全与硬件解码设置面板（老板键 / PIN 应用锁 / GPU 硬解 / 凭据加密状态） -->
+    <div id="privacy-modal" class="modal hidden">
+      <div class="modal-card storage-card">
+        <h3>安全、隐私与硬件解码</h3>
+        <section class="storage-sec">
+          <div class="storage-sec-head">
+            <span class="storage-sec-title">GPU 硬件解码（libmpv）</span>
+            <span class="storage-sec-note">开启后显著降低 4K 与多屏同播 CPU 占用（新打开视频生效）</span>
+          </div>
+          <div class="storage-actions" style="align-items:center">
+            <select id="hwdec-select" class="select">
+              <option value="auto-safe">自动安全硬解（推荐 · auto-safe）</option>
+              <option value="d3d11va">Direct3D 11 硬解（d3d11va）</option>
+              <option value="nvdec">NVIDIA NVDEC（nvdec）</option>
+              <option value="vulkan">Vulkan 硬解（vulkan）</option>
+              <option value="no">纯软解（no）</option>
+            </select>
+            <button id="hwdec-save" class="btn primary" type="button">应用硬解</button>
+          </div>
+        </section>
+
+        <section class="storage-sec">
+          <div class="storage-sec-head">
+            <span class="storage-sec-title">全局老板键（Boss Key）</span>
+            <span class="storage-sec-note">毫秒级全路静音暂停 + 隐藏所有窗口到系统托盘</span>
+          </div>
+          <div class="storage-actions" style="align-items:center">
+            <input id="boss-key-input" class="dir-input" type="text" spellcheck="false" placeholder="例如 Alt+X 或 Ctrl+Shift+H" style="flex:1;margin:0" />
+            <button id="boss-key-save" class="btn primary" type="button">保存快捷键</button>
+            <button id="boss-key-now" class="btn ghost" type="button">立即隐身</button>
+          </div>
+        </section>
+
+        <section class="storage-sec">
+          <div class="storage-sec-head">
+            <span class="storage-sec-title">PIN 应用锁</span>
+            <span id="pin-state-badge" class="storage-sec-note">当前未启用（密钥/Cookie 已由 Windows 凭据管理器加密托管）</span>
+          </div>
+          <div class="pin-grid">
+            <input id="pin-current" class="dir-input" type="password" inputmode="numeric" maxlength="8" placeholder="当前 PIN（已启用时必填）" />
+            <input id="pin-new" class="dir-input" type="password" inputmode="numeric" maxlength="8" placeholder="新 PIN（4-8位数字，留空则关闭）" />
+          </div>
+          <div class="storage-actions" style="align-items:center;margin-top:8px">
+            <button id="pin-save" class="btn primary" type="button">保存 PIN</button>
+            <label class="field" style="margin-left:auto">
+              <span>空闲锁定(分钟)</span>
+              <input id="idle-lock-input" class="select" type="number" min="0" max="240" value="0" style="width:74px" />
+            </label>
+            <button id="idle-lock-save" class="btn" type="button">保存</button>
+            <button id="pin-lock-now" class="btn ghost" type="button">立即锁定</button>
+          </div>
+        </section>
+
+        <div class="modal-actions">
+          <button id="privacy-close" class="btn ghost" type="button">关闭</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- 全屏 PIN 应用锁遮罩（启动锁定 / 空闲锁定 / 老板键恢复时触发） -->
+    <div id="pin-lock-overlay" class="pin-lock-overlay hidden" role="dialog" aria-modal="true" aria-label="应用已锁定">
+      <div class="pin-lock-card">
+        <div class="pin-lock-icon">🔒</div>
+        <h3>影院已锁定</h3>
+        <p class="muted">请输入 4–8 位 PIN 码解锁继续观看</p>
+        <input id="pin-unlock-input" class="dir-input pin-unlock-input" type="password" inputmode="numeric" maxlength="8" placeholder="输入 PIN 码" />
+        <div id="pin-unlock-err" class="pin-unlock-err hidden"></div>
+        <button id="pin-unlock-btn" class="btn primary" type="button" style="width:100%;margin-top:10px">解锁</button>
+      </div>
+    </div>
+
+    <div id="toast" class="toast hidden"></div>
+
+    <div id="vue-root"></div>
+    <script type="module" src="/src/entries/main.ts"></script>
+  </body>
+</html>

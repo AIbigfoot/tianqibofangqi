@@ -1,6 +1,9 @@
 # 构建产物 / 缓存（体积大，可由 cargo 重新生成）
 /target/
 /src-tauri/target/
+/src-tauri/frontend/node_modules/
+/src-tauri/frontend/public/
+/src-tauri/ui-dist/
 /tmp/
 *.pdb
 *.rlib
