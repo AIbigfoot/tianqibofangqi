@@ -506,6 +506,8 @@ pub enum PlayerCmd {
     SetVolume(f64),
     SelectTrack(TrackSelection),
     SetSubtitleStyle(SubtitleStyle),
+    /// 字幕时间轴偏移（毫秒；正数表示延迟字幕出现，与 mpv `sub-delay` 一致）。
+    SetSubtitleDelay(i64),
 }
 
 /// 播放内核上报的事件。

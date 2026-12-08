@@ -306,6 +306,9 @@ impl PlayerCore for MpvPlayerCore {
             }
             // 字幕由 L0 统一渲染（PRD FR-05），不交给 mpv 内嵌字幕渲染器
             PlayerCmd::SetSubtitleStyle(_) => {}
+            PlayerCmd::SetSubtitleDelay(delay_ms) => {
+                let _ = self.inst.set_double("sub-delay", delay_ms as f64 / 1000.0);
+            }
         }
     }
 

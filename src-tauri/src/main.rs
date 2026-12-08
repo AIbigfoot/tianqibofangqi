@@ -11,6 +11,8 @@
 
 mod host_window;
 mod player;
+mod privacy;
+mod protocol;
 mod store;
 mod subtitle;
 
@@ -41,7 +43,7 @@ use cinema_app::metadata_service::{MetadataService, MetadataStore};
 use cinema_app::playback_service::{PlaybackService, PreviewRequest};
 use cinema_app::portability_service::PortabilityService;
 use cinema_app::progress_service::ProgressService;
-use cinema_app::search_service::{SearchQuery, SearchService, SearchStore};
+use cinema_app::search_service::{SearchQuery, SearchService};
 use cinema_domain::error::{PortError, Result as PortResult};
 use cinema_domain::model::{
     IdentifyState, ItemId, MediaItem, MediaSource, MetaState, PlayableRef, PlayerCmd, PlayerEvent,
@@ -81,6 +83,8 @@ const KEY_MAX_SCREENS: &str = "multi_screen.max_screens";
 
 /// 并发发声开关在 `setting` 表中的键（默认关闭，硬约束 C6：新增能力默认关闭）。
 const KEY_CONCURRENT_AUDIO: &str = "multi_screen.concurrent_audio";
+/// 硬件解码策略在 `setting` 表中的键（默认 `auto-safe`）。
+const KEY_HWDEC_MODE: &str = "player.hwdec_mode";
 
 /// 元数据数据源地址（`setting` 表）：站点域名会变，必须可配置。
 const KEY_JAVDB_BASE_URL: &str = "javdb.base_url";
@@ -180,6 +184,8 @@ struct AppState {
     player_extra_reserve: AtomicI32,
     /// 当前播放倍速（1.0 为原速）。倍速面板在独立悬浮层里，需要跨窗口共享这一值。
     playback_rate: Mutex<f64>,
+    /// 隐私护盾运行态（应用锁 + 老板键隐身态）。
+    privacy: Arc<privacy::PrivacyRuntime>,
 }
 
 // ---------------------------------------------------------------------------
@@ -1255,10 +1261,7 @@ fn javdb_config_from(db: &Database) -> JavdbConfig {
         .map(|raw| normalize_base_url(&raw))
         .filter(|url| !url.is_empty())
         .unwrap_or_else(|| DEFAULT_JAVDB_BASE_URL.to_owned());
-    let cookie = SettingRepo::get(db.conn(), KEY_JAVDB_COOKIE)
-        .ok()
-        .flatten()
-        .unwrap_or_default();
+    let cookie = privacy::read_secret(db, KEY_JAVDB_COOKIE);
     JavdbConfig {
         base_url,
         cookie: cookie.trim().to_owned(),
@@ -1297,7 +1300,7 @@ fn llm_config_from(db: &Database) -> LlmConfig {
         } else {
             base
         },
-        api_key: read(KEY_LLM_API_KEY).trim().to_owned(),
+        api_key: privacy::read_secret(db, KEY_LLM_API_KEY).trim().to_owned(),
         model: if model.is_empty() {
             DEFAULT_LLM_MODEL.to_owned()
         } else {
@@ -1398,7 +1401,7 @@ fn save_llm_settings(
     };
     let key = api_key.trim();
     if !key.is_empty() {
-        SettingRepo::set(db.conn(), KEY_LLM_API_KEY, key).map_err(|e| e.to_string())?;
+        privacy::write_secret(&db, KEY_LLM_API_KEY, key)?;
     }
     SettingRepo::set(db.conn(), KEY_LLM_PROVIDER, provider).map_err(|e| e.to_string())?;
     SettingRepo::set(db.conn(), KEY_LLM_BASE_URL, &base).map_err(|e| e.to_string())?;
@@ -3032,12 +3035,23 @@ fn spawn_cover_fetch_pages(state: &AppState, src: &MediaSource, pages: Vec<Strin
         return;
     };
     let downloads = Arc::clone(&state.downloads);
+    let app = state.app.clone();
+    let source_id = src.id.as_str().to_owned();
     std::thread::spawn(move || {
         // 只抓封面：不会起影片下载（`downloads` 仅为构造提供者所需）
         let provider = OnlineSiteProvider::new(ytdlp, covers, streams, downloads);
+        let mut total_fetched = 0usize;
         for page in pages {
             let fetched = provider.fetch_covers(&page);
+            total_fetched += fetched;
             eprintln!("[封面] {page} 新下载 {fetched} 张封面");
+            if fetched > 0 {
+                // 增量事件推送：前端直接刷新缺失海报，彻底消除 60×3s 轮询风暴
+                let _ = app.emit("cinema://covers-ready", source_id.clone());
+            }
+        }
+        if total_fetched > 0 {
+            let _ = app.emit("cinema://covers-ready", source_id);
         }
     });
 }
@@ -3970,27 +3984,26 @@ fn import_library(
 ///
 /// 组合筛选与排序全部由 L1 [`SearchService`] 走 L2 规则完成，
 /// 本函数只负责把结果翻译成界面视图。
-#[tauri::command]
-fn search_items(
-    state: State<'_, AppState>,
-    query: SearchQueryView,
-) -> std::result::Result<Vec<ItemView>, String> {
-    let hits = SearchService::search(
-        state.store.as_ref(),
-        &SearchQuery {
-            text: query.text,
-            filters: query.filters.into_iter().collect(),
-            sort: SortMode::from_tag(&query.sort),
-            source_id: query
-                .source_id
-                .filter(|id| !id.trim().is_empty())
-                .map(|id| id.trim().to_string()),
-        },
-    )
-    .map_err(|e| e.reason().to_string())?;
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct SearchPageView {
+    items: Vec<ItemView>,
+    total: usize,
+    offset: usize,
+    limit: usize,
+    has_more: bool,
+}
 
-    // 缺失标记、已下载标记和在线源一次取全量，避免海报墙逐条目回查数据库
-    let inflight = inflight_download_ids(&state);
+fn build_item_views(
+    state: &AppState,
+    hits: Vec<cinema_app::search_service::SearchHit>,
+) -> std::result::Result<Vec<ItemView>, String> {
+    // 缺失标记、已下载标记、在线源与全部观看进度各用 1 次 SQL 取全量，彻底消灭 N+1 查询
+    let inflight = inflight_download_ids(state);
+    let progress_map = state
+        .store
+        .all_progress_map()
+        .map_err(|e| e.reason().to_string())?;
     let (missing, downloaded, online_sources): (
         std::collections::BTreeSet<String>,
         std::collections::BTreeSet<String>,
@@ -4018,10 +4031,10 @@ fn search_items(
     let mut out = Vec::with_capacity(hits.len());
     for hit in hits {
         let item = hit.item;
-        let progress = state
-            .store
-            .progress_state(&item.id)
-            .map_err(|e| e.reason().to_string())?;
+        let progress = progress_map
+            .get(item.id.as_str())
+            .copied()
+            .unwrap_or_default();
         // 续播文案的百分比同样出自 L2 规则，不在界面层另算一遍
         let offer = ResumePolicy::resume_offer(
             Some(Progress {
@@ -4030,8 +4043,6 @@ fn search_items(
             }),
             item.duration_ms,
         );
-        // 「登记了封面」即视为有封面：在线条目的封面文件是**按需懒抓**的，导入时
-        // 还不存在；界面据此调 `item_cover` 取图，取不到就保留占位图（不会破图）
         let has_poster = item.poster_id.is_some();
         let download_state = if online_sources.contains(item.source_id.as_str()) {
             Some(download_state_label(
@@ -4055,6 +4066,60 @@ fn search_items(
         });
     }
     Ok(out)
+}
+
+#[tauri::command]
+fn search_items(
+    state: State<'_, AppState>,
+    query: SearchQueryView,
+) -> std::result::Result<Vec<ItemView>, String> {
+    let hits = SearchService::search(
+        state.store.as_ref(),
+        &SearchQuery {
+            text: query.text,
+            filters: query.filters.into_iter().collect(),
+            sort: SortMode::from_tag(&query.sort),
+            source_id: query
+                .source_id
+                .filter(|id| !id.trim().is_empty())
+                .map(|id| id.trim().to_string()),
+        },
+    )
+    .map_err(|e| e.reason().to_string())?;
+    build_item_views(&state, hits)
+}
+
+/// 分页检索：返回当前页条目与命中总数，供海量片库首屏秒开与滚动翻页。
+#[tauri::command]
+fn search_items_paged(
+    state: State<'_, AppState>,
+    query: SearchQueryView,
+    offset: Option<usize>,
+    limit: Option<usize>,
+) -> std::result::Result<SearchPageView, String> {
+    let page = SearchService::search_paged(
+        state.store.as_ref(),
+        &SearchQuery {
+            text: query.text,
+            filters: query.filters.into_iter().collect(),
+            sort: SortMode::from_tag(&query.sort),
+            source_id: query
+                .source_id
+                .filter(|id| !id.trim().is_empty())
+                .map(|id| id.trim().to_string()),
+        },
+        offset.unwrap_or(0),
+        limit.unwrap_or(120).clamp(1, 500),
+    )
+    .map_err(|e| e.reason().to_string())?;
+    let items = build_item_views(&state, page.hits)?;
+    Ok(SearchPageView {
+        items,
+        total: page.total,
+        offset: page.offset,
+        limit: page.limit,
+        has_more: page.has_more,
+    })
 }
 
 /// 已登记的标签维度（按配置顺序），供检索区渲染维度面板。
@@ -5538,15 +5603,12 @@ async fn save_javdb_settings(
     let cookie = {
         let db = state.db.lock().map_err(|_| "数据库锁不可用".to_string())?;
         let effective = if cookie.is_empty() {
-            SettingRepo::get(db.conn(), KEY_JAVDB_COOKIE)
-                .ok()
-                .flatten()
-                .unwrap_or_default()
+            privacy::read_secret(&db, KEY_JAVDB_COOKIE)
         } else {
             cookie
         };
         SettingRepo::set(db.conn(), KEY_JAVDB_BASE_URL, &base).map_err(|e| e.to_string())?;
-        SettingRepo::set(db.conn(), KEY_JAVDB_COOKIE, &effective).map_err(|e| e.to_string())?;
+        privacy::write_secret(&db, KEY_JAVDB_COOKIE, &effective)?;
         effective
     };
 
@@ -6733,12 +6795,371 @@ fn trailer_seek(state: State<'_, AppState>, position_ms: i64) {
 }
 
 // ---------------------------------------------------------------------------
+// 硬件解码 / 字幕偏移 / 隐私安全（老板键、应用锁、凭据加密）
+// ---------------------------------------------------------------------------
+
+/// 设置字幕时间轴偏移（毫秒；正数延迟字幕出现）。同步下发至 mpv 内核（内嵌字幕用）。
+#[tauri::command]
+fn player_set_subtitle_delay(state: State<'_, AppState>, slot: Option<u32>, delay_ms: i64) {
+    let clamped = delay_ms.clamp(-60_000, 60_000);
+    let target = slot.or_else(|| current_slot(&state));
+    if let Some(s) = target {
+        if let Ok(svc) = state.playback.lock() {
+            svc.screen_command(s, PlayerCmd::SetSubtitleDelay(clamped));
+        }
+    }
+}
+
+/// 读取当前 GPU 硬件解码模式（默认 `auto-safe`）。
+#[tauri::command]
+fn get_hwdec_mode() -> String {
+    cinema_adapters::mpv::hwdec_mode()
+}
+
+/// 更新 GPU 硬件解码模式并落库（新打开的播放实例立即生效）。
+#[tauri::command]
+fn set_hwdec_mode(
+    state: State<'_, AppState>,
+    mode: String,
+) -> std::result::Result<String, String> {
+    let effective = cinema_adapters::mpv::set_hwdec_mode(&mode);
+    let db = state.db.lock().map_err(|_| "数据库锁不可用".to_string())?;
+    SettingRepo::set(db.conn(), KEY_HWDEC_MODE, &effective).map_err(|e| e.to_string())?;
+    Ok(effective)
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct PrivacyStatusView {
+    pin_enabled: bool,
+    locked: bool,
+    idle_lock_minutes: u32,
+    boss_key: String,
+    boss_hidden: bool,
+}
+
+fn privacy_status_snapshot(state: &AppState) -> std::result::Result<PrivacyStatusView, String> {
+    let db = state.db.lock().map_err(|_| "数据库锁不可用".to_string())?;
+    Ok(PrivacyStatusView {
+        pin_enabled: privacy::pin_enabled(&db),
+        locked: state.privacy.is_locked(),
+        idle_lock_minutes: privacy::idle_lock_minutes(&db),
+        boss_key: privacy::boss_key_shortcut(&db),
+        boss_hidden: state.privacy.is_boss_hidden(),
+    })
+}
+
+#[tauri::command]
+fn privacy_status(state: State<'_, AppState>) -> std::result::Result<PrivacyStatusView, String> {
+    privacy_status_snapshot(&state)
+}
+
+#[tauri::command]
+fn privacy_set_pin(
+    state: State<'_, AppState>,
+    current_pin: Option<String>,
+    new_pin: String,
+) -> std::result::Result<PrivacyStatusView, String> {
+    {
+        let db = state.db.lock().map_err(|_| "数据库锁不可用".to_string())?;
+        let enabled = privacy::set_pin(&db, current_pin.as_deref(), &new_pin)?;
+        if !enabled {
+            state.privacy.set_locked(false);
+        }
+    }
+    privacy_status_snapshot(&state)
+}
+
+fn hide_all_host_windows(state: &AppState) {
+    if let Ok(hosts) = state.hosts.lock() {
+        for host in hosts.screens.values() {
+            host.hide();
+        }
+        if let Some(preview) = hosts.preview.as_ref() {
+            preview.hide();
+        }
+    }
+}
+
+fn restore_single_host_if_active(state: &AppState) {
+    let single = state
+        .playback
+        .lock()
+        .map(|svc| svc.screen_count() == 1)
+        .unwrap_or(false);
+    if single {
+        let extra = state.player_extra_reserve.load(Ordering::Relaxed);
+        if let Ok(hosts) = state.hosts.lock() {
+            if let Some(host) = hosts.screens.get(&0) {
+                host.fill_parent(state.parent, extra.max(0));
+            }
+        }
+    }
+}
+
+#[tauri::command]
+fn privacy_verify_pin(
+    state: State<'_, AppState>,
+    pin: String,
+) -> std::result::Result<bool, String> {
+    let ok = {
+        let db = state.db.lock().map_err(|_| "数据库锁不可用".to_string())?;
+        privacy::verify_pin(&db, &pin)
+    };
+    if ok {
+        state.privacy.set_locked(false);
+        restore_single_host_if_active(&state);
+    }
+    Ok(ok)
+}
+
+#[tauri::command]
+fn privacy_lock(state: State<'_, AppState>) -> std::result::Result<PrivacyStatusView, String> {
+    let enabled = {
+        let db = state.db.lock().map_err(|_| "数据库锁不可用".to_string())?;
+        privacy::pin_enabled(&db)
+    };
+    if enabled {
+        state.factory.mute_and_pause_all();
+        hide_all_host_windows(&state);
+        state.privacy.set_locked(true);
+    }
+    privacy_status_snapshot(&state)
+}
+
+#[tauri::command]
+fn privacy_set_idle_minutes(
+    state: State<'_, AppState>,
+    minutes: u32,
+) -> std::result::Result<PrivacyStatusView, String> {
+    {
+        let db = state.db.lock().map_err(|_| "数据库锁不可用".to_string())?;
+        privacy::set_idle_lock_minutes(&db, minutes)?;
+    }
+    privacy_status_snapshot(&state)
+}
+
+#[tauri::command]
+fn privacy_set_boss_key(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    shortcut: String,
+) -> std::result::Result<PrivacyStatusView, String> {
+    let trimmed = shortcut.trim();
+    let effective = if trimmed.is_empty() {
+        privacy::DEFAULT_BOSS_KEY.to_owned()
+    } else {
+        trimmed.to_owned()
+    };
+    register_boss_shortcut(&app, &effective)?;
+    {
+        let db = state.db.lock().map_err(|_| "数据库锁不可用".to_string())?;
+        SettingRepo::set(db.conn(), privacy::KEY_BOSS_KEY, &effective)
+            .map_err(|e| e.to_string())?;
+    }
+    privacy_status_snapshot(&state)
+}
+
+#[tauri::command]
+fn privacy_boss_toggle(app: AppHandle) {
+    trigger_boss_key(&app);
+}
+
+/// 注册全局老板键快捷键（替换旧绑定）。
+fn register_boss_shortcut(app: &AppHandle, shortcut: &str) -> std::result::Result<(), String> {
+    use tauri_plugin_global_shortcut::GlobalShortcutExt;
+    let gs = app.global_shortcut();
+    let _ = gs.unregister_all();
+    gs.register(shortcut)
+        .map_err(|e| format!("无法注册老板键「{shortcut}」：{e}"))
+}
+
+/// 执行老板键切换：
+/// - 隐身：全路 mpv 瞬间静音暂停 + 隐藏原生视频宿主窗 + 隐藏主窗与全部悬浮层（驻留系统托盘）。
+/// - 恢复：显示主窗口（若已启用 PIN 锁则自动进入锁定遮罩保护画面）。
+fn trigger_boss_key(app: &AppHandle) {
+    let state = app.state::<AppState>();
+    let hiding = !state.privacy.is_boss_hidden();
+    if hiding {
+        state.privacy.set_boss_hidden(true);
+        state.factory.mute_and_pause_all();
+        hide_all_host_windows(&state);
+        for label in [
+            "main",
+            PLAYER_BAR_LABEL,
+            RATE_OVERLAY_LABEL,
+            FLOAT_PANEL_LABEL,
+        ] {
+            if let Some(win) = app.get_webview_window(label) {
+                let _ = win.hide();
+            }
+        }
+        let _ = app.emit("cinema://boss-state", true);
+    } else {
+        state.privacy.set_boss_hidden(false);
+        let need_pin = state
+            .db
+            .lock()
+            .map(|db| privacy::pin_enabled(&db))
+            .unwrap_or(false);
+        if need_pin {
+            state.privacy.set_locked(true);
+        } else {
+            restore_single_host_if_active(&state);
+        }
+        if let Some(win) = app.get_webview_window("main") {
+            let _ = win.show();
+            let _ = win.unminimize();
+            let _ = win.set_focus();
+        }
+        let _ = app.emit("cinema://boss-state", false);
+    }
+}
+
+/// 处理 `cinema-asset://` 自定义协议请求：零拷贝流式返回 360px WebP 缩略图、海报原图与截图。
+fn handle_asset_protocol(
+    app: &AppHandle,
+    uri_path: &str,
+) -> tauri::http::Response<Vec<u8>> {
+    let resp = |status: u16, mime: &str, body: Vec<u8>, cache: &str| {
+        tauri::http::Response::builder()
+            .status(status)
+            .header("Content-Type", mime)
+            .header("Cache-Control", cache)
+            .header("Access-Control-Allow-Origin", "*")
+            .body(body)
+            .unwrap_or_else(|_| tauri::http::Response::new(Vec::new()))
+    };
+
+    let Some(route) = protocol::parse_asset_route(uri_path) else {
+        return resp(400, "text/plain", b"bad asset path".to_vec(), "no-store");
+    };
+
+    let Ok(root) = data_dir() else {
+        return resp(500, "text/plain", b"data dir unavailable".to_vec(), "no-store");
+    };
+
+    match route {
+        protocol::AssetRoute::Thumb(item_id) | protocol::AssetRoute::Poster(item_id) => {
+            let is_thumb = matches!(
+                protocol::parse_asset_route(uri_path),
+                Some(protocol::AssetRoute::Thumb(_))
+            );
+            let state = app.state::<AppState>();
+            let Ok((item, src)) = load_item(&state, &item_id) else {
+                return resp(404, "text/plain", Vec::new(), "no-store");
+            };
+            let Some(poster) = item.poster_id.as_deref() else {
+                return resp(404, "text/plain", Vec::new(), "no-store");
+            };
+            if !protocol::is_safe_segment(poster) {
+                return resp(400, "text/plain", Vec::new(), "no-store");
+            }
+            let poster_path = root.join("posters").join(poster);
+            if !poster_path.is_file() {
+                spawn_cover_fetch(&state, &src);
+                return resp(404, "text/plain", Vec::new(), "no-store");
+            }
+            let result = if is_thumb {
+                protocol::load_or_build_thumb(&poster_path, &root.join("thumbs"))
+            } else {
+                std::fs::read(&poster_path).map(|b| {
+                    let mime = protocol::sniff_mime(&b);
+                    (b, mime)
+                })
+            };
+            match result {
+                Ok((bytes, mime)) => {
+                    resp(200, mime, bytes, "public, max-age=31536000, immutable")
+                }
+                Err(_) => resp(404, "text/plain", Vec::new(), "no-store"),
+            }
+        }
+        protocol::AssetRoute::Shot(file_name) => {
+            let shot_path = root.join("shots").join(&file_name);
+            match std::fs::read(&shot_path) {
+                Ok(bytes) => {
+                    let mime = protocol::sniff_mime(&bytes);
+                    resp(200, mime, bytes, "public, max-age=31536000, immutable")
+                }
+                Err(_) => resp(404, "text/plain", Vec::new(), "no-store"),
+            }
+        }
+    }
+}
+
+/// 初始化系统托盘：供老板键隐身后一键恢复或退出。
+fn setup_tray(app: &tauri::App) -> std::result::Result<(), Box<dyn std::error::Error>> {
+    use tauri::menu::{Menu, MenuItem};
+    use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
+
+    let show_item = MenuItem::with_id(app, "tray_show", "恢复影院", true, None::<&str>)?;
+    let boss_item = MenuItem::with_id(app, "tray_boss", "老板键隐身 / 恢复", true, None::<&str>)?;
+    let quit_item = MenuItem::with_id(app, "tray_quit", "退出", true, None::<&str>)?;
+    let menu = Menu::with_items(app, &[&show_item, &boss_item, &quit_item])?;
+
+    let mut builder = TrayIconBuilder::with_id("cinema-tray")
+        .menu(&menu)
+        .tooltip("AI智能家庭影院")
+        .on_menu_event(|app, event| match event.id().as_ref() {
+            "tray_show" => {
+                let state = app.state::<AppState>();
+                if state.privacy.is_boss_hidden() {
+                    trigger_boss_key(app);
+                } else if let Some(win) = app.get_webview_window("main") {
+                    let _ = win.show();
+                    let _ = win.unminimize();
+                    let _ = win.set_focus();
+                }
+            }
+            "tray_boss" => trigger_boss_key(app),
+            "tray_quit" => app.exit(0),
+            _ => {}
+        })
+        .on_tray_icon_event(|tray, event| {
+            if let TrayIconEvent::Click {
+                button: MouseButton::Left,
+                button_state: MouseButtonState::Up,
+                ..
+            } = event
+            {
+                let app = tray.app_handle();
+                let state = app.state::<AppState>();
+                if state.privacy.is_boss_hidden() {
+                    trigger_boss_key(app);
+                } else if let Some(win) = app.get_webview_window("main") {
+                    let _ = win.show();
+                    let _ = win.unminimize();
+                    let _ = win.set_focus();
+                }
+            }
+        });
+    if let Some(icon) = app.default_window_icon() {
+        builder = builder.icon(icon.clone());
+    }
+    builder.build(app)?;
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
 // 启动
 // ---------------------------------------------------------------------------
 
 fn main() {
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
+        .plugin(
+            tauri_plugin_global_shortcut::Builder::new()
+                .with_handler(|app, _shortcut, event| {
+                    if event.state() == tauri_plugin_global_shortcut::ShortcutState::Pressed {
+                        trigger_boss_key(app);
+                    }
+                })
+                .build(),
+        )
+        .register_uri_scheme_protocol("cinema-asset", |ctx, request| {
+            handle_asset_protocol(ctx.app_handle(), request.uri().path())
+        })
         .setup(|app| {
             let window = app
                 .get_webview_window("main")
@@ -6773,6 +7194,29 @@ fn main() {
             }
 
             println!("[M2] 数据库 = {}（schema v{version}）", data_dir.display());
+
+            // 【隐私迁移】将历史明文保存在 setting 表中的敏感凭据迁入系统凭据管理器（keyring）
+            let migrated_secrets =
+                privacy::migrate_plaintext_secrets(&db, &[KEY_LLM_API_KEY, KEY_JAVDB_COOKIE]);
+            if migrated_secrets > 0 {
+                println!("[安全] 已将 {migrated_secrets} 项敏感凭据加密迁移至系统凭据管理器");
+            }
+
+            // 【硬件解码】恢复上次保存的 GPU 硬解策略（默认 auto-safe）
+            if let Some(hwdec) = SettingRepo::get(db.conn(), KEY_HWDEC_MODE)
+                .map_err(|e| e.to_string())?
+            {
+                let effective = cinema_adapters::mpv::set_hwdec_mode(&hwdec);
+                println!("[解码] 硬件解码模式 = {effective}");
+            } else {
+                println!(
+                    "[解码] 硬件解码模式 = {}（默认）",
+                    cinema_adapters::mpv::hwdec_mode()
+                );
+            }
+
+            let start_locked = privacy::pin_enabled(&db);
+            let boss_shortcut = privacy::boss_key_shortcut(&db);
 
             let db = Arc::new(Mutex::new(db));
 
@@ -6831,7 +7275,18 @@ fn main() {
                 scraping: Arc::new(Mutex::new(std::collections::HashSet::new())),
                 player_extra_reserve: AtomicI32::new(0),
                 playback_rate: Mutex::new(1.0),
+                privacy: Arc::new(privacy::PrivacyRuntime::new(start_locked)),
             });
+
+            // 初始化系统托盘与全局老板键（失败仅告警，不阻断主应用启动）
+            if let Err(err) = setup_tray(app) {
+                eprintln!("[托盘] 初始化失败：{err}");
+            }
+            if let Err(err) = register_boss_shortcut(app.handle(), &boss_shortcut) {
+                eprintln!("[老板键] {err}");
+            } else {
+                println!("[老板键] 已注册全局快捷键：{boss_shortcut}");
+            }
 
             // 【启动自愈】上次退出时仍在 `running` 的刮削已不可能完成，复位为 `pending`，
             // 否则这些条目永远不会再被「补齐元数据」选中。
@@ -7008,6 +7463,7 @@ fn main() {
             export_library,
             import_library,
             search_items,
+            search_items_paged,
             list_dimensions,
             list_dimension_tags,
             resume_offer,
@@ -7018,6 +7474,16 @@ fn main() {
             set_volume,
             player_volume,
             set_rate,
+            player_set_subtitle_delay,
+            get_hwdec_mode,
+            set_hwdec_mode,
+            privacy_status,
+            privacy_set_pin,
+            privacy_verify_pin,
+            privacy_lock,
+            privacy_set_idle_minutes,
+            privacy_set_boss_key,
+            privacy_boss_toggle,
             open_rate_overlay,
             close_rate_overlay,
             rate_overlay_state,

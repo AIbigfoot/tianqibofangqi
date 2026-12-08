@@ -10,7 +10,7 @@
 
 use std::ffi::{c_char, c_int, c_void, CStr, CString};
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant};
 
 use cinema_domain::error::{PortError, Result};
@@ -100,6 +100,7 @@ pub struct MpvLib {
         unsafe extern "C" fn(*mut MpvHandle, u64, *const c_char, c_int) -> c_int,
     wait_event: unsafe extern "C" fn(*mut MpvHandle, f64) -> *mut MpvEvent,
     error_string: unsafe extern "C" fn(c_int) -> *const c_char,
+    free: unsafe extern "C" fn(*mut c_void),
 }
 
 // 函数指针表在加载后不可变，且 mpv 自身对句柄做了内部加锁，可跨线程共享。
@@ -194,6 +195,7 @@ impl MpvLib {
             observe_property: unsafe { sym(module, "mpv_observe_property")? },
             wait_event: unsafe { sym(module, "mpv_wait_event")? },
             error_string: unsafe { sym(module, "mpv_error_string")? },
+            free: unsafe { sym(module, "mpv_free")? },
         })
     }
 }
@@ -290,6 +292,21 @@ impl MpvInstance {
         self.check(rc, "mpv_set_property(flag)")
     }
 
+    /// 设置浮点属性（例如 `sub-delay`）。
+    pub fn set_double(&self, name: &str, value: f64) -> Result<()> {
+        let name = CString::new(name).map_err(|_| PortError::Backend("属性名非法".into()))?;
+        let mut raw: f64 = value;
+        let rc = unsafe {
+            (self.lib.set_property)(
+                self.ctx,
+                name.as_ptr(),
+                MPV_FORMAT_DOUBLE,
+                &mut raw as *mut f64 as *mut c_void,
+            )
+        };
+        self.check(rc, "mpv_set_property(double)")
+    }
+
     /// 设置字符串属性（如在线源的 `http-header-fields`）。
     pub fn set_string(&self, name: &str, value: &str) -> Result<()> {
         let name = CString::new(name).map_err(|_| PortError::Backend("属性名非法".into()))?;
@@ -343,12 +360,8 @@ impl MpvInstance {
     pub fn get_string(&self, name: &str) -> Option<String> {
         let name = CString::new(name).ok()?;
         // 与 [`Self::set_string`] 对称：`MPV_FORMAT_STRING` 要求传**字符串变量的地址**
-        // （`char**`）而非缓冲区；mpv 把新分配的 C 字符串指针写进 `raw`。
-        //
-        // 注意事项（人工确认项）：client.h 要求调用方用 `mpv_free` 释放该字符串。
-        // 本模块未绑定 `mpv_free`（避免在加载期把非必需符号变成硬依赖），因此每次读取
-        // 会留下一个由 mpv 分配的小字符串。探测频率极低，影响可忽略；如后续成为问题，
-        // 可补一个 `mpv_free` 符号并把 `raw` 交还释放。
+        // （`char**`）而非缓冲区；mpv 把新分配的 C 字符串指针写进 `raw`，拷贝完成后
+        // 立即通过 `mpv_free` 交还释放，避免长时间轮询产生 C 堆泄漏。
         let mut raw: *const c_char = std::ptr::null();
         let rc = unsafe {
             (self.lib.get_property)(
@@ -361,7 +374,9 @@ impl MpvInstance {
         if rc < 0 || raw.is_null() {
             return None;
         }
-        Some(unsafe { CStr::from_ptr(raw) }.to_string_lossy().into_owned())
+        let owned = unsafe { CStr::from_ptr(raw) }.to_string_lossy().into_owned();
+        unsafe { (self.lib.free)(raw as *mut c_void) };
+        Some(owned)
     }
 
     /// 订阅属性变化（[`MpvInstance::poll_event`] 会把它转成播放事件）。
@@ -612,6 +627,58 @@ fn arrow_input_conf() -> Option<PathBuf> {
     .clone()
 }
 
+/// 硬件解码策略：默认 `auto-safe`（Windows 自动走 D3D11VA/NVDEC 并在异常时回退软解）。
+pub const DEFAULT_HWDEC_MODE: &str = "auto-safe";
+
+const ALLOWED_HWDEC_MODES: &[&str] = &[
+    "auto-safe",
+    "auto",
+    "d3d11va",
+    "d3d11va-copy",
+    "nvdec",
+    "nvdec-copy",
+    "vulkan",
+    "vulkan-copy",
+    "no",
+];
+
+fn hwdec_cell() -> &'static RwLock<String> {
+    static CELL: OnceLock<RwLock<String>> = OnceLock::new();
+    CELL.get_or_init(|| {
+        let initial = std::env::var("CINEMA_HWDEC")
+            .ok()
+            .and_then(|v| normalize_hwdec_mode(&v))
+            .unwrap_or_else(|| DEFAULT_HWDEC_MODE.to_owned());
+        RwLock::new(initial)
+    })
+}
+
+/// 规范化硬解模式名称；不支持或空字符串返回 `None`。
+pub fn normalize_hwdec_mode(raw: &str) -> Option<String> {
+    let trimmed = raw.trim().to_ascii_lowercase();
+    ALLOWED_HWDEC_MODES
+        .iter()
+        .find(|&&m| m == trimmed)
+        .map(|&m| m.to_owned())
+}
+
+/// 读取当前全局硬解模式（新建的播放实例自动生效）。
+pub fn hwdec_mode() -> String {
+    hwdec_cell()
+        .read()
+        .map(|g| g.clone())
+        .unwrap_or_else(|_| DEFAULT_HWDEC_MODE.to_owned())
+}
+
+/// 更新全局硬解模式，返回实际生效的模式名。
+pub fn set_hwdec_mode(mode: &str) -> String {
+    let effective = normalize_hwdec_mode(mode).unwrap_or_else(|| DEFAULT_HWDEC_MODE.to_owned());
+    if let Ok(mut guard) = hwdec_cell().write() {
+        *guard = effective.clone();
+    }
+    effective
+}
+
 /// 供 [`crate::player`] 复用的加载选项集合。
 pub(crate) fn apply_common_options(inst: &MpvInstance, render: Option<i64>) -> Result<()> {
     // 必需项：读用户配置 / 保持实例存活
@@ -619,7 +686,12 @@ pub(crate) fn apply_common_options(inst: &MpvInstance, render: Option<i64>) -> R
     inst.set_option("idle", "yes")?;
 
     match render {
-        Some(wid) => inst.set_option("wid", &wid.to_string())?,
+        Some(wid) => {
+            inst.set_option("wid", &wid.to_string())?;
+            // 仅在有真实渲染窗口时启用 GPU 硬件解码（headless 探测保持软解最稳）
+            let hwdec = hwdec_mode();
+            let _ = inst.set_option("hwdec", &hwdec);
+        }
         None => {
             // 无渲染目标（单测 / 无窗口环境）：显式 headless，避免 mpv 自己去开窗
             inst.set_option("vo", "null")?;
@@ -795,4 +867,28 @@ fn normalize_proxy(raw: &str) -> Option<String> {
     } else {
         format!("http://{host}")
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hwdec_normalization_accepts_known_modes_and_rejects_garbage() {
+        assert_eq!(normalize_hwdec_mode("AUTO-SAFE").as_deref(), Some("auto-safe"));
+        assert_eq!(normalize_hwdec_mode(" d3d11va ").as_deref(), Some("d3d11va"));
+        assert_eq!(normalize_hwdec_mode("no").as_deref(), Some("no"));
+        assert_eq!(normalize_hwdec_mode("invalid-decoder"), None);
+        assert_eq!(normalize_hwdec_mode(""), None);
+    }
+
+    #[test]
+    fn hwdec_mode_updates_and_falls_back_to_default() {
+        let prev = hwdec_mode();
+        assert_eq!(set_hwdec_mode("d3d11va"), "d3d11va");
+        assert_eq!(hwdec_mode(), "d3d11va");
+        assert_eq!(set_hwdec_mode("not-a-mode"), DEFAULT_HWDEC_MODE);
+        assert_eq!(hwdec_mode(), DEFAULT_HWDEC_MODE);
+        set_hwdec_mode(&prev);
+    }
 }

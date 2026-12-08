@@ -191,6 +191,15 @@
       </div>
       <div id="sub-notices" class="notices hidden"></div>
       <div id="sub-tracks" class="tracks hidden"></div>
+      <div class="sub-title">本地字幕与时间轴偏移</div>
+      <div class="search" style="gap:4px;margin-bottom:6px;flex-wrap:wrap">
+        <button id="sub-delay-m5" class="btn" type="button" title="字幕提前 0.5 秒">-0.5s</button>
+        <button id="sub-delay-m1" class="btn" type="button" title="字幕提前 0.1 秒">-0.1s</button>
+        <button id="sub-delay-val" class="btn" type="button" title="点击归零偏移" style="min-width:58px">0.0s</button>
+        <button id="sub-delay-p1" class="btn" type="button" title="字幕延后 0.1 秒">+0.1s</button>
+        <button id="sub-delay-p5" class="btn" type="button" title="字幕延后 0.5 秒">+0.5s</button>
+        <button id="sub-pick-local" class="btn primary" type="button" style="margin-left:auto">加载本地…</button>
+      </div>
       <div class="sub-title">在线字幕</div>
       <div class="search">
         <input id="query" class="input grow" type="text" placeholder="番号或片名，留空自动识别" />
@@ -235,8 +244,11 @@
         <span class="title">加载外挂字幕</span>
         <button class="close" type="button" data-close title="收起">×</button>
       </div>
-      <p>请输入字幕文件的绝对路径（.srt）。</p>
-      <input id="ext-path" class="input grow" type="text" spellcheck="false" placeholder="例如 D:\Movies\影片名.srt" style="width:100%;margin-bottom:8px" />
+      <p>请选择本地字幕文件（.srt / .ass / .vtt）或输入绝对路径：</p>
+      <div class="search" style="margin-bottom:8px">
+        <input id="ext-path" class="input grow" type="text" spellcheck="false" placeholder="例如 D:\Movies\影片名.srt" />
+        <button id="ext-browse" class="btn" type="button">浏览…</button>
+      </div>
       <div class="actions">
         <button id="ext-cancel" class="btn" type="button">取消</button>
         <button id="ext-ok" class="btn primary" type="button">加载</button>
@@ -290,6 +302,9 @@
       function renderSubtitle(data) {
         const sub = (data && data.subtitle) || {};
         document.getElementById('sub-state').textContent = sub.stateText || '未挂载字幕';
+        const delayMs = typeof sub.delayMs === 'number' ? sub.delayMs : 0;
+        const delaySec = (delayMs / 1000).toFixed(1);
+        document.getElementById('sub-delay-val').textContent = `${delayMs > 0 ? '+' : ''}${delaySec}s`;
         const notices = document.getElementById('sub-notices');
         notices.replaceChildren();
         const noteList = Array.isArray(sub.notices) ? sub.notices : [];
@@ -452,6 +467,24 @@
       document.getElementById('ext-ok').addEventListener('click', () => {
         send('external-confirm', { path: document.getElementById('ext-path').value });
       });
+      document.getElementById('ext-browse').addEventListener('click', async () => {
+        const dialog = window.__TAURI__ && window.__TAURI__.dialog;
+        if (!dialog || typeof dialog.open !== 'function') return;
+        const picked = await dialog.open({
+          title: '选择外挂字幕文件',
+          multiple: false,
+          filters: [{ name: '字幕文件', extensions: ['srt', 'ass', 'ssa', 'vtt', 'sub'] }],
+        }).catch(() => null);
+        if (typeof picked === 'string' && picked) {
+          document.getElementById('ext-path').value = picked;
+        }
+      });
+      document.getElementById('sub-pick-local').addEventListener('click', () => send('subtitle-pick-local'));
+      document.getElementById('sub-delay-m5').addEventListener('click', () => send('subtitle-delay', { deltaMs: -500 }));
+      document.getElementById('sub-delay-m1').addEventListener('click', () => send('subtitle-delay', { deltaMs: -100 }));
+      document.getElementById('sub-delay-val').addEventListener('click', () => send('subtitle-delay-reset'));
+      document.getElementById('sub-delay-p1').addEventListener('click', () => send('subtitle-delay', { deltaMs: 100 }));
+      document.getElementById('sub-delay-p5').addEventListener('click', () => send('subtitle-delay', { deltaMs: 500 }));
       document.getElementById('ext-cancel').addEventListener('click', () => send('external-cancel'));
       document.getElementById('ext-path').addEventListener('keydown', (event) => {
         if (event.key === 'Enter') send('external-confirm', { path: document.getElementById('ext-path').value });

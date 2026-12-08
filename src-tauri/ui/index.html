@@ -19,6 +19,7 @@
         <button id="manage-btn" class="btn" title="管理媒体源：扫描、合并目录、添加视频与清除（不删除硬盘文件）">库管理</button>
         <button id="storage-btn" class="btn" title="配置库信息（元数据）与视频下载的存储位置">存储</button>
         <button id="meta-btn" class="btn" title="配置元数据数据源（站点地址与 Cookie），并按需补齐元数据">元数据</button>
+        <button id="privacy-btn" class="btn" title="全局老板键、PIN 应用锁与 GPU 硬件解码设置">安全与解码</button>
       </div>
       <button id="console-btn" class="btn" title="主机模式：大屏 + 键盘导航（F10 切换）">主机模式</button>
       <label class="switch" title="关闭后悬停只显示信息层，不自动播放预览">
@@ -688,14 +689,17 @@
     <div id="subtitle-external" class="modal hidden">
       <div class="modal-card wide">
         <h3>加载外挂字幕</h3>
-        <p class="muted">请输入字幕文件的绝对路径（.srt）。</p>
-        <input
-          id="sub-external-path"
-          class="dir-input"
-          type="text"
-          spellcheck="false"
-          placeholder="例如 D:\Movies\影片名.srt"
-        />
+        <p class="muted">请选择本地字幕文件（.srt / .ass / .vtt）或输入绝对路径：</p>
+        <div class="ext-row">
+          <input
+            id="sub-external-path"
+            class="dir-input"
+            type="text"
+            spellcheck="false"
+            placeholder="例如 D:\Movies\影片名.srt"
+          />
+          <button id="sub-external-browse" class="btn" type="button">浏览文件…</button>
+        </div>
         <div class="modal-actions">
           <button id="sub-external-confirm" class="btn primary">加载</button>
           <button id="sub-external-cancel" class="btn ghost">取消</button>
@@ -732,6 +736,77 @@
         <div class="modal-actions">
           <button id="scan-cancel" class="btn ghost">取消扫描</button>
         </div>
+      </div>
+    </div>
+
+    <!-- 安全与硬件解码设置面板（老板键 / PIN 应用锁 / GPU 硬解 / 凭据加密状态） -->
+    <div id="privacy-modal" class="modal hidden">
+      <div class="modal-card storage-card">
+        <h3>安全、隐私与硬件解码</h3>
+        <section class="storage-sec">
+          <div class="storage-sec-head">
+            <span class="storage-sec-title">GPU 硬件解码（libmpv）</span>
+            <span class="storage-sec-note">开启后显著降低 4K 与多屏同播 CPU 占用（新打开视频生效）</span>
+          </div>
+          <div class="storage-actions" style="align-items:center">
+            <select id="hwdec-select" class="select">
+              <option value="auto-safe">自动安全硬解（推荐 · auto-safe）</option>
+              <option value="d3d11va">Direct3D 11 硬解（d3d11va）</option>
+              <option value="nvdec">NVIDIA NVDEC（nvdec）</option>
+              <option value="vulkan">Vulkan 硬解（vulkan）</option>
+              <option value="no">纯软解（no）</option>
+            </select>
+            <button id="hwdec-save" class="btn primary" type="button">应用硬解</button>
+          </div>
+        </section>
+
+        <section class="storage-sec">
+          <div class="storage-sec-head">
+            <span class="storage-sec-title">全局老板键（Boss Key）</span>
+            <span class="storage-sec-note">毫秒级全路静音暂停 + 隐藏所有窗口到系统托盘</span>
+          </div>
+          <div class="storage-actions" style="align-items:center">
+            <input id="boss-key-input" class="dir-input" type="text" spellcheck="false" placeholder="例如 Alt+X 或 Ctrl+Shift+H" style="flex:1;margin:0" />
+            <button id="boss-key-save" class="btn primary" type="button">保存快捷键</button>
+            <button id="boss-key-now" class="btn ghost" type="button">立即隐身</button>
+          </div>
+        </section>
+
+        <section class="storage-sec">
+          <div class="storage-sec-head">
+            <span class="storage-sec-title">PIN 应用锁</span>
+            <span id="pin-state-badge" class="storage-sec-note">当前未启用（密钥/Cookie 已由 Windows 凭据管理器加密托管）</span>
+          </div>
+          <div class="pin-grid">
+            <input id="pin-current" class="dir-input" type="password" inputmode="numeric" maxlength="8" placeholder="当前 PIN（已启用时必填）" />
+            <input id="pin-new" class="dir-input" type="password" inputmode="numeric" maxlength="8" placeholder="新 PIN（4-8位数字，留空则关闭）" />
+          </div>
+          <div class="storage-actions" style="align-items:center;margin-top:8px">
+            <button id="pin-save" class="btn primary" type="button">保存 PIN</button>
+            <label class="field" style="margin-left:auto">
+              <span>空闲锁定(分钟)</span>
+              <input id="idle-lock-input" class="select" type="number" min="0" max="240" value="0" style="width:74px" />
+            </label>
+            <button id="idle-lock-save" class="btn" type="button">保存</button>
+            <button id="pin-lock-now" class="btn ghost" type="button">立即锁定</button>
+          </div>
+        </section>
+
+        <div class="modal-actions">
+          <button id="privacy-close" class="btn ghost" type="button">关闭</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- 全屏 PIN 应用锁遮罩（启动锁定 / 空闲锁定 / 老板键恢复时触发） -->
+    <div id="pin-lock-overlay" class="pin-lock-overlay hidden" role="dialog" aria-modal="true" aria-label="应用已锁定">
+      <div class="pin-lock-card">
+        <div class="pin-lock-icon">🔒</div>
+        <h3>影院已锁定</h3>
+        <p class="muted">请输入 4–8 位 PIN 码解锁继续观看</p>
+        <input id="pin-unlock-input" class="dir-input pin-unlock-input" type="password" inputmode="numeric" maxlength="8" placeholder="输入 PIN 码" />
+        <div id="pin-unlock-err" class="pin-unlock-err hidden"></div>
+        <button id="pin-unlock-btn" class="btn primary" type="button" style="width:100%;margin-top:10px">解锁</button>
       </div>
     </div>
 

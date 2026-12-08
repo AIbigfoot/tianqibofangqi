@@ -24,7 +24,7 @@ const DPR = window.devicePixelRatio || 1;
 
 const els = {};
 [
-  'add-btn', 'data-btn', 'online-btn', 'manage-btn', 'meta-btn', 'preview-toggle', 'stats',
+  'add-btn', 'data-btn', 'online-btn', 'manage-btn', 'meta-btn', 'privacy-btn', 'preview-toggle', 'stats',
   'manage-modal', 'manage-list', 'manage-close', 'manage-close-2',
   'manage-summary', 'manage-source-count', 'manage-detail',
   'manage-progress', 'manage-progress-text', 'manage-progress-pct', 'manage-progress-fill',
@@ -65,7 +65,13 @@ const els = {};
   'sm-online-query', 'sm-online-search', 'sm-online-status', 'sm-online-list',
   'subtitle-privacy', 'sub-privacy-note', 'sub-engine-list', 'sub-privacy-confirm', 'sub-privacy-cancel',
   'subtitle-failure', 'sub-failure-desc', 'sub-fail-external', 'sub-fail-dictation', 'sub-fail-close',
-  'subtitle-external', 'sub-external-path', 'sub-external-confirm', 'sub-external-cancel',
+  'subtitle-external', 'sub-external-path', 'sub-external-browse', 'sub-external-confirm', 'sub-external-cancel',
+  // 安全、老板键、PIN 应用锁与硬件解码
+  'privacy-modal', 'privacy-close', 'hwdec-select', 'hwdec-save',
+  'boss-key-input', 'boss-key-save', 'boss-key-now',
+  'pin-state-badge', 'pin-current', 'pin-new', 'pin-save',
+  'idle-lock-input', 'idle-lock-save', 'pin-lock-now',
+  'pin-lock-overlay', 'pin-unlock-input', 'pin-unlock-err', 'pin-unlock-btn',
   'preview-note', 'toast',
   // 主机模式（Console）
   'console', 'console-btn', 'c-top-stats', 'c-clock', 'c-search-btn', 'c-search', 'c-settings', 'c-to-classic',
@@ -244,25 +250,103 @@ function hueOf(id) {
 // 海报墙
 // ---------------------------------------------------------------------------
 
+const PAGE_SIZE = 120;
+let pageTotal = 0;
+let pageHasMore = false;
+let pageLoading = false;
+let pageQuerySeq = 0;
+let gridObserver = null;
+
 async function refresh() {
   // 先取库统计：空状态要据此区分「库为空」与「筛选无结果」
   await refreshStats();
-  let result = [];
-  try {
-    result = await invoke('search_items', { query: currentQuery() });
-  } catch (err) {
-    showToast(String(err));
-  }
-  items = Array.isArray(result) ? result : [];
-  // 主机模式可见时改由主机层渲染（同一份查询状态，呈现方式不同）；
-  // 主机层还需要一份「全库 + 最近观看排序」的数据，故顺带刷新它。
+  const seq = (pageQuerySeq += 1);
   if (consoleShown()) {
+    let result = [];
+    try {
+      result = await invoke('search_items', { query: currentQuery() });
+    } catch (err) {
+      showToast(String(err));
+    }
+    if (seq !== pageQuerySeq) return;
+    items = Array.isArray(result) ? result : [];
+    pageTotal = items.length;
+    pageHasMore = false;
     await loadConsoleData();
     renderConsole();
   } else {
+    try {
+      const page = await invoke('search_items_paged', {
+        query: currentQuery(),
+        offset: 0,
+        limit: PAGE_SIZE,
+      });
+      if (seq !== pageQuerySeq) return;
+      items = Array.isArray(page && page.items) ? page.items : [];
+      pageTotal = typeof (page && page.total) === 'number' ? page.total : items.length;
+      pageHasMore = !!(page && page.hasMore);
+    } catch (err) {
+      showToast(String(err));
+      items = [];
+      pageTotal = 0;
+      pageHasMore = false;
+    }
     renderGrid();
   }
   await refreshSources();
+}
+
+/** 滚动触底时追加下一页卡片（保持首屏仅渲染 120 张卡片，万级库不卡顿）。 */
+async function loadNextPage() {
+  if (pageLoading || !pageHasMore || consoleShown()) return;
+  pageLoading = true;
+  const seq = pageQuerySeq;
+  const sentinel = document.getElementById('grid-sentinel');
+  if (sentinel) sentinel.textContent = `加载更多（已显示 ${items.length} / ${pageTotal}）…`;
+  try {
+    const page = await invoke('search_items_paged', {
+      query: currentQuery(),
+      offset: items.length,
+      limit: PAGE_SIZE,
+    });
+    if (seq !== pageQuerySeq) return;
+    const more = Array.isArray(page && page.items) ? page.items : [];
+    pageTotal = typeof (page && page.total) === 'number' ? page.total : pageTotal;
+    pageHasMore = !!(page && page.hasMore);
+    if (more.length) {
+      const frag = document.createDocumentFragment();
+      for (const item of more) {
+        items.push(item);
+        frag.appendChild(buildCard(item));
+      }
+      if (sentinel && sentinel.parentNode === els.grid) {
+        els.grid.insertBefore(frag, sentinel);
+      } else {
+        els.grid.appendChild(frag);
+      }
+    }
+    updateGridSentinel();
+  } catch (err) {
+    showToast(String(err));
+  } finally {
+    pageLoading = false;
+  }
+}
+
+function updateGridSentinel() {
+  let sentinel = document.getElementById('grid-sentinel');
+  if (!pageHasMore) {
+    if (sentinel) sentinel.remove();
+    return;
+  }
+  if (!sentinel) {
+    sentinel = document.createElement('div');
+    sentinel.id = 'grid-sentinel';
+    sentinel.className = 'grid-sentinel';
+    els.grid.appendChild(sentinel);
+    if (gridObserver) gridObserver.observe(sentinel);
+  }
+  sentinel.textContent = `已加载 ${items.length} / ${pageTotal} 部，继续下滑加载更多`;
 }
 
 /** 提交给后端的查询：组合语义（同维度 OR、跨维度 AND）与排序全部由 L1/L2 决定。 */
@@ -278,9 +362,20 @@ function currentQuery() {
 
 function renderGrid() {
   els.grid.replaceChildren();
+  const frag = document.createDocumentFragment();
   for (const item of items) {
-    els.grid.appendChild(buildCard(item));
+    frag.appendChild(buildCard(item));
   }
+  els.grid.appendChild(frag);
+  if (!gridObserver && typeof IntersectionObserver !== 'undefined') {
+    gridObserver = new IntersectionObserver(
+      (entries) => {
+        if (entries.some((e) => e.isIntersecting)) void loadNextPage();
+      },
+      { root: els.wall || null, rootMargin: '400px 0px' },
+    );
+  }
+  updateGridSentinel();
   renderEmpty();
 }
 
@@ -591,8 +686,24 @@ function renderEmpty() {
   els.empty.appendChild(actions);
 }
 
-/** 封面 data URL 缓存：同一条目只向后端取一次封面字节（后端也按「文件是否存在」跳过抓取）。 */
-const coverCache = new Map();
+/** 零拷贝自定义协议前缀：Windows WebView2 将自定义 scheme 映射为 `http://<scheme>.localhost`。 */
+const ASSET_ORIGIN = /Windows/i.test(navigator.userAgent || '')
+  ? 'http://cinema-asset.localhost'
+  : 'cinema-asset://localhost';
+
+/** 全局资产代数：刮削完成/重新抓图时递增，用于局部刷新浏览器缓存而不囤积 Base64。 */
+let assetGen = 1;
+const coverCache = {
+  get() { return null; },
+  set() {},
+  delete() { assetGen += 1; },
+  clear() { assetGen += 1; },
+};
+
+function assetUrl(kind, id, bust) {
+  const ver = bust || assetGen;
+  return `${ASSET_ORIGIN}/${kind}/${encodeURIComponent(id)}?v=${ver}`;
+}
 
 /**
  * 取真实封面并贴到海报位上；取不到（后端返回空串 / 命令失败）就移除图片、
@@ -645,45 +756,34 @@ function fitCardToPoster(img) {
 }
 
 function loadCover(itemId, img) {
-  (async () => {
-    const cached = coverCache.get(itemId);
-    if (cached) {
-      img.src = cached;
-      fitCardToPoster(img);
-      return;
+  img.loading = 'lazy';
+  img.decoding = 'async';
+  img.dataset.coverItemId = itemId;
+  img.addEventListener('load', () => {
+    delete img.dataset.missingCover;
+    img.style.visibility = '';
+    fitCardToPoster(img);
+    if (consoleOn && consoleAmbientId === itemId) {
+      paintConsoleAmbient(consoleItemById(itemId), true);
     }
-    // 后台按源抓封面是**串行**的（一次列表页 ≈ 每张 1~3s），整页几十张可能耗时两三分钟，
-    // 因此重试窗口要给足：最多 60 次 × 3s ≈ 180s，够后台把整页封面下完；命中即停。
-    // 注意：`buildCard` 先调用本函数、卡片随后才被 append 进 DOM，因此这里**不能**在
-    // 首次取值之前检查 `img.isConnected`——那会让每张卡片都直接早退、永不调用后端。
-    // 检查放到每次取值之后：只在真正要贴图 / 继续重试前判断卡片是否还在页面上。
-    for (let attempt = 0; attempt < 60; attempt += 1) {
-      let src = '';
-      try {
-        src = await invoke('item_cover', { itemId });
-      } catch (err) {
-        src = '';
-      }
-      if (src) {
-        if (img.isConnected) {
-          coverCache.set(itemId, src);
-          img.src = src;
-          fitCardToPoster(img);
-          // 主机模式环境底正展示该条目：封面刚到就立刻替换渐变兜底
-          if (consoleOn && consoleAmbientId === itemId) {
-            paintConsoleAmbient(consoleItemById(itemId), true);
-          }
-        }
-        return;
-      }
-      if (!img.isConnected) {
-        return; // 卡片已被重渲染 / 切走：放弃取值，等新卡片再取
-      }
-      await sleep(3000);
-    }
-    // 反复取不到：移除图片，保留占位图（封面属「尽力而为」）
-    img.remove();
-  })();
+  });
+  img.addEventListener('error', () => {
+    // 封面尚未下载完成时先隐藏破图图标，待后端推送 `cinema://covers-ready` 事件后再刷新
+    img.dataset.missingCover = itemId;
+    img.style.visibility = 'hidden';
+  });
+  img.src = assetUrl('thumb', itemId);
+}
+
+/** 收到后端 `cinema://covers-ready` 增量事件后，仅重试当前页面上缺封面的图片。 */
+function retryMissingCovers() {
+  const bust = Date.now();
+  const missing = document.querySelectorAll('img[data-missing-cover]');
+  for (const img of missing) {
+    const id = img.dataset.missingCover;
+    if (!id || !img.isConnected) continue;
+    img.src = assetUrl('thumb', id, bust);
+  }
 }
 
 /** 等待若干毫秒（封面重试用）。 */
@@ -1435,6 +1535,7 @@ function floatPayload() {
       })),
       status: onlineStatusText,
       results: onlineResults,
+      delayMs: ctx.delayMs || 0,
     },
     privacy: {
       note: privacyNoteText(),
@@ -1526,6 +1627,15 @@ function handleFloatAction(msg) {
         lang: msg.lang,
         source: msg.source,
       }, null);
+      break;
+    case 'subtitle-delay':
+      adjustSubtitleDelay(Number(msg.deltaMs) || 0);
+      break;
+    case 'subtitle-delay-reset':
+      resetSubtitleDelay();
+      break;
+    case 'subtitle-pick-local':
+      void pickAndLoadExternalSubtitle();
       break;
     case 'privacy-confirm': {
       const ctx = subCtx();
@@ -2726,18 +2836,10 @@ async function loadSeriesPeers(itemId, seriesNames, seq) {
     if (peer.hasPoster) {
       const img = document.createElement('img');
       img.alt = peer.title || '';
-      const cached = coverCache.get(peer.itemId);
-      if (cached) {
-        img.src = cached;
-      } else {
-        invoke('item_cover', { itemId: peer.itemId })
-          .then((src) => {
-            if (!src) return;
-            coverCache.set(peer.itemId, src);
-            if (img.isConnected) img.src = src;
-          })
-          .catch(() => {});
-      }
+      img.loading = 'lazy';
+      img.decoding = 'async';
+      img.src = assetUrl('thumb', peer.itemId);
+      img.addEventListener('error', () => { img.style.visibility = 'hidden'; });
       cover.appendChild(img);
     }
     card.appendChild(cover);
@@ -2961,19 +3063,8 @@ async function loadDetail(itemId, seq) {
       els['detail-poster'].classList.toggle('portrait', ratio < 1);
     });
     els['detail-poster'].appendChild(img);
-    const cached = coverCache.get(itemId);
-    if (cached) {
-      img.src = cached;
-    } else {
-      invoke('item_cover', { itemId })
-        .then((src) => {
-          if (src && seq === detailSeq) {
-            coverCache.set(itemId, src);
-            img.src = src;
-          }
-        })
-        .catch(() => {});
-    }
+    img.src = assetUrl('poster', itemId);
+    img.addEventListener('error', () => { img.style.visibility = 'hidden'; });
   } else {
     els['detail-poster'].appendChild(el('div', 'detail-poster-empty', '暂无封面'));
   }
@@ -4735,10 +4826,11 @@ function buildReuseTable(track) {
 
 function renderReuseAt(positionMs, target = subTarget) {
   const ctx = subCtx(target);
+  const effectiveMs = positionMs - (ctx.delayMs || 0);
   let idx = -1;
   for (let i = 0; i < ctx.reuseTable.length; i += 1) {
     const cue = ctx.reuseTable[i];
-    if (positionMs >= cue.startMs && positionMs < cue.endMs) {
+    if (effectiveMs >= cue.startMs && effectiveMs < cue.endMs) {
       idx = i;
       break;
     }
@@ -4749,6 +4841,55 @@ function renderReuseAt(positionMs, target = subTarget) {
     ? { origin: ctx.reuseTable[idx].origin, translation: ctx.reuseTable[idx].translation }
     : null;
   renderSubtitleLines(target);
+}
+
+function adjustSubtitleDelay(deltaMs, target = subTarget) {
+  const ctx = subCtx(target);
+  ctx.delayMs = Math.max(-60000, Math.min(60000, (ctx.delayMs || 0) + deltaMs));
+  ctx.reuseIndex = -1;
+  renderReuseAt(lastPositionMs, target);
+  if (invoke) {
+    invoke('player_set_subtitle_delay', { slot: target, delayMs: ctx.delayMs }).catch(() => {});
+  }
+  pushFloatPanel();
+  showToast(`字幕偏移：${ctx.delayMs > 0 ? '+' : ''}${(ctx.delayMs / 1000).toFixed(1)}s`);
+}
+
+function resetSubtitleDelay(target = subTarget) {
+  const ctx = subCtx(target);
+  ctx.delayMs = 0;
+  ctx.reuseIndex = -1;
+  renderReuseAt(lastPositionMs, target);
+  if (invoke) {
+    invoke('player_set_subtitle_delay', { slot: target, delayMs: 0 }).catch(() => {});
+  }
+  pushFloatPanel();
+  showToast('字幕偏移已归零');
+}
+
+async function pickSubtitleFilePath() {
+  const dialog = TAURI && TAURI.dialog;
+  if (!dialog || typeof dialog.open !== 'function') {
+    showToast('当前环境不支持原生文件选择器');
+    return null;
+  }
+  try {
+    const picked = await dialog.open({
+      title: '选择外挂字幕文件',
+      multiple: false,
+      filters: [{ name: '字幕文件', extensions: ['srt', 'ass', 'ssa', 'vtt', 'sub'] }],
+    });
+    return typeof picked === 'string' && picked ? picked : null;
+  } catch (err) {
+    return null;
+  }
+}
+
+async function pickAndLoadExternalSubtitle() {
+  const picked = await pickSubtitleFilePath();
+  if (!picked) return;
+  els['sub-external-path'].value = picked;
+  await confirmExternal();
 }
 
 function maybeSubtitleTick(positionMs, target = subTarget) {
@@ -5470,6 +5611,12 @@ function bindSubtitleEvents() {
   els['sub-fail-close'].addEventListener('click', closeLiveFromFailure);
 
   els['sub-external-confirm'].addEventListener('click', confirmExternal);
+  if (els['sub-external-browse']) {
+    els['sub-external-browse'].addEventListener('click', async () => {
+      const picked = await pickSubtitleFilePath();
+      if (picked) els['sub-external-path'].value = picked;
+    });
+  }
   els['sub-external-cancel'].addEventListener('click', hideExternalModal);
   els['sub-external-path'].addEventListener('keydown', (event) => {
     if (event.key === 'Enter') confirmExternal();
@@ -6544,7 +6691,7 @@ function paintConsoleAmbient(item, force) {
   consoleAmbientId = item.id;
   const layer = consoleAmbientLayer === 0 ? els['c-amb-a'] : els['c-amb-b'];
   const other = consoleAmbientLayer === 0 ? els['c-amb-b'] : els['c-amb-a'];
-  const cover = coverCache.get(item.id);
+  const cover = item.hasPoster ? assetUrl('poster', item.id) : null;
   const hue = hueOf(item.id);
   layer.style.backgroundImage = cover
     ? `linear-gradient(160deg, hsla(${hue}, 55%, 42%, 0.5), hsla(${(hue + 42) % 360}, 52%, 14%, 0.72)), url("${cover}")`
@@ -7488,6 +7635,15 @@ async function bindNativeEvents() {
   // 悬浮控制条：条上操作一律转发回本页执行，状态由本页统一推送
   await listen('player-bar-action', (event) => handlePlayerBarAction(event && event.payload));
   await listen('float-panel-action', (event) => handleFloatAction(event && event.payload));
+  // 封面后台下载完成增量推送（取代每卡片 60×3s 轮询风暴）
+  await listen('cinema://covers-ready', () => retryMissingCovers());
+  // 老板键恢复时同步应用锁状态
+  await listen('cinema://boss-state', (event) => {
+    const hidden = !!(event && event.payload);
+    if (!hidden) {
+      void syncPrivacyLockOverlay();
+    }
+  });
   // 窗口尺寸变化后悬浮层要重新贴到右下角（位置由后端按主窗口换算）
   window.addEventListener('resize', () => {
     if (rateOverlayOpen) invoke('open_rate_overlay').catch(() => {});
@@ -7878,6 +8034,7 @@ async function init() {
   els.wall.addEventListener('scroll', stopPreview);
 
   await bindNativeEvents();
+  await initPrivacyAndHwdec();
   applyPosterSize('mid');
   await reloadFilters();
   await refresh();
@@ -7891,6 +8048,190 @@ async function init() {
     }
   } catch (err) {
     /* 存储不可用时保持经典界面 */
+  }
+}
+
+// ---------------------------------------------------------------------------
+// 安全护盾（老板键 / PIN 应用锁 / 空闲自动锁）与 GPU 硬件解码设置
+// ---------------------------------------------------------------------------
+
+let privacyState = { pinEnabled: false, locked: false, idleLockMinutes: 0, bossKey: 'Alt+X' };
+let lastActivityAt = Date.now();
+let idleLockTimer = null;
+
+function renderPrivacyState(st) {
+  if (!st) return;
+  privacyState = st;
+  if (els['boss-key-input']) els['boss-key-input'].value = st.bossKey || 'Alt+X';
+  if (els['idle-lock-input']) els['idle-lock-input'].value = String(st.idleLockMinutes || 0);
+  if (els['pin-state-badge']) {
+    els['pin-state-badge'].textContent = st.pinEnabled
+      ? '已启用 PIN 锁（密钥/Cookie 已由 Windows 凭据管理器加密托管）'
+      : '当前未启用（密钥/Cookie 已由 Windows 凭据管理器加密托管）';
+  }
+  if (els['pin-lock-now']) {
+    els['pin-lock-now'].disabled = !st.pinEnabled;
+  }
+  applyPinOverlay(!!st.locked);
+}
+
+function applyPinOverlay(locked) {
+  if (!els['pin-lock-overlay']) return;
+  els['pin-lock-overlay'].classList.toggle('hidden', !locked);
+  if (locked) {
+    if (els['pin-unlock-err']) els['pin-unlock-err'].classList.add('hidden');
+    if (els['pin-unlock-input']) {
+      els['pin-unlock-input'].value = '';
+      setTimeout(() => els['pin-unlock-input'].focus(), 30);
+    }
+  }
+}
+
+async function syncPrivacyLockOverlay() {
+  try {
+    const st = await invoke('privacy_status');
+    renderPrivacyState(st);
+  } catch (err) {
+    /* 忽略状态同步失败 */
+  }
+}
+
+async function openPrivacyModal() {
+  if (!els['privacy-modal']) return;
+  els['privacy-modal'].classList.remove('hidden');
+  if (els['pin-current']) els['pin-current'].value = '';
+  if (els['pin-new']) els['pin-new'].value = '';
+  try {
+    const [st, hwdec] = await Promise.all([
+      invoke('privacy_status'),
+      invoke('get_hwdec_mode'),
+    ]);
+    renderPrivacyState(st);
+    if (els['hwdec-select'] && hwdec) els['hwdec-select'].value = hwdec;
+  } catch (err) {
+    showToast(String(err));
+  }
+}
+
+async function tryUnlockPin() {
+  const pin = (els['pin-unlock-input'] ? els['pin-unlock-input'].value : '').trim();
+  if (!pin) return;
+  try {
+    const ok = await invoke('privacy_verify_pin', { pin });
+    if (ok) {
+      lastActivityAt = Date.now();
+      privacyState.locked = false;
+      applyPinOverlay(false);
+    } else if (els['pin-unlock-err']) {
+      els['pin-unlock-err'].textContent = 'PIN 码不正确，请重试';
+      els['pin-unlock-err'].classList.remove('hidden');
+      els['pin-unlock-input'].select();
+    }
+  } catch (err) {
+    showToast(String(err));
+  }
+}
+
+async function initPrivacyAndHwdec() {
+  await syncPrivacyLockOverlay();
+
+  const touch = () => { lastActivityAt = Date.now(); };
+  for (const ev of ['mousemove', 'keydown', 'mousedown', 'wheel']) {
+    window.addEventListener(ev, touch, { passive: true });
+  }
+  if (!idleLockTimer) {
+    idleLockTimer = setInterval(async () => {
+      if (!privacyState.pinEnabled || privacyState.locked) return;
+      const mins = Number(privacyState.idleLockMinutes) || 0;
+      if (mins <= 0) return;
+      if (Date.now() - lastActivityAt >= mins * 60 * 1000) {
+        try {
+          const st = await invoke('privacy_lock');
+          renderPrivacyState(st);
+        } catch (err) { /* ignore */ }
+      }
+    }, 15000);
+  }
+
+  if (els['privacy-btn']) {
+    els['privacy-btn'].addEventListener('click', () => void openPrivacyModal());
+  }
+  if (els['privacy-close']) {
+    els['privacy-close'].addEventListener('click', () => els['privacy-modal'].classList.add('hidden'));
+  }
+  if (els['hwdec-save']) {
+    els['hwdec-save'].addEventListener('click', async () => {
+      try {
+        const mode = await invoke('set_hwdec_mode', { mode: els['hwdec-select'].value });
+        showToast(`GPU 硬解模式已设为 ${mode}（新打开视频生效）`);
+      } catch (err) {
+        showToast(String(err));
+      }
+    });
+  }
+  if (els['boss-key-save']) {
+    els['boss-key-save'].addEventListener('click', async () => {
+      try {
+        const st = await invoke('privacy_set_boss_key', { shortcut: els['boss-key-input'].value });
+        renderPrivacyState(st);
+        showToast(`全局老板键已更新为 ${st.bossKey}`);
+      } catch (err) {
+        showToast(String(err));
+      }
+    });
+  }
+  if (els['boss-key-now']) {
+    els['boss-key-now'].addEventListener('click', () => {
+      els['privacy-modal'].classList.add('hidden');
+      void invoke('privacy_boss_toggle');
+    });
+  }
+  if (els['pin-save']) {
+    els['pin-save'].addEventListener('click', async () => {
+      try {
+        const st = await invoke('privacy_set_pin', {
+          currentPin: els['pin-current'].value || null,
+          newPin: els['pin-new'].value || '',
+        });
+        els['pin-current'].value = '';
+        els['pin-new'].value = '';
+        renderPrivacyState(st);
+        showToast(st.pinEnabled ? 'PIN 应用锁已更新' : 'PIN 应用锁已关闭');
+      } catch (err) {
+        showToast(String(err));
+      }
+    });
+  }
+  if (els['idle-lock-save']) {
+    els['idle-lock-save'].addEventListener('click', async () => {
+      try {
+        const mins = Math.max(0, Math.min(240, Number(els['idle-lock-input'].value) || 0));
+        const st = await invoke('privacy_set_idle_minutes', { minutes: mins });
+        renderPrivacyState(st);
+        showToast(mins > 0 ? `空闲 ${mins} 分钟后自动锁定` : '已关闭空闲自动锁定');
+      } catch (err) {
+        showToast(String(err));
+      }
+    });
+  }
+  if (els['pin-lock-now']) {
+    els['pin-lock-now'].addEventListener('click', async () => {
+      els['privacy-modal'].classList.add('hidden');
+      try {
+        const st = await invoke('privacy_lock');
+        renderPrivacyState(st);
+      } catch (err) {
+        showToast(String(err));
+      }
+    });
+  }
+  if (els['pin-unlock-btn']) {
+    els['pin-unlock-btn'].addEventListener('click', () => void tryUnlockPin());
+  }
+  if (els['pin-unlock-input']) {
+    els['pin-unlock-input'].addEventListener('keydown', (event) => {
+      if (event.key === 'Enter') void tryUnlockPin();
+    });
   }
 }
 
