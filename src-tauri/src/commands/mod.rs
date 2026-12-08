@@ -2,6 +2,7 @@
 
 pub(crate) mod ai;
 pub(crate) mod cinema_pro;
+pub(crate) mod download_hub;
 pub(crate) mod ecosystem;
 pub(crate) mod library;
 pub(crate) mod multi;

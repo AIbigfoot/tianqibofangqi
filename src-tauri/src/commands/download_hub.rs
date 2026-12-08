@@ -1,0 +1,696 @@
+//! Nior 全协议下载中心（Step 7）：
+//! - 原生纯 Rust `librqbit` 异步 BitTorrent 引擎（零外部程序支持 `magnet:?` 与 `.torrent` 种子）
+//! - 磁链/种子「边下边播」本地 HTTP Range 流媒体服务（直出 `libmpv` 秒播可拖拽）
+//! - 纯 Rust HTTP/HTTPS 断点续传直链下载器
+//! - `ed2k://` 协议结构化解析 + Alist 云端离线秒传（115/PikPak/夸克）+ 本机迅雷/协议客户端联动
+
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
+
+use librqbit::api::{Api, ApiTorrentListOpts, TorrentIdOrHash};
+use librqbit::http_api::{HttpApi, HttpApiOptions};
+use librqbit::{AddTorrent, AddTorrentOptions, Session, SessionOptions};
+use serde::Serialize;
+use tauri::{AppHandle, State};
+use tauri_plugin_dialog::DialogExt;
+
+use cinema_adapters::p2p_download::{
+    download_http_with_progress, enrich_magnet_with_trackers, is_video_filename, parse_any_link,
+    push_to_alist_offline, AlistOfflineConfig, LinkProtocol,
+};
+use cinema_domain::model::{ItemId, MediaItem, MediaSource, SourceId, SourceKind, SourceState};
+use cinema_infra::repo::{MediaItemRepo, MediaSourceRepo};
+use cinema_infra::subtitle_repo::SettingRepo;
+
+use crate::commands::storage::resolve_data_dir;
+use crate::privacy;
+use crate::state::AppState;
+
+const KEY_ALIST_ENDPOINT: &str = "alist_offline.endpoint";
+const KEY_ALIST_TOKEN: &str = "alist_offline.token";
+const KEY_ALIST_PATH: &str = "alist_offline.target_path";
+const KEY_ALIST_TOOL: &str = "alist_offline.tool";
+
+struct BtRuntime {
+    api: Arc<Api>,
+    stream_port: u16,
+    download_dir: PathBuf,
+}
+
+static BT_RUNTIME: OnceLock<tokio::sync::Mutex<Option<BtRuntime>>> = OnceLock::new();
+
+fn bt_cell() -> &'static tokio::sync::Mutex<Option<BtRuntime>> {
+    BT_RUNTIME.get_or_init(|| tokio::sync::Mutex::new(None))
+}
+
+#[derive(Clone)]
+struct LocalTaskRecord {
+    id: String,
+    protocol: String,
+    name: String,
+    uri: String,
+    state: String,
+    downloaded_bytes: u64,
+    total_bytes: Option<u64>,
+    speed_bps: u64,
+    dest_path: Option<String>,
+    error: Option<String>,
+    cancel: Arc<AtomicBool>,
+}
+
+static LOCAL_TASKS: OnceLock<Mutex<HashMap<String, LocalTaskRecord>>> = OnceLock::new();
+
+fn local_tasks() -> &'static Mutex<HashMap<String, LocalTaskRecord>> {
+    LOCAL_TASKS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn default_bt_download_dir() -> Result<PathBuf, String> {
+    let dir = resolve_data_dir()?.join("downloads");
+    std::fs::create_dir_all(&dir).map_err(|e| format!("创建下载目录失败：{e}"))?;
+    Ok(dir)
+}
+
+async fn ensure_bt_runtime() -> Result<(Arc<Api>, u16, PathBuf), String> {
+    let mut guard = bt_cell().lock().await;
+    if let Some(rt) = guard.as_ref() {
+        return Ok((rt.api.clone(), rt.stream_port, rt.download_dir.clone()));
+    }
+
+    let dl_dir = default_bt_download_dir()?;
+    let mut opts = SessionOptions::default();
+    opts.fastresume = true;
+    opts.persistence = None;
+
+    let session = Session::new_with_opts(dl_dir.clone(), opts)
+        .await
+        .map_err(|e| format!("初始化原生 BT 引擎失败：{e}"))?;
+    let api = Arc::new(Api::new(session, None, None));
+
+    // 启动仅限本机 127.0.0.1 的 HTTP Range 流媒体服务，实现「磁链/种子边下边播」
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .map_err(|e| format!("启动 BT 流媒体端口失败：{e}"))?;
+    let port = listener
+        .local_addr()
+        .map_err(|e| format!("读取 BT 流媒体端口失败：{e}"))?
+        .port();
+
+    let http_api = HttpApi::new(
+        (*api).clone(),
+        Some(HttpApiOptions {
+            read_only: true,
+            basic_auth: None,
+        }),
+    );
+    tokio::spawn(async move {
+        let _ = http_api.make_http_api_and_run(listener, None).await;
+    });
+
+    *guard = Some(BtRuntime {
+        api: api.clone(),
+        stream_port: port,
+        download_dir: dl_dir.clone(),
+    });
+    Ok((api, port, dl_dir))
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct ParsedLinkView {
+    pub(crate) protocol: String,
+    pub(crate) raw_uri: String,
+    pub(crate) display_name: String,
+    pub(crate) size_bytes: Option<u64>,
+    pub(crate) hash: Option<String>,
+    pub(crate) is_video_likely: bool,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct UnifiedDownloadTaskView {
+    pub(crate) id: String,
+    pub(crate) engine: String,
+    pub(crate) protocol: String,
+    pub(crate) name: String,
+    pub(crate) state: String,
+    pub(crate) progress: f64,
+    pub(crate) downloaded_bytes: u64,
+    pub(crate) total_bytes: u64,
+    pub(crate) speed_bps: u64,
+    pub(crate) peers: u32,
+    pub(crate) can_stream: bool,
+    pub(crate) stream_url: Option<String>,
+    pub(crate) dest_path: Option<String>,
+    pub(crate) raw_uri: Option<String>,
+    pub(crate) error: Option<String>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct AlistSettingsView {
+    pub(crate) endpoint: String,
+    pub(crate) has_token: bool,
+    pub(crate) target_path: String,
+    pub(crate) tool: String,
+    pub(crate) download_dir: String,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct BtStreamPlayView {
+    pub(crate) item_id: String,
+    pub(crate) title: String,
+    pub(crate) stream_url: String,
+}
+
+/// 批量解析粘贴板中的混合链接（magnet / .torrent / ed2k / http）。
+#[tauri::command]
+pub(crate) fn dl_parse_links(raw_text: String) -> Vec<ParsedLinkView> {
+    raw_text
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .map(|line| {
+            let p = parse_any_link(line);
+            ParsedLinkView {
+                protocol: p.protocol.as_str().to_string(),
+                raw_uri: p.raw_uri,
+                display_name: p.display_name,
+                size_bytes: p.size_bytes,
+                hash: p.hash,
+                is_video_likely: p.is_video_likely,
+            }
+        })
+        .collect()
+}
+
+/// 提交多行混合链接到最合适的下载引擎（原生 BT / HTTP / Alist 离线 / ED2K 队列）。
+#[tauri::command]
+pub(crate) async fn dl_submit_links(
+    state: State<'_, AppState>,
+    raw_text: String,
+    prefer_alist: Option<bool>,
+) -> Result<String, String> {
+    let lines: Vec<String> = raw_text
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .map(str::to_string)
+        .collect();
+    if lines.is_empty() {
+        return Err("请至少粘贴一条磁链、ed2k 或直链地址".into());
+    }
+
+    let alist_cfg = {
+        let db = state.db.lock().map_err(|_| "数据库锁不可用".to_string())?;
+        load_alist_config(&db)
+    };
+    let use_alist_first = prefer_alist.unwrap_or(false) && !alist_cfg.endpoint.is_empty();
+
+    let mut bt_added = 0usize;
+    let mut http_added = 0usize;
+    let mut alist_uris: Vec<String> = Vec::new();
+    let mut ed2k_queued = 0usize;
+
+    for raw in lines {
+        let parsed = parse_any_link(&raw);
+        if use_alist_first
+            && matches!(
+                parsed.protocol,
+                LinkProtocol::Ed2k | LinkProtocol::Magnet | LinkProtocol::Http
+            )
+        {
+            alist_uris.push(raw);
+            continue;
+        }
+
+        match parsed.protocol {
+            LinkProtocol::Magnet => {
+                let (api, _, _) = ensure_bt_runtime().await?;
+                let enriched = enrich_magnet_with_trackers(&raw);
+                let mut opts = AddTorrentOptions::default();
+                opts.overwrite = true;
+                api.api_add_torrent(AddTorrent::from_url(enriched), Some(opts))
+                    .await
+                    .map_err(|e| format!("添加磁链失败：{e}"))?;
+                bt_added += 1;
+            }
+            LinkProtocol::Torrent => {
+                let bytes = std::fs::read(&raw).map_err(|e| format!("读取 .torrent 文件失败：{e}"))?;
+                let (api, _, _) = ensure_bt_runtime().await?;
+                let mut opts = AddTorrentOptions::default();
+                opts.overwrite = true;
+                api.api_add_torrent(AddTorrent::from_bytes(bytes), Some(opts))
+                    .await
+                    .map_err(|e| format!("解析 .torrent 种子失败：{e}"))?;
+                bt_added += 1;
+            }
+            LinkProtocol::Http => {
+                let dl_dir = default_bt_download_dir()?;
+                let id = format!("http-{}", cinema_infra::now_ms());
+                let cancel = Arc::new(AtomicBool::new(false));
+                let rec = LocalTaskRecord {
+                    id: id.clone(),
+                    protocol: "http".into(),
+                    name: parsed.display_name.clone(),
+                    uri: raw.clone(),
+                    state: "downloading".into(),
+                    downloaded_bytes: 0,
+                    total_bytes: parsed.size_bytes,
+                    speed_bps: 0,
+                    dest_path: None,
+                    error: None,
+                    cancel: cancel.clone(),
+                };
+                if let Ok(mut map) = local_tasks().lock() {
+                    map.insert(id.clone(), rec);
+                }
+                let id_bg = id.clone();
+                let name_bg = parsed.display_name;
+                std::thread::spawn(move || {
+                    let res = download_http_with_progress(
+                        &raw,
+                        &dl_dir,
+                        &name_bg,
+                        cancel,
+                        |done, total, speed| {
+                            if let Ok(mut map) = local_tasks().lock() {
+                                if let Some(t) = map.get_mut(&id_bg) {
+                                    t.downloaded_bytes = done;
+                                    t.total_bytes = total;
+                                    t.speed_bps = speed;
+                                }
+                            }
+                        },
+                    );
+                    if let Ok(mut map) = local_tasks().lock() {
+                        if let Some(t) = map.get_mut(&id_bg) {
+                            match res {
+                                Ok(path) => {
+                                    t.state = "done".into();
+                                    t.speed_bps = 0;
+                                    t.dest_path = Some(path.to_string_lossy().into_owned());
+                                }
+                                Err(err) => {
+                                    t.state = "error".into();
+                                    t.speed_bps = 0;
+                                    t.error = Some(err);
+                                }
+                            }
+                        }
+                    }
+                });
+                http_added += 1;
+            }
+            LinkProtocol::Ed2k => {
+                if !alist_cfg.endpoint.is_empty() {
+                    alist_uris.push(raw);
+                } else {
+                    let id = format!("ed2k-{}", cinema_infra::now_ms() + ed2k_queued as i64);
+                    let rec = LocalTaskRecord {
+                        id: id.clone(),
+                        protocol: "ed2k".into(),
+                        name: parsed.display_name,
+                        uri: raw,
+                        state: "ed2k_ready".into(),
+                        downloaded_bytes: 0,
+                        total_bytes: parsed.size_bytes,
+                        speed_bps: 0,
+                        dest_path: None,
+                        error: Some("ED2K 可一键唤起本机迅雷/aMule，或在「云端离线」配置 Alist 秒传".into()),
+                        cancel: Arc::new(AtomicBool::new(false)),
+                    };
+                    if let Ok(mut map) = local_tasks().lock() {
+                        map.insert(id, rec);
+                    }
+                    ed2k_queued += 1;
+                }
+            }
+            LinkProtocol::Unknown => {
+                return Err(format!("暂不支持该链接格式：{}", parsed.display_name));
+            }
+        }
+    }
+
+    let mut summary = Vec::new();
+    if bt_added > 0 {
+        summary.push(format!("原生 BT 已开始 {bt_added} 个任务"));
+    }
+    if http_added > 0 {
+        summary.push(format!("直链已开始 {http_added} 个任务"));
+    }
+    if !alist_uris.is_empty() {
+        let msg = tauri::async_runtime::spawn_blocking(move || {
+            push_to_alist_offline(&alist_cfg, &alist_uris)
+        })
+        .await
+        .map_err(|e| format!("Alist 提交任务异常：{e}"))??;
+        summary.push(msg);
+    }
+    if ed2k_queued > 0 {
+        summary.push(format!("已解析 {ed2k_queued} 条 ED2K 链接（可点「唤起迅雷」或配 Alist 离线）"));
+    }
+
+    Ok(summary.join(" · "))
+}
+
+/// 弹出原生文件选择器导入本地 `.torrent` 种子文件并立即开下。
+#[tauri::command]
+pub(crate) async fn dl_pick_and_add_torrent(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<String, String> {
+    let picked = tauri::async_runtime::spawn_blocking(move || {
+        app.dialog()
+            .file()
+            .set_title("选择 .torrent 种子文件")
+            .add_filter("BitTorrent 种子", &["torrent"])
+            .blocking_pick_file()
+    })
+    .await
+    .map_err(|e| format!("打开种子文件选择器失败：{e}"))?;
+
+    let Some(file) = picked else {
+        return Ok(String::new());
+    };
+    let path = file
+        .into_path()
+        .map_err(|_| "仅支持本地种子路径".to_string())?;
+    dl_submit_links(state, path.to_string_lossy().into_owned(), Some(false)).await
+}
+
+/// 列出所有下载任务（原生 librqbit BT 任务 + HTTP 直链 + ED2K 队列）。
+#[tauri::command]
+pub(crate) async fn dl_list_tasks() -> Result<Vec<UnifiedDownloadTaskView>, String> {
+    let mut out = Vec::new();
+
+    // 1. 原生 librqbit BT 任务（若尚未初始化则返回空，绝不拖慢首次打开）
+    let bt_opt = {
+        let guard = bt_cell().lock().await;
+        guard
+            .as_ref()
+            .map(|rt| (rt.api.clone(), rt.stream_port))
+    };
+
+    if let Some((api, port)) = bt_opt {
+        let list = api.api_torrent_list_ext(ApiTorrentListOpts { with_stats: true });
+        for t in list.torrents {
+            let tid = match t.id {
+                Some(i) => i,
+                None => continue,
+            };
+            let stats = t.stats;
+            let (state_str, prog_bytes, total_bytes, speed_bps, peers, err) = match &stats {
+                Some(s) => {
+                    let st = if s.finished {
+                        "done".to_string()
+                    } else {
+                        s.state.to_string()
+                    };
+                    let spd = s
+                        .live
+                        .as_ref()
+                        .map(|l| (l.download_speed.mbps * 1_000_000.0 / 8.0) as u64)
+                        .unwrap_or(0);
+                    let p = s
+                        .live
+                        .as_ref()
+                        .map(|l| l.snapshot.peer_stats.live as u32)
+                        .unwrap_or(0);
+                    (st, s.progress_bytes, s.total_bytes, spd, p, s.error.clone())
+                }
+                None => ("initializing".into(), 0, 0, 0, 0, None),
+            };
+            let progress = if total_bytes > 0 {
+                ((prog_bytes as f64 / total_bytes as f64) * 100.0).clamp(0.0, 100.0)
+            } else {
+                0.0
+            };
+
+            // 找出种子内最大的视频文件，生成「边下边播」HTTP Range 串流地址
+            let best_video_idx = api
+                .api_torrent_details(TorrentIdOrHash::Id(tid))
+                .ok()
+                .and_then(|det| det.files)
+                .and_then(|files| {
+                    files
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, f)| is_video_filename(&f.name))
+                        .max_by_key(|(_, f)| f.length)
+                        .or_else(|| files.iter().enumerate().max_by_key(|(_, f)| f.length))
+                        .map(|(idx, _)| idx)
+                });
+            let stream_url = best_video_idx
+                .map(|fidx| format!("http://127.0.0.1:{port}/torrents/{tid}/stream/{fidx}"));
+
+            out.push(UnifiedDownloadTaskView {
+                id: format!("bt-{tid}"),
+                engine: "librqbit".into(),
+                protocol: "magnet".into(),
+                name: t.name.unwrap_or_else(|| format!("Torrent #{tid}")),
+                state: state_str,
+                progress,
+                downloaded_bytes: prog_bytes,
+                total_bytes,
+                speed_bps,
+                peers,
+                can_stream: stream_url.is_some(),
+                stream_url,
+                dest_path: Some(t.output_folder),
+                raw_uri: None,
+                error: err,
+            });
+        }
+    }
+
+    // 2. 本地 HTTP & ED2K 任务
+    if let Ok(map) = local_tasks().lock() {
+        for rec in map.values() {
+            let total = rec.total_bytes.unwrap_or(0);
+            let progress = if rec.state == "done" {
+                100.0
+            } else if total > 0 {
+                ((rec.downloaded_bytes as f64 / total as f64) * 100.0).clamp(0.0, 100.0)
+            } else {
+                0.0
+            };
+            out.push(UnifiedDownloadTaskView {
+                id: rec.id.clone(),
+                engine: if rec.protocol == "ed2k" { "ed2k".into() } else { "http".into() },
+                protocol: rec.protocol.clone(),
+                name: rec.name.clone(),
+                state: rec.state.clone(),
+                progress,
+                downloaded_bytes: rec.downloaded_bytes,
+                total_bytes: total,
+                speed_bps: rec.speed_bps,
+                peers: 0,
+                can_stream: false,
+                stream_url: None,
+                dest_path: rec.dest_path.clone(),
+                raw_uri: Some(rec.uri.clone()),
+                error: rec.error.clone(),
+            });
+        }
+    }
+
+    Ok(out)
+}
+
+/// 控制下载任务：`pause` / `resume` / `delete` / `open_folder`。
+#[tauri::command]
+pub(crate) async fn dl_task_action(task_id: String, action: String) -> Result<(), String> {
+    if let Some(id_str) = task_id.strip_prefix("bt-") {
+        let tid: usize = id_str.parse().map_err(|_| "无效的 BT 任务 ID".to_string())?;
+        let (api, _, dl_dir) = ensure_bt_runtime().await?;
+        let idx = TorrentIdOrHash::Id(tid);
+        match action.as_str() {
+            "pause" => {
+                api.api_torrent_action_pause(idx)
+                    .await
+                    .map_err(|e| format!("暂停失败：{e}"))?;
+            }
+            "resume" => {
+                api.api_torrent_action_start(idx)
+                    .await
+                    .map_err(|e| format!("恢复失败：{e}"))?;
+            }
+            "delete" => {
+                api.api_torrent_action_delete(idx)
+                    .await
+                    .map_err(|e| format!("删除任务失败：{e}"))?;
+            }
+            "forget" => {
+                api.api_torrent_action_forget(idx)
+                    .await
+                    .map_err(|e| format!("移除记录失败：{e}"))?;
+            }
+            "open_folder" => {
+                let _ = std::process::Command::new("explorer")
+                    .arg(dl_dir)
+                    .spawn();
+            }
+            _ => return Err(format!("未知任务操作：{action}")),
+        }
+        return Ok(());
+    }
+
+    if let Ok(mut map) = local_tasks().lock() {
+        match action.as_str() {
+            "pause" | "delete" | "forget" => {
+                if let Some(rec) = map.remove(&task_id) {
+                    rec.cancel.store(true, Ordering::Relaxed);
+                }
+            }
+            "open_folder" => {
+                let dir = default_bt_download_dir()?;
+                let _ = std::process::Command::new("explorer").arg(dir).spawn();
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+/// 「磁链/种子边下边播」：登记一个 DirectUrl 播放条目，直接把 librqbit 本地 Range 流喂给 libmpv！
+#[tauri::command]
+pub(crate) async fn dl_play_bt_stream(
+    state: State<'_, AppState>,
+    task_id: String,
+) -> Result<BtStreamPlayView, String> {
+    let tid: usize = task_id
+        .strip_prefix("bt-")
+        .and_then(|s| s.parse().ok())
+        .ok_or_else(|| "仅 BT/磁链任务支持原生边下边播".to_string())?;
+
+    let (api, port, _) = ensure_bt_runtime().await?;
+    let det = api
+        .api_torrent_details(TorrentIdOrHash::Id(tid))
+        .map_err(|e| format!("获取种子文件信息失败：{e}"))?;
+    let files = det
+        .files
+        .ok_or_else(|| "正在解析种子元数据，请等待 2~3 秒后重试边下边播".to_string())?;
+    let (file_idx, file_info) = files
+        .iter()
+        .enumerate()
+        .filter(|(_, f)| is_video_filename(&f.name))
+        .max_by_key(|(_, f)| f.length)
+        .or_else(|| files.iter().enumerate().max_by_key(|(_, f)| f.length))
+        .ok_or_else(|| "种子内未找到可播放文件".to_string())?;
+
+    let stream_url = format!("http://127.0.0.1:{port}/torrents/{tid}/stream/{file_idx}");
+    let title = det.name.unwrap_or_else(|| file_info.name.clone());
+    let sid = SourceId("nior-bt-stream".into());
+    let item_id = ItemId(format!("bt-stream-{}-{file_idx}", det.info_hash));
+
+    {
+        let db = state.db.lock().map_err(|_| "数据库锁不可用".to_string())?;
+        MediaSourceRepo::upsert(
+            db.conn(),
+            &MediaSource {
+                id: sid.clone(),
+                kind: SourceKind::DirectUrl,
+                name: "BT 边下边播".into(),
+                location: format!("http://127.0.0.1:{port}"),
+                exclude_rules: None,
+                state: SourceState::Idle,
+                last_scan_at: Some(cinema_infra::now_ms()),
+            },
+        )
+        .map_err(|e| e.to_string())?;
+
+        let mut item = MediaItem::pending_fill(item_id.clone(), sid, title.clone());
+        item.stable_key = format!("bt-stream|{}|{file_idx}", det.info_hash);
+        item.url = Some(stream_url.clone());
+        MediaItemRepo::upsert(db.conn(), &item).map_err(|e| e.to_string())?;
+    }
+
+    Ok(BtStreamPlayView {
+        item_id: item_id.as_str().to_string(),
+        title,
+        stream_url,
+    })
+}
+
+/// 一键唤起本机已关联 `ed2k://` / `magnet:?` 协议的客户端（如迅雷 / aMule）。
+#[tauri::command]
+pub(crate) fn dl_open_external_uri(uri: String) -> Result<(), String> {
+    let trimmed = uri.trim();
+    if trimmed.is_empty() {
+        return Err("链接为空".into());
+    }
+    #[cfg(target_os = "windows")]
+    {
+        std::process::Command::new("cmd")
+            .args(["/C", "start", "", trimmed])
+            .spawn()
+            .map_err(|e| format!("无法唤起外部下载客户端：{e}"))?;
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = trimmed;
+    }
+    Ok(())
+}
+
+fn load_alist_config(db: &cinema_infra::db::Database) -> AlistOfflineConfig {
+    let get = |k: &str| {
+        SettingRepo::get(db.conn(), k)
+            .ok()
+            .flatten()
+            .unwrap_or_default()
+    };
+    AlistOfflineConfig {
+        endpoint: get(KEY_ALIST_ENDPOINT),
+        token: privacy::read_secret(db, KEY_ALIST_TOKEN),
+        target_path: get(KEY_ALIST_PATH),
+        tool: get(KEY_ALIST_TOOL),
+    }
+}
+
+#[tauri::command]
+pub(crate) fn dl_alist_settings(state: State<'_, AppState>) -> Result<AlistSettingsView, String> {
+    let db = state.db.lock().map_err(|_| "数据库锁不可用".to_string())?;
+    let cfg = load_alist_config(&db);
+    let download_dir = default_bt_download_dir()
+        .map(|p| p.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    Ok(AlistSettingsView {
+        endpoint: cfg.endpoint,
+        has_token: !cfg.token.is_empty(),
+        target_path: if cfg.target_path.is_empty() {
+            "/Downloads".into()
+        } else {
+            cfg.target_path
+        },
+        tool: if cfg.tool.is_empty() {
+            "SimpleHttp".into()
+        } else {
+            cfg.tool
+        },
+        download_dir,
+    })
+}
+
+#[tauri::command]
+pub(crate) fn dl_save_alist_settings(
+    state: State<'_, AppState>,
+    endpoint: String,
+    token: String,
+    target_path: String,
+    tool: String,
+) -> Result<AlistSettingsView, String> {
+    {
+        let db = state.db.lock().map_err(|_| "数据库锁不可用".to_string())?;
+        SettingRepo::set(db.conn(), KEY_ALIST_ENDPOINT, endpoint.trim()).map_err(|e| e.to_string())?;
+        SettingRepo::set(db.conn(), KEY_ALIST_PATH, target_path.trim()).map_err(|e| e.to_string())?;
+        SettingRepo::set(db.conn(), KEY_ALIST_TOOL, tool.trim()).map_err(|e| e.to_string())?;
+        if !token.trim().is_empty() {
+            privacy::write_secret(&db, KEY_ALIST_TOKEN, token.trim())?;
+        }
+    }
+    dl_alist_settings(state)
+}

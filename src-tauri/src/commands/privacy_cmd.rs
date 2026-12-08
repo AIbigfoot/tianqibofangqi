@@ -356,14 +356,14 @@ pub(crate) fn setup_tray(app: &tauri::App) -> std::result::Result<(), Box<dyn st
     use tauri::menu::{Menu, MenuItem};
     use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 
-    let show_item = MenuItem::with_id(app, "tray_show", "恢复影院", true, None::<&str>)?;
+    let show_item = MenuItem::with_id(app, "tray_show", "恢复 Nior", true, None::<&str>)?;
     let boss_item = MenuItem::with_id(app, "tray_boss", "老板键隐身 / 恢复", true, None::<&str>)?;
-    let quit_item = MenuItem::with_id(app, "tray_quit", "退出", true, None::<&str>)?;
+    let quit_item = MenuItem::with_id(app, "tray_quit", "退出 Nior", true, None::<&str>)?;
     let menu = Menu::with_items(app, &[&show_item, &boss_item, &quit_item])?;
 
     let mut builder = TrayIconBuilder::with_id("cinema-tray")
         .menu(&menu)
-        .tooltip("AI智能家庭影院")
+        .tooltip("Nior · Private Cinema")
         .on_menu_event(|app, event| match event.id().as_ref() {
             "tray_show" => {
                 let state = app.state::<AppState>();
@@ -397,7 +397,9 @@ pub(crate) fn setup_tray(app: &tauri::App) -> std::result::Result<(), Box<dyn st
                 }
             }
         });
-    if let Some(icon) = app.default_window_icon() {
+    if let Ok(icon) = tauri::image::Image::from_bytes(include_bytes!("../../icons/icon.png")) {
+        builder = builder.icon(icon);
+    } else if let Some(icon) = app.default_window_icon() {
         builder = builder.icon(icon.clone());
     }
     builder.build(app)?;

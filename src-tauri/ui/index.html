@@ -21,6 +21,13 @@
     <link rel="stylesheet" href="styles.css" />
   </head>
   <body>
+    <!-- 0ms 首帧预渲染幕布：窗口出现第一毫秒即完全盖住未加载的骨架，彻底消除白框/空态闪现 -->
+    <div
+      id="nior-boot-curtain"
+      aria-hidden="true"
+      style="position:fixed;inset:0;z-index:11999;background:var(--bg,#f2f3f7);transition:opacity 0.16s ease;"
+    ></div>
+
     <!-- 隐藏遗留动作代理节点：确保 app.js 事件与模式切换 100% 兼容且视觉零干扰 -->
     <div id="topbar" class="sr-hidden-proxies" aria-hidden="true">
       <button id="add-btn" type="button"></button>
@@ -29,8 +36,14 @@
       <button id="manage-btn" type="button"></button>
       <button id="storage-btn" type="button"></button>
       <button id="meta-btn" type="button"></button>
+      <button id="ai-hub-btn" type="button"></button>
+      <button id="eco-btn" type="button"></button>
       <button id="doctor-btn" type="button"></button>
       <button id="privacy-btn" type="button"></button>
+      <button id="filter-toggle" type="button"></button>
+      <button id="multi-toggle" type="button"></button>
+      <button id="console-btn" type="button"></button>
+      <span id="stats">—</span>
       <input id="preview-toggle" type="checkbox" checked />
       <div id="size-group">
         <button class="seg-btn" data-size="large" type="button"></button>
@@ -58,63 +71,27 @@
       <button id="exit-multi" class="btn">退出多屏</button>
     </div>
 
-    <!-- 极简主壳层（方案 A）：左侧可折叠毛玻璃边栏 + 右侧单行悬浮搜索顶栏 + 沉浸海报画廊 -->
-    <div id="library" class="library app-shell">
-      <aside id="source-nav" class="source-nav" aria-label="按来源浏览">
-        <div class="rail-brand">
-          <div class="rail-brand-left">
-            <span class="nior-mark-badge" aria-hidden="true">
-              <svg viewBox="0 0 64 64" width="26" height="26" fill="none">
-                <rect x="2" y="2" width="60" height="60" rx="15" fill="var(--nior-badge-bg, #111318)" />
-                <path d="M16 48V18C16 16.9 16.9 16 18 16H22.2L42 40.5V28H48V46C48 47.1 47.1 48 46 48H41.8L22 23.5V48H16Z" fill="var(--nior-badge-fg, #F8FAFC)" />
-                <circle cx="45" cy="18.5" r="5" fill="#EF4444" />
-              </svg>
-            </span>
-            <span class="rail-title">Nior</span>
-          </div>
-        </div>
-
-        <div class="rail-section-head">
-          <span class="rail-section-label">片库来源</span>
+    <!-- 终极极简无限画廊：零常驻侧栏（100% 全宽海报墙 + 左上角浮动片源卡片 + 底部悬浮毛玻璃 Dock） -->
+    <div id="library" class="library app-shell infinite-gallery">
+      <!-- 浮动片源选择弹出卡片（平时隐藏，点击左上角片源药丸弹簧展开，自动过滤杂乱路径/URL） -->
+      <aside id="source-nav" class="source-nav source-popover" aria-label="按来源浏览">
+        <div class="sp-head">
+          <span class="sp-title">切换片库来源</span>
           <div id="vue-rail-add-mount"></div>
         </div>
         <div id="source-nav-list" class="source-nav-list"></div>
-
-        <div class="rail-footer">
-          <button
-            id="ai-hub-btn"
-            class="rail-nav-btn"
-            type="button"
-            title="AI 影院大脑：GPU 实时字幕、自然语言、以图搜片与手机遥控"
-          >
-            <span class="rail-icon">✨</span>
-            <span>AI 大脑</span>
-            <span class="rail-badge">v1</span>
-          </button>
-          <button
-            id="eco-btn"
-            class="rail-nav-btn"
-            type="button"
-            title="生态中心：WebDAV/NAS、NFO 互通、去重重命名与插件订阅"
-          >
-            <span class="rail-icon">🌐</span>
-            <span>生态中心</span>
-          </button>
-          <div id="vue-rail-settings-mount"></div>
-          <div id="stats" class="rail-stats">—</div>
-        </div>
       </aside>
 
       <div class="main-pane">
         <!-- 单行 54px 极简悬浮毛玻璃顶栏 -->
         <header id="searchbar" class="minimal-topbar">
-          <div id="vue-topbar-left-mount"></div>
+          <div id="vue-topbar-left-mount" style="display:flex;align-items:center;gap:6px;"></div>
 
           <div class="search-shell">
             <span class="search-ico" aria-hidden="true">
-              <svg viewBox="0 0 20 20" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.8">
-                <circle cx="9" cy="9" r="6" />
-                <path d="M13.8 13.8L17.5 17.5" stroke-linecap="round" />
+              <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round">
+                <circle cx="11" cy="11" r="7" />
+                <path d="M20 20l-3.8-3.8" />
               </svg>
             </span>
             <input
@@ -127,14 +104,8 @@
             <div id="vue-search-kbd-mount"></div>
           </div>
 
-          <button id="filter-toggle" class="icon-pill-btn" type="button" title="展开或收起维度标签筛选">
-            <span>筛选</span>
-          </button>
           <button id="tag-back" class="icon-pill-btn hidden" type="button" title="回到打开标签前的页面">
             <span>← 返回</span>
-          </button>
-          <button id="multi-toggle" class="icon-pill-btn" type="button" title="多选影片进入多屏播放或批量管理">
-            <span>多选</span>
           </button>
 
           <div class="grow"></div>
@@ -149,11 +120,8 @@
             <option value="random">随机打乱</option>
           </select>
 
+          <!-- Vue 挂载：友好线性微动效按钮组（筛选 / 多选 / 大中小滑动胶囊 / 换肤 / 主机模式） -->
           <div id="vue-topbar-right-mount" style="display:flex;align-items:center;gap:6px;"></div>
-
-          <button id="console-btn" class="icon-pill-btn" type="button" title="主机大屏模式（F10 切换）">
-            <span>📺</span>
-          </button>
         </header>
 
         <!-- 已选标签条：显示当前生效的标签，可单个移除或一键清空 -->
@@ -174,9 +142,9 @@
         </div>
 
         <main id="wall" class="wall">
-          <div id="empty" class="empty">
+          <div id="empty" class="empty hidden">
             <div class="empty-title">还没有内容</div>
-            <div class="empty-sub">点击左侧栏「+」或按 Ctrl+K 添加本机影片目录、WebDAV 云盘或在线站点源。</div>
+            <div class="empty-sub">点击左上角「+」或按 Ctrl+K 添加本机影片目录、WebDAV 云盘或在线站点源。</div>
           </div>
           <div id="grid" class="grid"></div>
         </main>
