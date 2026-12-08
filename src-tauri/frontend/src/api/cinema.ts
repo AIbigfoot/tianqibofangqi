@@ -77,8 +77,14 @@ export interface FloatEngineItem {
 }
 
 export interface FloatPanelPayload {
-  kind: 'more' | 'settings' | 'subtitle' | 'privacy' | 'failure' | 'external';
+  kind: 'more' | 'settings' | 'subtitle' | 'picture' | 'privacy' | 'failure' | 'external';
   settings?: { forward?: number; delay?: number; sound?: boolean };
+  picture?: {
+    itemId?: string | null;
+    positionMs?: number;
+    preset?: string;
+    bookmarks?: BookmarkView[];
+  };
   subtitle?: {
     stateText?: string;
     delayMs?: number;
@@ -96,7 +102,7 @@ export const ASSET_ORIGIN =
     ? 'http://cinema-asset.localhost'
     : 'cinema-asset://localhost';
 
-export function assetUrl(kind: 'thumb' | 'poster' | 'shot', id: string, bust = 1): string {
+export function assetUrl(kind: 'thumb' | 'poster' | 'shot' | 'sprite', id: string, bust = 1): string {
   return `${ASSET_ORIGIN}/${kind}/${encodeURIComponent(id)}?v=${bust}`;
 }
 
@@ -254,4 +260,78 @@ export const aiApi = {
   websearchSettings: () => tauriInvoke<WebSearchSettingsView>('websearch_settings'),
   saveWebsearchSettings: (engine: string, endpoint: string, apiKey: string) =>
     tauriInvoke<WebSearchSettingsView>('save_websearch_settings', { engine, endpoint, apiKey }),
+};
+
+
+// ---- Step 4：旗舰视听画质预设 / 书签 / 雪碧图 / 影院体检 ----
+
+export interface VideoPresetView {
+  id: string;
+  name: string;
+  description: string;
+}
+
+export interface BookmarkView {
+  id: string;
+  itemId: string;
+  positionMs: number;
+  label: string;
+  createdAt: number;
+}
+
+export interface SpriteMetaView {
+  itemId: string;
+  cols: number;
+  rows: number;
+  thumbW: number;
+  thumbH: number;
+  count: number;
+  intervalSec: number;
+  durationSec: number;
+}
+
+export interface DoctorCheckView {
+  id: string;
+  title: string;
+  status: 'ok' | 'warn' | 'error';
+  detail: string;
+  action: string | null;
+}
+
+export interface CinemaDoctorReportView {
+  checks: DoctorCheckView[];
+  dataDir: string;
+  dbSizeMb: number;
+  thumbsCount: number;
+  spritesCount: number;
+}
+
+export const proApi = {
+  videoPresets: () => tauriInvoke<VideoPresetView[]>('video_presets'),
+  applyPreset: (preset: string, slot: number | null = null) =>
+    tauriInvoke<string>('player_apply_preset', { preset, slot }),
+  setEq: (
+    brightness: number,
+    contrast: number,
+    saturation: number,
+    gamma: number,
+    slot: number | null = null,
+  ) => tauriInvoke<void>('player_set_eq', { brightness, contrast, saturation, gamma, slot }),
+  setGeometry: (rotate: number, hflip: boolean, slot: number | null = null) =>
+    tauriInvoke<void>('player_set_geometry', { rotate, hflip, slot }),
+  setAbLoop: (aMs: number | null, bMs: number | null, slot: number | null = null) =>
+    tauriInvoke<void>('player_set_ab_loop', { aMs, bMs, slot }),
+  captureScreenshot: (slot: number | null = null) =>
+    tauriInvoke<string>('player_capture_screenshot', { slot }),
+
+  listBookmarks: (itemId: string) => tauriInvoke<BookmarkView[]>('list_bookmarks', { itemId }),
+  addBookmark: (itemId: string, positionMs: number, label: string) =>
+    tauriInvoke<BookmarkView>('add_bookmark', { itemId, positionMs, label }),
+  deleteBookmark: (id: string) => tauriInvoke<number>('delete_bookmark', { id }),
+
+  getTimelineSprite: (itemId: string) =>
+    tauriInvoke<SpriteMetaView | null>('get_timeline_sprite', { itemId }),
+
+  doctorReport: () => tauriInvoke<CinemaDoctorReportView>('cinema_doctor_report'),
+  doctorClearThumbs: () => tauriInvoke<number>('cinema_doctor_clear_thumbs'),
 };

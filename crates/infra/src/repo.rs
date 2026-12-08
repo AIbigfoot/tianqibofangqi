@@ -1480,6 +1480,78 @@ pub struct PlaybackSnapshot {
     pub updated_at: Option<i64>,
 }
 
+// ---------------------------------------------------------------------------
+// item_bookmark（精彩时间点书签 · Step 4）
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ItemBookmark {
+    pub id: String,
+    pub item_id: String,
+    pub position_ms: i64,
+    pub label: String,
+    pub created_at: i64,
+}
+
+pub struct BookmarkRepo;
+
+impl BookmarkRepo {
+    pub fn add(
+        conn: &Connection,
+        item_id: &ItemId,
+        position_ms: i64,
+        label: &str,
+    ) -> Result<ItemBookmark> {
+        let now = now_ms();
+        let id = format!("bm-{}-{now}", position_ms.max(0));
+        let clean_label = if label.trim().is_empty() {
+            "精彩时刻".to_owned()
+        } else {
+            label.trim().to_owned()
+        };
+        conn.execute(
+            "INSERT INTO item_bookmark (id, item_id, position_ms, label, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![id, item_id.as_str(), position_ms.max(0), clean_label, now],
+        )?;
+        Ok(ItemBookmark {
+            id,
+            item_id: item_id.as_str().to_owned(),
+            position_ms: position_ms.max(0),
+            label: clean_label,
+            created_at: now,
+        })
+    }
+
+    pub fn list(conn: &Connection, item_id: &ItemId) -> Result<Vec<ItemBookmark>> {
+        let mut stmt = conn.prepare(
+            "SELECT id, item_id, position_ms, label, created_at
+             FROM item_bookmark
+             WHERE item_id = ?1
+             ORDER BY position_ms ASC",
+        )?;
+        let rows = stmt.query_map(params![item_id.as_str()], |row| {
+            Ok(ItemBookmark {
+                id: row.get(0)?,
+                item_id: row.get(1)?,
+                position_ms: row.get(2)?,
+                label: row.get(3)?,
+                created_at: row.get(4)?,
+            })
+        })?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    pub fn delete(conn: &Connection, id: &str) -> Result<usize> {
+        let n = conn.execute("DELETE FROM item_bookmark WHERE id = ?1", params![id])?;
+        Ok(n)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

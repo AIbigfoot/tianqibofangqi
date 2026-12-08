@@ -331,6 +331,23 @@ pub(crate) fn handle_asset_protocol(
                 Err(_) => resp(404, "text/plain", Vec::new(), "no-store"),
             }
         }
+        protocol::AssetRoute::Sprite(item_id) => {
+            let stem: String = item_id
+                .chars()
+                .map(|c| {
+                    if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                        c
+                    } else {
+                        '_'
+                    }
+                })
+                .collect();
+            let sprite_path = root.join("sprites").join(format!("{stem}.webp"));
+            match std::fs::read(&sprite_path) {
+                Ok(bytes) => resp(200, "image/webp", bytes, "public, max-age=31536000, immutable"),
+                Err(_) => resp(404, "text/plain", Vec::new(), "no-store"),
+            }
+        }
     }
 }
 

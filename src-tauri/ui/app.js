@@ -24,7 +24,7 @@ const DPR = window.devicePixelRatio || 1;
 
 const els = {};
 [
-  'add-btn', 'data-btn', 'online-btn', 'manage-btn', 'meta-btn', 'ai-hub-btn', 'privacy-btn', 'preview-toggle', 'stats',
+  'add-btn', 'data-btn', 'online-btn', 'manage-btn', 'meta-btn', 'ai-hub-btn', 'doctor-btn', 'privacy-btn', 'preview-toggle', 'stats',
   'manage-modal', 'manage-list', 'manage-close', 'manage-close-2',
   'manage-summary', 'manage-source-count', 'manage-detail',
   'manage-progress', 'manage-progress-text', 'manage-progress-pct', 'manage-progress-fill',
@@ -1575,6 +1575,11 @@ function floatPayload() {
         selected: engine.id === ctx.engineId,
       })),
     },
+    picture: {
+      itemId: playingId,
+      positionMs: lastPositionMs || 0,
+      bookmarks: currentBookmarks,
+    },
     failure: {
       reason: els['sub-failure-desc'] ? els['sub-failure-desc'].textContent : '',
     },
@@ -1665,6 +1670,15 @@ function handleFloatAction(msg) {
       break;
     case 'subtitle-pick-local':
       void pickAndLoadExternalSubtitle();
+      break;
+    case 'subtitle-export':
+      void exportCurrentSubtitle(msg.format === 'ass' ? 'ass' : 'srt');
+      break;
+    case 'picture-seek':
+      if (typeof msg.positionMs === 'number') void seekToMs(msg.positionMs);
+      break;
+    case 'picture-bookmarks-changed':
+      void refreshCurrentBookmarks();
       break;
     case 'privacy-confirm': {
       const ctx = subCtx();
@@ -1768,19 +1782,63 @@ function schedulePlayerBarHide() {
 }
 
 /** 把播放状态推给悬浮控制条（进度 / 暂停态 / 倍速 / 面板开合）。 */
+let currentBookmarks = [];
+
+async function refreshCurrentBookmarks() {
+  if (!playingId || !invoke) {
+    currentBookmarks = [];
+    return;
+  }
+  try {
+    currentBookmarks = (await invoke('list_bookmarks', { itemId: playingId })) || [];
+  } catch (err) {
+    currentBookmarks = [];
+  }
+  pushPlayerBarState();
+  pushFloatPanel();
+}
+
+async function exportCurrentSubtitle(format) {
+  const itemId = subItemId(subTarget);
+  if (!itemId) {
+    showToast('当前没有播放中的影片');
+    return;
+  }
+  const dialog = TAURI && TAURI.dialog;
+  if (!dialog || typeof dialog.save !== 'function') {
+    showToast('当前环境不支持保存文件对话框');
+    return;
+  }
+  const dest = await dialog.save({
+    title: `导出双语字幕 (.${format})`,
+    defaultPath: `subtitle.${format}`,
+    filters: [{ name: `${format.toUpperCase()} 字幕`, extensions: [format] }],
+  }).catch(() => null);
+  if (!dest) return;
+  try {
+    const count = await invoke('subtitle_export_file', { itemId, format, destPath: dest });
+    showToast(`已导出 ${count} 句双语字幕至 ${dest}`);
+  } catch (err) {
+    showToast(String(err));
+  }
+}
+
 function pushPlayerBarState() {
   if (!emit) return;
   emit('player-bar-state', {
+    itemId: playingId,
     title: els['pb-title'].textContent || '—',
     paused,
     positionMs: lastPositionMs,
     durationMs: currentDurationMs,
     rate: formatRate(playbackRate),
     rateOpen: rateOverlayOpen,
+    pictureOpen: floatPanelKind === 'picture',
     subtitleOpen: floatPanelKind === 'subtitle' || floatPanelKind === 'privacy' || floatPanelKind === 'failure' || floatPanelKind === 'external',
     moreOpen: floatPanelKind === 'more',
     volume: volumeLevel,
     muted: volumeLevel <= 0,
+    bookmarks: currentBookmarks,
   }).catch(() => {});
 }
 
@@ -1849,6 +1907,13 @@ function handlePlayerBarAction(msg) {
       break;
     case 'rate':
       toggleRateOverlay();
+      break;
+    case 'picture':
+      if (floatPanelKind === 'picture') {
+        closeFloatPanel();
+      } else {
+        void refreshCurrentBookmarks().then(() => openFloatPanel('picture'));
+      }
       break;
     case 'subtitle':
       subTarget = null;
@@ -8192,6 +8257,9 @@ async function initPrivacyAndHwdec() {
     }
     if (els['ai-hub-btn']) {
       els['ai-hub-btn'].addEventListener('click', () => window.__CINEMA_VUE__.openAiHubModal());
+    }
+    if (els['doctor-btn']) {
+      els['doctor-btn'].addEventListener('click', () => window.__CINEMA_VUE__.openDoctorModal());
     }
     return;
   }

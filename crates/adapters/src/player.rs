@@ -132,6 +132,103 @@ impl MpvPlayerCore {
         (width > 0.0 && height > 0.0).then_some(width / height)
     }
 
+    /// 热切换内置 GLSL 画质预设（原画 / Anime4K / CAS 锐化 / HDR 电影 / 暗部增强），无需重载视频。
+    pub fn apply_video_preset(&self, preset: &str, shaders_dir: &std::path::Path) -> Result<String> {
+        let norm = crate::shaders::normalize_preset(preset);
+        let paths = crate::shaders::ensure_shader_files(shaders_dir)?;
+        let shaders = crate::shaders::shader_list_for_preset(norm, &paths);
+        let _ = self.inst.set_string("glsl-shaders", &shaders);
+        match norm {
+            "anime4k" => {
+                let _ = self.inst.set_string("deband", "yes");
+                let _ = self.inst.set_string("scale", "ewa_lanczossharp");
+                self.set_video_eq(0, 4, 6, 0);
+            }
+            "sharpen" => {
+                let _ = self.inst.set_string("deband", "no");
+                let _ = self.inst.set_string("scale", "ewa_lanczossharp");
+                self.set_video_eq(0, 2, 0, 0);
+            }
+            "hdr_cinema" => {
+                let _ = self.inst.set_string("tone-mapping", "bt.2446a");
+                let _ = self.inst.set_string("hdr-compute-peak", "yes");
+                let _ = self.inst.set_string("deband", "yes");
+                self.set_video_eq(0, 6, 4, -2);
+            }
+            "night_boost" => {
+                let _ = self.inst.set_string("deband", "yes");
+                self.set_video_eq(4, 5, 2, 10);
+            }
+            _ => {
+                let _ = self.inst.set_string("deband", "no");
+                let _ = self.inst.set_string("tone-mapping", "auto");
+                self.set_video_eq(0, 0, 0, 0);
+            }
+        }
+        Ok(norm.to_owned())
+    }
+
+    /// 实时调节亮度 / 对比度 / 饱和度 / 伽马（范围 -50..=50）。
+    pub fn set_video_eq(&self, brightness: i32, contrast: i32, saturation: i32, gamma: i32) {
+        let _ = self
+            .inst
+            .set_double("brightness", brightness.clamp(-50, 50) as f64);
+        let _ = self
+            .inst
+            .set_double("contrast", contrast.clamp(-50, 50) as f64);
+        let _ = self
+            .inst
+            .set_double("saturation", saturation.clamp(-50, 50) as f64);
+        let _ = self.inst.set_double("gamma", gamma.clamp(-50, 50) as f64);
+    }
+
+    /// 实时设置画面旋转（0 / 90 / 180 / 270）与水平镜像翻转。
+    pub fn set_video_geometry(&self, rotate: i32, hflip: bool) {
+        let deg = match rotate.rem_euclid(360) {
+            90 => "90",
+            180 => "180",
+            270 => "270",
+            _ => "0",
+        };
+        let _ = self.inst.set_string("video-rotate", deg);
+        let _ = self.inst.set_string("vf", if hflip { "hflip" } else { "" });
+    }
+
+    /// 设置或清除 A-B 片段循环（毫秒）。
+    pub fn set_ab_loop(&self, a_ms: Option<i64>, b_ms: Option<i64>) {
+        match a_ms {
+            Some(ms) => {
+                let _ = self
+                    .inst
+                    .set_string("ab-loop-a", &format!("{:.3}", ms.max(0) as f64 / 1000.0));
+            }
+            None => {
+                let _ = self.inst.set_string("ab-loop-a", "no");
+            }
+        }
+        match b_ms {
+            Some(ms) => {
+                let _ = self
+                    .inst
+                    .set_string("ab-loop-b", &format!("{:.3}", ms.max(0) as f64 / 1000.0));
+            }
+            None => {
+                let _ = self.inst.set_string("ab-loop-b", "no");
+            }
+        }
+    }
+
+    /// 将当前播放画面高清无损截图保存至目标路径。
+    pub fn screenshot_to_file(&self, dest: &std::path::Path) -> Result<()> {
+        if let Some(parent) = dest.parent() {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| PortError::Backend(format!("创建截图目录失败：{e}")))?;
+        }
+        let path_str = dest.to_string_lossy();
+        self.inst
+            .command(&["screenshot-to-file", &path_str, "video"])
+    }
+
     /// 取当前抽取实例（若已创建），用于镜像播放状态。
     fn tap_instance(&self) -> Option<Arc<MpvInstance>> {
         self.tap

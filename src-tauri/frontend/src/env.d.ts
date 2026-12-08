@@ -41,6 +41,7 @@ interface CinemaVueBridge {
   retryMissingCovers: () => void;
   openPrivacyModal: () => void;
   openAiHubModal: () => void;
+  openDoctorModal: () => void;
   syncPrivacyLock: () => Promise<void>;
 }
 

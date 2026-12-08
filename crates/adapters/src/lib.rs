@@ -13,6 +13,7 @@ pub mod metadata;
 pub mod mpv;
 pub mod online_site;
 pub mod player;
+pub mod shaders;
 pub mod subtitle;
 pub mod subtitle_proto;
 pub mod tag_dimension;

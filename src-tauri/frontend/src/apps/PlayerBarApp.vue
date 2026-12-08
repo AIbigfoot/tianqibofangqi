@@ -1,8 +1,16 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, reactive, ref } from 'vue';
-import { tauriEmit, tauriListen } from '@/api/cinema';
+import {
+  assetUrl,
+  proApi,
+  tauriEmit,
+  tauriListen,
+  type BookmarkView,
+  type SpriteMetaView,
+} from '@/api/cinema';
 
 interface BarState {
+  itemId: string | null;
   title: string;
   paused: boolean;
   positionMs: number;
@@ -10,12 +18,15 @@ interface BarState {
   rate: string;
   rateOpen: boolean;
   subtitleOpen: boolean;
+  pictureOpen: boolean;
   moreOpen: boolean;
   volume: number;
   muted: boolean;
+  bookmarks: BookmarkView[];
 }
 
 const state = reactive<BarState>({
+  itemId: null,
   title: '—',
   paused: false,
   positionMs: 0,
@@ -23,10 +34,15 @@ const state = reactive<BarState>({
   rate: '1×',
   rateOpen: false,
   subtitleOpen: false,
+  pictureOpen: false,
   moreOpen: false,
   volume: 100,
   muted: false,
+  bookmarks: [],
 });
+
+const spriteMeta = ref<SpriteMetaView | null>(null);
+const lastSpriteItem = ref<string | null>(null);
 
 const visible = ref(true);
 const dragging = ref(false);
@@ -59,6 +75,36 @@ const timeText = computed(
     `${formatTime(displayPosMs.value)} / ${state.durationMs ? formatTime(state.durationMs) : '--:--'}`,
 );
 const isMuted = computed(() => state.muted || Number(state.volume) <= 0);
+
+const hoverSpriteStyle = computed(() => {
+  const m = spriteMeta.value;
+  if (!m || !state.durationMs || m.itemId !== state.itemId) return null;
+  const hoverSec = ((hoverRatio.value / 100) * state.durationMs) / 1000;
+  const idx = Math.min(m.count - 1, Math.max(0, Math.floor(hoverSec / Math.max(0.1, m.intervalSec))));
+  const col = idx % m.cols;
+  const row = Math.floor(idx / m.cols);
+  return {
+    width: `${m.thumbW}px`,
+    height: `${m.thumbH}px`,
+    backgroundImage: `url("${assetUrl('sprite', m.itemId)}")`,
+    backgroundPosition: `-${col * m.thumbW}px -${row * m.thumbH}px`,
+    backgroundSize: `${m.cols * m.thumbW}px ${m.rows * m.thumbH}px`,
+  };
+});
+
+async function ensureSpriteFor(itemId: string | null) {
+  if (!itemId || itemId === lastSpriteItem.value) return;
+  lastSpriteItem.value = itemId;
+  spriteMeta.value = null;
+  try {
+    const meta = await proApi.getTimelineSprite(itemId);
+    if (meta && meta.itemId === state.itemId) {
+      spriteMeta.value = meta;
+    }
+  } catch {
+    /* ignore */
+  }
+}
 
 function send(action: string, value?: unknown) {
   void tauriEmit('player-bar-action', { action, value }).catch(() => {});
@@ -135,6 +181,16 @@ onMounted(async () => {
       } else {
         Object.assign(state, next);
       }
+      if (next.itemId !== undefined) {
+        void ensureSpriteFor(next.itemId || null);
+      }
+    }),
+  );
+  unlisteners.push(
+    await tauriListen<SpriteMetaView>('cinema://sprite-ready', (meta) => {
+      if (meta && meta.itemId === state.itemId) {
+        spriteMeta.value = meta;
+      }
     }),
   );
   unlisteners.push(
@@ -168,8 +224,23 @@ onBeforeUnmount(() => {
       <div class="timeline-track">
         <div class="timeline-hover" :style="{ width: `${hoverRatio}%` }" />
         <div class="timeline-fill" :style="{ width: `${progressPct}%` }" />
+        <button
+          v-for="bm in state.bookmarks"
+          :key="bm.id"
+          type="button"
+          class="timeline-bm"
+          :title="`${bm.label} (${formatTime(bm.positionMs)})`"
+          :style="{
+            left: `${state.durationMs ? Math.min(100, Math.max(0, (bm.positionMs / state.durationMs) * 100)) : 0}%`,
+          }"
+          @pointerdown.stop
+          @click.stop="send('seek', bm.positionMs)"
+        />
       </div>
-      <div class="timeline-tip" :style="{ left: `${hoverRatio}%` }">{{ hoverTimeText }}</div>
+      <div class="timeline-tip" :style="{ left: `${hoverRatio}%` }">
+        <div v-if="hoverSpriteStyle" class="timeline-sprite" :style="hoverSpriteStyle" />
+        <span>{{ hoverTimeText }}</span>
+      </div>
     </div>
 
     <div class="row">
@@ -224,6 +295,9 @@ onBeforeUnmount(() => {
       <div class="title">{{ state.title || '—' }}</div>
       <div class="spacer" />
 
+      <button class="btn" :class="{ on: state.pictureOpen }" type="button" title="画质超分 / 调色 / 书签 / A-B循环" @click="send('picture')">
+        画质
+      </button>
       <button class="btn" :class="{ on: state.subtitleOpen }" type="button" title="字幕" @click="send('subtitle')">
         字幕
       </button>
@@ -314,19 +388,45 @@ body {
   position: absolute;
   bottom: 16px;
   transform: translateX(-50%);
-  padding: 2px 6px;
-  border-radius: 3px;
-  background: rgba(0, 0, 0, 0.84);
+  padding: 4px 6px;
+  border-radius: 6px;
+  background: rgba(8, 10, 16, 0.9);
+  border: 1px solid rgba(255, 255, 255, 0.14);
   color: #fff;
-  font-size: 12px;
+  font-size: 11px;
   font-family: ui-monospace, Consolas, monospace;
   pointer-events: none;
   display: none;
+  flex-direction: column;
+  align-items: center;
+  gap: 3px;
   white-space: nowrap;
 }
 .timeline:hover .timeline-tip,
 .timeline.dragging .timeline-tip {
-  display: block;
+  display: flex;
+}
+.timeline-sprite {
+  border-radius: 4px;
+  background-repeat: no-repeat;
+  box-shadow: 0 4px 12px rgba(0, 0, 0, 0.5);
+}
+.timeline-bm {
+  position: absolute;
+  top: -3px;
+  width: 7px;
+  height: 11px;
+  padding: 0;
+  border: none;
+  border-radius: 2px;
+  background: #fbbf24;
+  transform: translateX(-50%);
+  cursor: pointer;
+  z-index: 3;
+}
+.timeline-bm:hover {
+  transform: translateX(-50%) scale(1.3);
+  background: #fde047;
 }
 .row {
   display: flex;
