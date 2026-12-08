@@ -382,6 +382,7 @@ body { display: flex; flex-direction: column; }
 .flag.online { background: rgba(90, 160, 230, 0.18); color: #9ec9ff; border: 1px solid rgba(90, 160, 230, 0.45); }
 .flag.downloaded { background: rgba(76, 183, 130, 0.18); color: var(--green); border: 1px solid rgba(76, 183, 130, 0.4); }
 .flag.downloading { background: rgba(212, 168, 74, 0.18); color: var(--gold); border: 1px solid rgba(212, 168, 74, 0.45); }
+.flag.count { top: auto; bottom: 10px; background: rgba(6, 8, 12, 0.72); color: var(--txt); }
 
 .card .progress {
   position: absolute; left: 0; right: 0; bottom: 0;
@@ -634,6 +635,7 @@ body { display: flex; flex-direction: column; }
   resize: vertical;
 }
 .online-url:focus { outline: none; border-color: var(--blue); }
+.online-site-url { height: 36px; min-height: 0; resize: none; }
 .modal-card .online-result { margin: 0 0 12px; font-size: 12px; color: var(--txt-dim); word-break: break-all; }
 
 /* 联网导入的页码范围：留空即只导入地址这一页 */
@@ -1420,6 +1422,18 @@ body { display: flex; flex-direction: column; }
 .detail-comments { display: flex; flex-direction: column; gap: 8px; }
 
 /* 详情页「系列」：同系列作品横排，点击切换到对应条目 */
+.episode-list { display: flex; flex-direction: column; gap: 8px; max-height: 320px; overflow: auto; }
+.episode-season { font-size: 12px; color: var(--txt-faint); margin-top: 4px; }
+.episode-row { display: flex; align-items: center; gap: 8px; }
+.episode-play {
+  flex: 1; min-width: 0;
+  text-align: left;
+  height: auto; min-height: 32px;
+  padding: 6px 10px;
+  white-space: normal;
+}
+.episode-play small { display: block; color: var(--txt-faint); font-size: 11px; }
+.episode-locked { flex: 1; color: var(--txt-faint); font-size: 13px; }
 .detail-series-name { color: var(--txt-faint); }
 .detail-series-list { display: flex; gap: 10px; overflow-x: auto; padding-bottom: 4px; }
 .series-peer {

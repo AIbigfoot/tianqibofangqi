@@ -43,12 +43,12 @@ const els = {};
   'download-panel', 'dlp-list', 'dlp-close', 'dlp-min', 'dlp-title', 'dlp-pause',
   'detail-shots', 'detail-comments', 'trailer-stage', 'trailer-frame', 'lightbox', 'lightbox-img',
   'detail-series-section', 'detail-series-name', 'detail-series-list',
+  'detail-episodes', 'detail-episode-list',
   'lightbox-prev', 'lightbox-next', 'lightbox-count',
   'trailer-controls', 'trailer-seek', 'trailer-time', 'trailer-close', 'player-backdrop',
   'data-modal', 'data-path', 'data-export', 'data-import', 'data-cancel',
   'scan-overlay', 'scan-title', 'scan-bar-fill', 'scan-detail', 'scan-current', 'scan-cancel',
   'online-modal', 'online-url', 'online-import', 'online-cancel', 'online-result',
-  'online-start-page', 'online-end-page',
   'searchbar', 'search-input', 'filter-toggle', 'tag-back', 'multi-toggle', 'sort-select', 'size-group', 'filter-bar', 'dims',
   'library', 'source-nav', 'source-nav-list', 'wall', 'empty', 'grid', 'sources',
   'select-bar', 'select-count', 'select-all', 'select-enter', 'select-remove', 'select-cancel',
@@ -725,6 +725,9 @@ function buildCard(item) {
     card.appendChild(dur);
   }
 
+  if (item.episodeNote) {
+    card.appendChild(flag('count', item.episodeNote));
+  }
   if (item.missing) {
     card.appendChild(flag('missing', '文件缺失'));
   } else if (item.downloadState === 'downloading') {
@@ -2447,6 +2450,8 @@ const downloads = new Map();
 let detailOnline = false;
 /** 当前详情条目的视频是否已经下载完成（完成后不再显示下载入口）。 */
 let detailDownloaded = false;
+/** 当前详情是一部剧时的选集。空数组表示已经确认不是剧。 */
+let detailEpisodes = null;
 /** 下载队列是否处于「暂停全部」状态（温和暂停：正在下的那部会下完）。 */
 let downloadsPaused = false;
 
@@ -2760,6 +2765,11 @@ async function openDetail(item) {
   els['detail-poster'].style.removeProperty('--detail-cover-ratio');
   els['detail-poster'].replaceChildren();
   els['detail-tags'].replaceChildren();
+  detailEpisodes = null;
+  els['detail-episodes'].classList.add('hidden');
+  els['detail-episode-list'].replaceChildren();
+  els['detail-play'].disabled = false;
+  els['detail-play'].textContent = '播放正片';
   els['detail-series-section'].classList.add('hidden');
   els['detail-series-name'].textContent = '';
   els['detail-series-list'].replaceChildren();
@@ -2914,7 +2924,8 @@ async function loadDetail(itemId, seq) {
     return;
   }
 
-  // 在线源条目：详情里提供「下载保存」；已经保存的不再显示按钮
+  // 在线源条目：详情里提供「下载保存」；已经保存的不再显示按钮。
+  // 一部剧的下载在选集里按集进行，不把整部剧页当成一个视频。
   detailOnline = !!data.online;
   detailDownloaded = !!data.downloaded;
 
@@ -3028,6 +3039,13 @@ async function loadDetail(itemId, seq) {
   els['detail-trailer'].disabled = !data.hasTrailer;
   els['detail-trailer'].title = data.hasTrailer ? '' : '还没有预告片，点「从数据源更新」抓取';
   syncDetailDownload();
+  if (data.online) {
+    els['detail-play'].disabled = true;
+    els['detail-play'].textContent = '正在读取选集…';
+    loadEpisodes(itemId, seq);
+  } else {
+    detailEpisodes = [];
+  }
 }
 
 /** 当前详情条目重新从数据源抓取（手动触发，force = true）。 */
@@ -3244,9 +3262,95 @@ function playFromDetail() {
   if (!detailItem) {
     return;
   }
+  if (detailEpisodes && detailEpisodes.length) {
+    showToast('这是一部剧，请先选择一集');
+    return;
+  }
   const item = detailItem;
   hideDetail();
   openItem(item);
+}
+
+function renderEpisodes(episodes) {
+  const host = els['detail-episodes'];
+  const list = els['detail-episode-list'];
+  list.replaceChildren();
+  if (!episodes.length) {
+    host.classList.add('hidden');
+    els['detail-play'].disabled = false;
+    els['detail-play'].textContent = '播放正片';
+    return;
+  }
+  host.classList.remove('hidden');
+  els['detail-play'].disabled = false;
+  els['detail-play'].textContent = '请选择一集';
+  els['detail-download'].classList.add('hidden');
+  let season = null;
+  for (const episode of episodes) {
+    if (episode.season !== season) {
+      season = episode.season;
+      const seasons = new Set(episodes.map((item) => item.season));
+      if (seasons.size > 1) {
+        list.appendChild(el('div', 'episode-season', `第 ${episode.season} 季`));
+      }
+    }
+    const row = el('div', 'episode-row');
+    if (episode.unavailable || !episode.itemId) {
+      row.appendChild(el('span', 'episode-locked', `${episode.title} · 未解锁`));
+      list.appendChild(row);
+      continue;
+    }
+    const play = el('button', 'btn episode-play');
+    play.type = 'button';
+    const name = el('span', '', episode.title);
+    play.appendChild(name);
+    if (episode.positionMs > 0) {
+      play.appendChild(el('small', '', episode.watched ? '已看完' : '有观看进度'));
+    }
+    const child = { id: episode.itemId, title: episode.title };
+    play.addEventListener('click', () => {
+      const current = detailItem;
+      hideDetail();
+      openItem(child.title ? { ...child, title: current ? `${current.title} ${child.title}` : child.title } : child);
+    });
+    row.appendChild(play);
+    const save = el('button', 'btn', '下载保存');
+    save.type = 'button';
+    save.addEventListener('click', () => downloadEpisode(episode.itemId));
+    row.appendChild(save);
+    list.appendChild(row);
+  }
+}
+
+async function downloadEpisode(itemId) {
+  if (!itemId) return;
+  downloadPanelClosed = false;
+  els['download-panel'].classList.remove('hidden');
+  try {
+    const view = await invoke('start_online_download', { itemId });
+    downloadsPaused = false;
+    applyDownloadView(view);
+    showToast(view && view.state === 'done' ? '该集已下载保存' : '已加入下载保存');
+  } catch (err) {
+    showToast(String(err));
+  }
+}
+
+async function loadEpisodes(itemId, seq) {
+  detailEpisodes = null;
+  els['detail-episodes'].classList.add('hidden');
+  let episodes = [];
+  try {
+    episodes = await invoke('series_outline', { itemId });
+  } catch (err) {
+    if (seq === detailSeq) {
+      showToast(String(err));
+    }
+    episodes = [];
+  }
+  if (seq !== detailSeq) return;
+  detailEpisodes = Array.isArray(episodes) ? episodes : [];
+  renderEpisodes(detailEpisodes);
 }
 
 // ---------------------------------------------------------------------------
@@ -3764,11 +3868,7 @@ async function refreshOnlineSource(source) {
   const before = source.itemCount || 0;
   showToast('正在刷新源：只更新标题、封面与详情，不会下载视频', 6000);
   try {
-    const report = await invoke('online_import', {
-      url: source.location,
-      startPage: null,
-      endPage: null,
-    });
+    const report = await invoke('online_import', { url: source.location });
     coverCache.clear();
     await refresh();
     await reloadFilters();
@@ -4241,7 +4341,7 @@ async function refreshIdleOnlineSource() {
   sourceRefreshBusy = true;
   const before = source.itemCount || 0;
   try {
-    await invoke('online_import', { url: source.location, startPage: null, endPage: null });
+    await invoke('online_import', { url: source.location });
     coverCache.clear();
     await refresh();
     const current = knownSources.find((item) => item.id === source.id);
@@ -4268,25 +4368,14 @@ function hideOnlineModal() {
   els['online-modal'].classList.add('hidden');
 }
 
-function readPageInput(id) {
-  const raw = els[id].value.trim();
-  if (!raw) return null;
-  return /^\d+$/.test(raw) ? Number(raw) : NaN;
-}
-
 async function onlineImport() {
-  const urls = els['online-url'].value
-    .split('\n')
-    .map((line) => line.trim())
-    .filter(Boolean);
-  if (!urls.length) {
-    showToast('请粘贴列表页地址（每行一个）');
+  const url = els['online-url'].value.trim();
+  if (!url) {
+    showToast('请粘贴网站地址');
     return;
   }
-  const startPage = readPageInput('online-start-page');
-  const endPage = readPageInput('online-end-page');
-  if (Number.isNaN(startPage) || Number.isNaN(endPage)) {
-    showToast('页码范围必须是正整数，或留空');
+  if (/\s/.test(url) || (url.match(/https?:\/\//g) || []).length > 1) {
+    showToast('一次只添加一个网站');
     return;
   }
   if (sourceRefreshBusy) {
@@ -4295,42 +4384,18 @@ async function onlineImport() {
   }
   sourceRefreshBusy = true;
   els['online-import'].disabled = true;
-  els['online-result'].textContent = '正在读取列表页，不会下载视频…';
-  let discovered = 0;
-  let stored = 0;
-  let pages = 0;
-  let failed = 0;
-  const failedPages = [];
+  els['online-result'].textContent = '正在解析网站并翻页，不会下载视频…';
   try {
-    for (const url of urls) {
-      try {
-        const report = await invoke('online_import', { url, startPage, endPage });
-        discovered += report.discovered;
-        stored += report.stored;
-        pages += report.pages;
-        failedPages.push(...report.failedPages);
-        const failedNote = report.failedPages.length
-          ? `，第 ${report.failedPages.join('、')} 页失败`
-          : '';
-        els['online-result'].textContent =
-          `${report.sourceName}：${report.pages} 页，发现 ${report.discovered} 条，入库 ${report.stored} 条${failedNote}`;
-      } catch (err) {
-        failed += 1;
-        els['online-result'].textContent = `${url} 添加失败：${err}`;
-      }
-    }
-    // 条目、海报封面与源清单都发生了变化，整体刷新一次（refresh 内含统计与源清单）
+    const report = await invoke('online_import', { url });
+    els['online-result'].textContent =
+      `${report.sourceName}：自动读取 ${report.pages} 页，发现 ${report.discovered} 条，入库 ${report.stored} 条`;
     coverCache.clear();
     await refresh();
     await reloadFilters();
-    if (!failed) {
-      const pageNote = pages > 1 ? `（共 ${pages} 页）` : '';
-      const failNote = failedPages.length
-        ? `；第 ${failedPages.join('、')} 页未导入成功`
-        : '';
-      hideOnlineModal();
-      showToast(`已添加源${pageNote}：发现 ${discovered} 条，入库 ${stored} 条${failNote}。未下载视频；字段、评论与截图正在后台补齐`);
-    }
+    hideOnlineModal();
+    showToast(`已添加源「${report.sourceName}」：自动读取 ${report.pages} 页，发现 ${report.discovered} 条，入库 ${report.stored} 条。未下载视频；字段、评论与截图正在后台补齐`);
+  } catch (err) {
+    els['online-result'].textContent = `添加失败：${err}`;
   } finally {
     sourceRefreshBusy = false;
     els['online-import'].disabled = false;
@@ -7636,6 +7701,9 @@ async function init() {
   // 联网导入（M7）：粘贴列表页 URL，逐条交给 yt-dlp
   els['online-btn'].addEventListener('click', openOnlineModal);
   els['online-import'].addEventListener('click', onlineImport);
+  els['online-url'].addEventListener('keydown', (event) => {
+    if (event.key === 'Enter') onlineImport();
+  });
   els['online-cancel'].addEventListener('click', hideOnlineModal);
   // 悬停预览开关：经典顶栏与主机模式设置浮层共用同一条命令与提示
   els['preview-toggle'].addEventListener('change', () => {

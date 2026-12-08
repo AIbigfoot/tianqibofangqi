@@ -1,10 +1,10 @@
 //! P-01 实现：在线站点源（联网导入）。
 //!
 //! **本文件是什么**：`OnlineSiteProvider` 是 [`SourceKind::OnlineSite`] 的 L3 实现。
-//! 用户粘贴一个站点的**列表页 / 搜索页 URL**，本提供者联网枚举出该页上的条目
-//! （标题、详情页地址），把封面按需缓存到本地海报目录；播放时把影片**边下边播**到
-//! 本地缓存文件（见下）。它是「发现」与「解析」分离端口契约的又一个实现——只加实现，
-//! 不改 L2 端口与 L1 流程。
+//! 用户粘贴一个**网站地址**（首页或站内任意一页）。本提供者自己找到影片列表、
+//! 顺着分页把标题和详情页地址收齐，封面按需缓存到本地海报目录。播放时如果没有
+//! 可直接交给播放内核的地址，才把影片写入临时缓冲（不是「下载保存」）。
+//! 它是「发现」与「解析」分离端口契约的又一个实现——只加实现，不改 L2 端口与 L1 流程。
 //!
 //! **与既有 `DirectUrlProvider` 的关系**：两者都是「在线」源、都产出可直接交给播放
 //! 内核的引用，但职责不同。`DirectUrlProvider` 只处理**单个视频直链**（源本身即为
@@ -42,7 +42,7 @@
 //! `--impersonate chrome`（其自带的 curl_cffi 指纹伪装）才能取到页面。
 //! 该参数对本文件的每次真实调用都必须携带，否则站点侧 403。
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::collections::VecDeque;
 use std::fs::File;
 use std::io::{BufRead, Read};
@@ -183,6 +183,60 @@ pub trait ProcessRunner: Send + Sync {
     /// 立刻拿到句柄交给 [`DownloadRegistry`]，命令才不会阻塞界面。日志落文件而不是
     /// 管道，是因为没有线程去持续读它——写满管道缓冲会把下载卡死。
     fn spawn(&self, program: &Path, args: &[String], log: &Path) -> Result<Box<dyn DownloadHandle>>;
+}
+
+/// 一次同站 JSON POST 的结果。cookie 只记录站点自己 `Set-Cookie` 的内容。
+pub(crate) struct JsonReply {
+    status: u16,
+    body: String,
+    set_cookies: Vec<String>,
+}
+
+/// 站点公开的空 JSON POST。用来领取账户和播放凭证，不伪造 cookie。
+pub(crate) trait SiteJsonPost: Send + Sync {
+    fn post_empty_json(&self, url: &str, cookie: &str, referer: &str) -> Result<JsonReply>;
+}
+
+struct UreqJsonPost;
+
+impl SiteJsonPost for UreqJsonPost {
+    fn post_empty_json(&self, url: &str, cookie: &str, referer: &str) -> Result<JsonReply> {
+        let origin = url_origin(referer);
+        let agent = ureq::AgentBuilder::new()
+            .timeout(Duration::from_secs(20))
+            .redirects(0)
+            .build();
+        let mut req = agent
+            .post(url)
+            .set("Content-Type", "application/json")
+            .set("Accept", "application/json")
+            .set("Referer", referer);
+        if !origin.is_empty() {
+            req = req.set("Origin", &origin);
+        }
+        if !cookie.is_empty() {
+            req = req.set("Cookie", cookie);
+        }
+        let response = match req.send_string("{}") {
+            Ok(response) => response,
+            Err(ureq::Error::Status(_, response)) => response,
+            Err(err) => {
+                return Err(PortError::Backend(format!("播放接口不可用：{err}")));
+            }
+        };
+        let status = response.status();
+        let set_cookies = response
+            .all("set-cookie")
+            .into_iter()
+            .map(str::to_owned)
+            .collect();
+        let body = response.into_string().unwrap_or_default();
+        Ok(JsonReply {
+            status,
+            body,
+            set_cookies,
+        })
+    }
 }
 
 /// 真实实现：拉起子进程并带超时收集 stdout/stderr。
@@ -436,6 +490,11 @@ pub struct OnlineSiteProvider {
     downloads: Arc<DownloadRegistry>,
     /// 进程运行器（真实实现或单测替身）。
     runner: Arc<dyn ProcessRunner>,
+    /// 站点公开的 JSON POST（账户引导、播放凭证）。单测注入替身，不连真实站点。
+    json_post: Arc<dyn SiteJsonPost>,
+    /// 本次提供者生命周期内已经抓到的页面。添加源会先走一遍列表再交给 `discover`，
+    /// 同一页不重复联网。
+    pages: Mutex<HashMap<String, String>>,
 }
 
 /// 详情页抓取结果（只含站点字段，文件落盘由组合根负责）。
@@ -493,7 +552,278 @@ impl OnlineSiteProvider {
             streams,
             downloads,
             runner,
+            json_post: Arc::new(UreqJsonPost),
+            pages: Mutex::new(HashMap::new()),
         }
+    }
+
+    /// 单测替换 JSON POST。
+    pub(crate) fn with_json_post(mut self, json_post: Arc<dyn SiteJsonPost>) -> Self {
+        self.json_post = json_post;
+        self
+    }
+
+    fn cached_page(&self, url: &str) -> Option<String> {
+        self.pages
+            .lock()
+            .ok()
+            .and_then(|pages| pages.get(&normalize_url(url)).cloned())
+    }
+
+    fn remember_page(&self, url: &str, html: &str) {
+        if let Ok(mut pages) = self.pages.lock() {
+            pages.insert(normalize_url(url), html.to_owned());
+        }
+    }
+
+    fn forget_page(&self, url: &str) {
+        if let Ok(mut pages) = self.pages.lock() {
+            pages.remove(&normalize_url(url));
+        }
+    }
+
+    /// 每个网站一份 Netscape cookie 文件，放在封面目录里，添加源、翻页、详情和播放共用。
+    ///
+    /// 文件只由 yt-dlp 在访问站点后回写。这里不预填任何 cookie。
+    fn cookie_jar(&self, url: &str) -> Option<PathBuf> {
+        let host = url_host(url);
+        if host.is_empty() || host.contains(['/', '\\', ':']) {
+            return None;
+        }
+        let dir = self.covers.join("site-cookies");
+        std::fs::create_dir_all(&dir).ok()?;
+        let path = dir.join(format!("{host}.txt"));
+        if !path.is_file() {
+            std::fs::write(&path, "# Netscape HTTP Cookie File\n").ok()?;
+        }
+        Some(path)
+    }
+
+    /// 把已保存的、该主机自己发过的 cookie 拼成请求头。文件里没有就不加。
+    fn cookie_header(&self, url: &str) -> Option<String> {
+        let path = self.cookie_jar(url)?;
+        let host = url_host(url);
+        let text = std::fs::read_to_string(path).ok()?;
+        let mut pairs = Vec::new();
+        for line in text.lines() {
+            let line = line.trim();
+            if line.is_empty() || (line.starts_with('#') && !line.starts_with("#HttpOnly_")) {
+                continue;
+            }
+            let cols: Vec<&str> = line.split('\t').collect();
+            if cols.len() < 7 {
+                continue;
+            }
+            let domain = cols[0]
+                .trim_start_matches("#HttpOnly_")
+                .trim_start_matches('.');
+            if host != domain && !host.ends_with(&format!(".{domain}")) {
+                continue;
+            }
+            let name = cols[5].trim();
+            let value = cols[6].trim();
+            if name.is_empty() || value.is_empty() {
+                continue;
+            }
+            pairs.push(format!("{name}={value}"));
+        }
+        if pairs.is_empty() {
+            None
+        } else {
+            Some(pairs.join("; "))
+        }
+    }
+
+    fn args_with_cookies(&self, url: &str, mut args: Vec<String>) -> Vec<String> {
+        if let Some(jar) = self.cookie_jar(url) {
+            let at = args.len().saturating_sub(1);
+            args.insert(at, "--cookies".to_owned());
+            args.insert(at + 1, jar.to_string_lossy().into_owned());
+        }
+        args
+    }
+
+    fn media_headers_for(&self, detail: &str) -> Vec<(String, String)> {
+        let mut headers = media_headers(detail);
+        if let Some(cookie) = self.cookie_header(detail) {
+            headers.push(("Cookie".to_owned(), cookie));
+        }
+        headers
+    }
+
+    fn remember_set_cookies(&self, page_url: &str, headers: &[String]) {
+        let Some(path) = self.cookie_jar(page_url) else {
+            return;
+        };
+        let host = url_host(page_url);
+        let mut lines: Vec<String> = std::fs::read_to_string(&path)
+            .unwrap_or_default()
+            .lines()
+            .map(str::to_owned)
+            .filter(|line| !line.trim().is_empty())
+            .collect();
+        if lines.is_empty() || !lines[0].starts_with("# Netscape") {
+            lines.insert(0, "# Netscape HTTP Cookie File".to_owned());
+        }
+        for header in headers {
+            let Some(row) = netscape_from_set_cookie(header, &host) else {
+                continue;
+            };
+            let name = row.split('\t').nth(5).unwrap_or("");
+            lines.retain(|line| {
+                let cookie_row = line.starts_with("#HttpOnly_") || !line.starts_with('#');
+                !cookie_row || line.split('\t').nth(5).unwrap_or("") != name
+            });
+            lines.push(row);
+        }
+        let _ = std::fs::write(path, lines.join("\n") + "\n");
+    }
+
+    /// 向站点公开的播放接口要一个可播地址，并把站点发回的 cookie 写入本站 cookie 文件。
+    ///
+    /// 返回 `Ok(None)` 表示这个站没有该接口（404），调用方可以继续用页面里的直链。
+    /// 401 会先做一次账户引导再重试。402 或明确的锁定文案直接失败，不退回裸地址。
+    fn official_playback_url(&self, page_url: &str, video_id: &str) -> Result<Option<String>> {
+        let origin = url_origin(page_url);
+        if origin.is_empty() || video_id.is_empty() {
+            return Ok(None);
+        }
+        if !self.cookie_header(page_url).unwrap_or_default().contains("account") {
+            let bootstrap = format!("{origin}/api/account/bootstrap");
+            if let Ok(reply) = self.json_post.post_empty_json(
+                &bootstrap,
+                &self.cookie_header(page_url).unwrap_or_default(),
+                page_url,
+            ) {
+                if reply.status < 400 {
+                    self.remember_set_cookies(page_url, &reply.set_cookies);
+                }
+            }
+        }
+        let playback = format!("{origin}/api/playback/{video_id}?mode=native&startup=1");
+        let mut reply = self.json_post.post_empty_json(
+            &playback,
+            &self.cookie_header(page_url).unwrap_or_default(),
+            page_url,
+        )?;
+        if reply.status == 404 {
+            return Ok(None);
+        }
+        if reply.status == 401 {
+            let bootstrap = format!("{origin}/api/account/bootstrap");
+            if let Ok(boot) = self.json_post.post_empty_json(
+                &bootstrap,
+                &self.cookie_header(page_url).unwrap_or_default(),
+                page_url,
+            ) {
+                if boot.status < 400 {
+                    self.remember_set_cookies(page_url, &boot.set_cookies);
+                }
+            }
+            reply = self.json_post.post_empty_json(
+                &playback,
+                &self.cookie_header(page_url).unwrap_or_default(),
+                page_url,
+            )?;
+        }
+        self.remember_set_cookies(page_url, &reply.set_cookies);
+        if reply.status == 402 || playback_locked(&reply.body) {
+            return Err(PortError::Backend("这一集未解锁".into()));
+        }
+        if reply.status >= 400 {
+            return Err(PortError::Backend(playback_error_text(reply.status, &reply.body)));
+        }
+        match playback_media_url(&reply.body, &origin) {
+            Some(url) => Ok(Some(url)),
+            None => Err(PortError::Backend("播放接口没有返回可播放地址".into())),
+        }
+    }
+
+    /// 从用户粘贴的任意站内地址出发，找出要导入的列表页。
+    ///
+    /// 粘贴的页面上已经有影片卡片时，就从这一页开始顺着「下一页」走。
+    /// 页面上没有卡片（典型是网站首页）时，先在同站链接里找更像目录的地址，
+    /// 再从那一页开始翻页。不会下载影片。页数有上限，翻到没有新标题就停。
+    pub fn listing_pages(&self, pasted: &str) -> Result<Vec<String>> {
+        let pasted = pasted.trim();
+        if pasted.is_empty() {
+            return Err(PortError::NotFound("网站地址为空".into()));
+        }
+        // yt-dlp 能把整份播放清单一次枚举出来时，不必再按 HTML 翻页。
+        if let Ok(cards) = self.flat_playlist_cards(pasted) {
+            if cards.len() >= 2 {
+                return Ok(vec![pasted.to_owned()]);
+            }
+        }
+
+        let html = self.fetch_page_html(pasted)?;
+        let (mut current, mut html) = if !parse_cards(&html, pasted).is_empty() {
+            (pasted.to_owned(), html)
+        } else {
+            let mut found: Option<(String, String, usize)> = None;
+            for candidate in catalog_candidates(&html, pasted).into_iter().take(5) {
+                let page = match self.fetch_page_html(&candidate) {
+                    Ok(page) => page,
+                    Err(_) => continue,
+                };
+                let count = parse_cards(&page, &candidate).len();
+                if count > found.as_ref().map(|(_, _, n)| *n).unwrap_or(0) {
+                    found = Some((candidate, page, count));
+                }
+                if count >= 8 {
+                    break;
+                }
+            }
+            match found {
+                Some((url, page, count)) if count > 0 => (url, page),
+                _ => {
+                    return Err(PortError::Backend(
+                        "未能从这个网站找到影片列表。可以改贴站内的影片页面再试，这一步不会下载视频".into(),
+                    ));
+                }
+            }
+        };
+
+        let mut pages = vec![current.clone()];
+        let mut seen_pages = HashSet::new();
+        seen_pages.insert(normalize_url(&current));
+        let mut seen_cards = HashSet::new();
+        for card in parse_cards(&html, &current) {
+            seen_cards.insert(normalize_url(&card.detail));
+        }
+        while pages.len() < AUTO_LISTING_PAGE_CAP {
+            let Some(next) = next_listing_url(&html, &current) else {
+                break;
+            };
+            if url_host(&next) != url_host(&current) || !seen_pages.insert(normalize_url(&next)) {
+                break;
+            }
+            let next_html = match self.fetch_page_html(&next) {
+                Ok(page) => page,
+                Err(_) => break,
+            };
+            let cards = parse_cards(&next_html, &next);
+            if cards.is_empty() {
+                break;
+            }
+            let fresh = cards
+                .iter()
+                .filter(|card| seen_cards.insert(normalize_url(&card.detail)))
+                .count();
+            if fresh == 0 {
+                break;
+            }
+            pages.push(next.clone());
+            html = next_html;
+            current = next;
+        }
+        Ok(pages)
+    }
+
+    /// 读取一部剧的选集。单集可播放页返回空列表。
+    pub fn series_episodes(&self, page_url: &str) -> Result<Vec<SeriesEpisode>> {
+        let html = self.fetch_page_html(page_url)?;
+        Ok(parse_series_episodes(&html, page_url))
     }
 
     /// 抓一遍列表页，把该页**每张卡片**的封面图下载到海报目录（已存在的跳过），
@@ -557,6 +887,7 @@ impl OnlineSiteProvider {
             target.to_string_lossy().into_owned(),
             url.to_owned(),
         ];
+        let args = self.args_with_cookies(url, args);
         // 有意忽略返回值：非零退出时文件也常已落盘，以文件内容为准
         let _ = self.runner.run(&self.ytdlp, &args, None);
         let landed = jpeg_at(&target);
@@ -606,6 +937,7 @@ impl OnlineSiteProvider {
             target.to_string_lossy().into_owned(),
             url.to_owned(),
         ];
+        let args = self.args_with_cookies(url, args);
         // 有意忽略退出码：非零退出时文件也常已落盘，以文件内容为准
         let _ = self.runner.run(&self.ytdlp, &args, Some(&dir));
         let bytes = read_named_dump(&dir, "img.");
@@ -648,6 +980,7 @@ impl OnlineSiteProvider {
             "%(title).80B [%(id)s].%(ext)s".to_owned(),
             detail_url.to_owned(),
         ];
+        let args = self.args_with_cookies(detail_url, args);
 
         let mut command = Command::new(&self.ytdlp);
         command
@@ -766,8 +1099,9 @@ impl OnlineSiteProvider {
             "--no-playlist".to_owned(),
             "-o".to_owned(),
             target.to_string_lossy().into_owned(),
-            url,
+            url.clone(),
         ];
+        let args = self.args_with_cookies(&url, args);
         let _ = self.runner.run(&self.ytdlp, &args, Some(&dir));
         let bytes = read_named_dump(&dir, "comments.");
         let _ = std::fs::remove_dir_all(&dir);
@@ -780,8 +1114,27 @@ impl OnlineSiteProvider {
 
     /// 抓一页 HTML：`--write-pages` 落盘后读回内容，失败时删除临时目录。
     ///
-    /// 列表页与详情页共用：目标站点的页面都只能经 yt-dlp（带指纹伪装）拿到。
+    /// 列表页与详情页共用。若这一页没有影片卡片、但有同站的年龄/进入确认链接，
+    /// 会先访问那个官方入口（由站点自己写 cookie），再抓一次原地址。
     fn fetch_page_html(&self, url: &str) -> Result<String> {
+        if let Some(html) = self.cached_page(url) {
+            return Ok(html);
+        }
+        let html = self.fetch_page_html_uncached(url)?;
+        if parse_cards(&html, url).is_empty() {
+            if let Some(entry) = entry_confirmation_url(&html, url) {
+                let _ = self.fetch_page_html_uncached(&entry);
+                self.forget_page(url);
+                let html = self.fetch_page_html_uncached(url)?;
+                self.remember_page(url, &html);
+                return Ok(html);
+            }
+        }
+        self.remember_page(url, &html);
+        Ok(html)
+    }
+
+    fn fetch_page_html_uncached(&self, url: &str) -> Result<String> {
         let dir = unique_temp_dir("cinema-page");
         std::fs::create_dir_all(&dir)
             .map_err(|e| PortError::Backend(format!("建页面临时目录失败：{e}")))?;
@@ -796,6 +1149,7 @@ impl OnlineSiteProvider {
             "--write-pages".to_owned(),
             url.to_owned(),
         ];
+        let args = self.args_with_cookies(url, args);
         let outcome = self.runner.run(&self.ytdlp, &args, Some(&dir));
         let html = read_page_dump(&dir);
         // 页面已读进内存，临时目录不再需要
@@ -830,6 +1184,7 @@ impl OnlineSiteProvider {
             target.to_string_lossy().into_owned(),
             detail.to_owned(),
         ];
+        let args = self.args_with_cookies(detail, args);
         let log = target.with_extension("log");
         let handle = self.runner.spawn(&self.ytdlp, &args, &log)?;
         self.downloads.register(target.to_path_buf(), handle);
@@ -847,6 +1202,7 @@ impl OnlineSiteProvider {
             "--dump-single-json".to_owned(),
             location.to_owned(),
         ];
+        let args = self.args_with_cookies(location, args);
         let output = self.runner.run(&self.ytdlp, &args, None)?;
         let value = parse_json(&output)?;
         // 单条视频页也会返回一个对象（`_type` 通常是 `video`）；两种形态都要能处理
@@ -861,6 +1217,7 @@ impl OnlineSiteProvider {
                         .and_then(|v| v.as_str())
                         .map(|s| s.trim().to_owned())
                         .filter(|s| !s.is_empty()),
+                    note: None,
                     // 结构化枚举只给详情页地址，不带封面（封面由列表页卡片解析提供）
                     cover: None,
                 })
@@ -892,6 +1249,14 @@ impl MediaSourceProvider for OnlineSiteProvider {
             return Err(PortError::NotFound("在线站点列表页地址为空".into()));
         }
 
+        // 添加源刚刚抓过这些列表页：直接用缓存，避免每一页再跑一遍 yt-dlp。
+        if let Some(html) = self.cached_page(location) {
+            let cards = parse_cards(&html, location);
+            if !cards.is_empty() {
+                return emit_cards(src, sink, cards);
+            }
+        }
+
         // 先试结构化枚举；站点没有 extractor 时它会失败，此时回落到页面解析
         let (mut cards, mut first_error) = match self.flat_playlist_cards(location) {
             Ok(cards) => (cards, None),
@@ -906,27 +1271,7 @@ impl MediaSourceProvider for OnlineSiteProvider {
             }));
         }
 
-        let mut stat = DiscoverStat::default();
-        for card in cards {
-            if sink.is_cancelled() {
-                // 取消后已提交条目保留
-                stat.cancelled = true;
-                break;
-            }
-            let candidate = DiscoveredItem {
-                // 稳定键必须含源 id：不同源配置同一页面时不得互相合并
-                stable_key: format!("{}|{}", src.id, normalize_url(&card.detail)),
-                rel_path: None,
-                url: Some(card.detail.clone()),
-                title_hint: card.title,
-                // `poster_ref` 在此阶段只是「登记文件名」，真正的封面文件按需落盘
-                poster_ref: Some(cover_file_name(&card.detail)),
-            };
-            if sink.submit(candidate).is_ok() {
-                stat.discovered += 1;
-            }
-        }
-        Ok(stat)
+        emit_cards(src, sink, cards)
     }
 
     /// 为播放准备一个可交给 mpv 的地址，并立刻返回。
@@ -959,16 +1304,28 @@ impl MediaSourceProvider for OnlineSiteProvider {
             });
         }
 
-        // 未缓存：先从详情页 HTML 里提取可直出的媒体地址。
-        //
-        // 站点把片源写在 `<script> const source = '…master.m3u8…'` 里时，yt-dlp 的
-        // generic 提取器不解析 JS 变量，会以 `Unsupported URL` 退出（日志一片空白）。
-        // 而 mpv 内置 ffmpeg，能直接播 HLS：拿到直链就交给它，省掉「先落盘再播」。
+        // 未缓存：先看页面是不是「要先向站点要播放地址」的播放器。
+        // 页面里的 master.m3u8 有时只是占位，不带播放凭证会 403。
+        // 站点若在播放器上给出 data-video，并且同站 `/api/playback/{id}` 肯发地址，
+        // 就用它返回的地址，并把站点写回的 cookie 交给播放器。
         if let Ok(html) = self.fetch_page_html(detail) {
-            if let Some(media) = extract_media_url(&html) {
+            if let Some(video_id) = player_video_id(&html) {
+                match self.official_playback_url(detail, &video_id) {
+                    Ok(Some(media)) => {
+                        return Ok(PlayableRef {
+                            location: media,
+                            headers: self.media_headers_for(detail),
+                        });
+                    }
+                    Ok(None) => {}
+                    Err(err) => return Err(err),
+                }
+            }
+            if let Some(media) = extract_media_url(&html).or_else(|| relative_media_url(&html, detail))
+            {
                 return Ok(PlayableRef {
                     location: media,
-                    headers: media_headers(detail),
+                    headers: self.media_headers_for(detail),
                 });
             }
         }
@@ -995,12 +1352,39 @@ impl MediaSourceProvider for OnlineSiteProvider {
 // 列表页卡片解析（纯字符串处理，不引入 HTML 解析依赖）
 // ---------------------------------------------------------------------------
 
+/// 一次自动翻页最多跟随的列表页数，避免站点的「下一页」永远指向自己时不停抓。
+const AUTO_LISTING_PAGE_CAP: usize = 40;
+
+fn emit_cards(src: &MediaSource, sink: &dyn DiscoverSink, cards: Vec<ListingCard>) -> Result<DiscoverStat> {
+    let mut stat = DiscoverStat::default();
+    for card in cards {
+        if sink.is_cancelled() {
+            stat.cancelled = true;
+            break;
+        }
+        let candidate = DiscoveredItem {
+            stable_key: format!("{}|{}", src.id, normalize_url(&card.detail)),
+            rel_path: None,
+            url: Some(card.detail.clone()),
+            title_hint: card.title,
+            poster_ref: Some(cover_file_name(&card.detail)),
+            note: card.note,
+        };
+        if sink.submit(candidate).is_ok() {
+            stat.discovered += 1;
+        }
+    }
+    Ok(stat)
+}
+
 /// 列表页上解析出的一条卡片。
 struct ListingCard {
     /// 详情页地址（条目身份）。
     detail: String,
     /// 卡片标题文本（可能为空）。
     title: Option<String>,
+    /// 卡片上已经写明的集数，例如「更新至18集」。
+    note: Option<String>,
     /// 卡片封面图地址（站点 CDN 直链，可能为空）。
     ///
     /// 与 `detail` 同为绝对地址，但**可以指向其它主机**（封面常放在独立 CDN 上），
@@ -1067,11 +1451,583 @@ fn parse_cards(html: &str, listing_url: &str) -> Vec<ListingCard> {
         cards.push(ListingCard {
             detail,
             title: extract_title(inner),
+            note: episode_count_note(inner),
             // 封面是异站直链：绝对化即可，不能套用上面的同站过滤
             cover: first_img_src(inner).and_then(|src| resolve_href(&src, &origin)),
         });
     }
     cards
+}
+
+struct PageLink {
+    href: String,
+    text: String,
+    rel_next: bool,
+}
+
+/// 页面上的链接（含没有封面图的导航），供找目录和找「下一页」使用。
+fn page_links(html: &str) -> Vec<PageLink> {
+    let mut links = Vec::new();
+    let mut cursor = 0usize;
+    while let Some(open) = find_from(html, cursor, "<a") {
+        let is_anchor = html[open + 2..]
+            .chars()
+            .next()
+            .map(|c| c.is_whitespace() || c == '>')
+            .unwrap_or(false);
+        if !is_anchor {
+            cursor = open + 2;
+            continue;
+        }
+        let Some(tag_len) = html[open..].find('>') else {
+            break;
+        };
+        let tag_end = open + tag_len;
+        let tag = &html[open..=tag_end.min(html.len() - 1)];
+        let Some(close_len) = html[tag_end..].find("</a>") else {
+            break;
+        };
+        let inner = &html[tag_end + 1..tag_end + close_len];
+        cursor = tag_end + close_len + "</a>".len();
+        let Some(href) = attr_value(tag, "href") else {
+            continue;
+        };
+        let rel = attr_value(tag, "rel").unwrap_or_default();
+        links.push(PageLink {
+            href,
+            text: anchor_text(inner),
+            rel_next: rel.split_whitespace().any(|part| part.eq_ignore_ascii_case("next")),
+        });
+    }
+    links
+}
+
+fn anchor_text(inner: &str) -> String {
+    let mut out = String::new();
+    let mut in_tag = false;
+    for ch in inner.chars() {
+        if ch == '<' {
+            in_tag = true;
+            continue;
+        }
+        if ch == '>' {
+            in_tag = false;
+            continue;
+        }
+        if !in_tag {
+            out.push(ch);
+        }
+    }
+    decode_entities(out.trim())
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// 列表页的下一页。只认同站链接：`rel=next`、明确的「下一页」文字，或页码加一。
+fn next_listing_url(html: &str, page_url: &str) -> Option<String> {
+    let host = url_host(page_url);
+    let here = normalize_url(page_url);
+    let links = page_links(html);
+    let resolved = |href: &str| {
+        let url = resolve_page_href(href, page_url)?;
+        if !host.is_empty() && url_host(&url) != host {
+            return None;
+        }
+        if normalize_url(&url) == here {
+            return None;
+        }
+        Some(url)
+    };
+    if let Some(url) = rel_next_href(html).and_then(|href| resolved(&href)) {
+        return Some(url);
+    }
+    for link in &links {
+        if !link.rel_next {
+            continue;
+        }
+        if let Some(url) = resolved(&link.href) {
+            return Some(url);
+        }
+    }
+    for link in &links {
+        if !is_next_label(&link.text) {
+            continue;
+        }
+        if let Some(url) = resolved(&link.href) {
+            return Some(url);
+        }
+    }
+    let current = explicit_page(page_url).unwrap_or(1);
+    let want = current.checked_add(1)?;
+    for link in &links {
+        let Some(url) = resolved(&link.href) else {
+            continue;
+        };
+        if explicit_page(&url) == Some(want) {
+            return Some(url);
+        }
+    }
+    None
+}
+
+fn rel_next_href(html: &str) -> Option<String> {
+    let lower = html.to_ascii_lowercase();
+    let mut from = 0usize;
+    while let Some(rel) = lower[from..]
+        .find("rel=\"next\"")
+        .or_else(|| lower[from..].find("rel='next'"))
+    {
+        let at = from + rel;
+        let start = html[..at].rfind('<').unwrap_or(at);
+        let end = html[at..].find('>').map(|i| at + i).unwrap_or(html.len().saturating_sub(1));
+        let tag = &html[start..=end.min(html.len() - 1)];
+        if let Some(href) = attr_value(tag, "href") {
+            return Some(href);
+        }
+        from = at + 8;
+    }
+    None
+}
+
+/// 同站的年龄/进入确认链接。只认路径段本身就是入口，并且文案或 `next` 参数表明这是确认。
+fn entry_confirmation_url(html: &str, page_url: &str) -> Option<String> {
+    let host = url_host(page_url);
+    for link in page_links(html) {
+        let Some(url) = resolve_page_href(&link.href, page_url) else {
+            continue;
+        };
+        if !host.is_empty() && url_host(&url) != host {
+            continue;
+        }
+        if is_entry_confirmation(&url, &link.text) {
+            return Some(url);
+        }
+    }
+    None
+}
+
+fn is_entry_confirmation(url: &str, text: &str) -> bool {
+    let path = url_path(url).to_ascii_lowercase();
+    let gate = path.split('/').any(|seg| {
+        matches!(
+            seg,
+            "age" | "enter" | "age-check" | "confirm-age" | "adult-ok"
+        )
+    });
+    if !gate {
+        return false;
+    }
+    let lower = text.to_lowercase();
+    let text_ok = text.contains("18")
+        || text.contains("已满")
+        || text.contains("进入")
+        || text.contains("同意")
+        || lower.contains("enter")
+        || lower.contains("confirm")
+        || lower.contains("continue");
+    let next_ok = url.split('?').nth(1).is_some_and(|query| {
+        query.split('&').any(|part| part == "next" || part.starts_with("next="))
+    });
+    text_ok || next_ok
+}
+
+fn is_next_label(text: &str) -> bool {
+    let text = text.trim();
+    let lower = text.to_lowercase();
+    lower == "next"
+        || lower.starts_with("next ")
+        || text.starts_with("下一页")
+        || text.starts_with("下页")
+        || text.starts_with("下一頁")
+        || matches!(text, "»" | "›" | ">>" | ">" | "»»")
+}
+
+fn explicit_page(url: &str) -> Option<u32> {
+    let bare = url.split('#').next().unwrap_or(url);
+    if let Some(query) = bare.split_once('?').map(|(_, q)| q) {
+        for part in query.split('&') {
+            let value = if let Some(value) = part.strip_prefix("page=") {
+                value
+            } else if let Some(value) = part.strip_prefix("p=") {
+                value
+            } else {
+                continue;
+            };
+            if let Ok(n) = value.parse::<u32>() {
+                if (1..100_000).contains(&n) {
+                    return Some(n);
+                }
+            }
+        }
+    }
+    let path = bare.split('?').next().unwrap_or(bare).trim_end_matches('/');
+    let mut segs = path.split('/').rev();
+    let last = segs.next()?;
+    let prev = segs.next().unwrap_or("");
+    if prev.eq_ignore_ascii_case("page") || prev.eq_ignore_ascii_case("p") {
+        let n = last.parse::<u32>().ok()?;
+        if (1..100_000).contains(&n) {
+            return Some(n);
+        }
+    }
+    None
+}
+
+/// 首页上更像「影片目录」的同站链接，按像不像目录排序。
+fn catalog_candidates(html: &str, page_url: &str) -> Vec<String> {
+    let host = url_host(page_url);
+    let here = normalize_url(page_url);
+    let mut scored: Vec<(i32, String)> = Vec::new();
+    let mut seen = HashSet::new();
+    for link in page_links(html) {
+        let Some(url) = resolve_page_href(&link.href, page_url) else {
+            continue;
+        };
+        if !host.is_empty() && url_host(&url) != host {
+            continue;
+        }
+        let key = normalize_url(&url);
+        if key == here || !seen.insert(key) {
+            continue;
+        }
+        let path = url_path(&url).to_ascii_lowercase();
+        if is_utility_path(&path) {
+            continue;
+        }
+        let mut score = 0;
+        for hint in [
+            "search", "videos", "video", "latest", "newest", "catalog", "category", "categories",
+            "genre", "browse", "list", "anime", "movie", "rank", "hot",
+        ] {
+            if path.contains(hint) {
+                score += 4;
+                break;
+            }
+        }
+        for hint in ["最新", "全部", "分类", "影片", "视频", "目录", "番", "热门"] {
+            if link.text.contains(hint) {
+                score += 3;
+                break;
+            }
+        }
+        if explicit_page(&url).unwrap_or(1) > 1 {
+            score -= 3;
+        }
+        if score <= 0 {
+            continue;
+        }
+        scored.push((score, url));
+    }
+    scored.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.len().cmp(&b.1.len())));
+    scored.into_iter().map(|(_, url)| url).collect()
+}
+
+fn is_utility_path(path: &str) -> bool {
+    [
+        "login", "signin", "signup", "register", "account", "user", "about", "contact", "privacy",
+        "terms", "dmca", "faq", "help", "rss", "feed", "wp-admin", "cdn-cgi",
+    ]
+    .iter()
+    .any(|hint| path.contains(hint))
+}
+
+fn resolve_page_href(href: &str, page_url: &str) -> Option<String> {
+    let href = decode_entities(href.trim());
+    if href.is_empty() || href.starts_with('#') {
+        return None;
+    }
+    let lower = href.to_ascii_lowercase();
+    if lower.starts_with("javascript:") || lower.starts_with("mailto:") {
+        return None;
+    }
+    if let Some(abs) = resolve_href(&href, &url_origin(page_url)) {
+        return Some(abs);
+    }
+    if href.starts_with('?') {
+        let bare = page_url.split('#').next().unwrap_or(page_url);
+        let path = bare.split('?').next().unwrap_or(bare);
+        return Some(format!("{path}{href}"));
+    }
+    if href.contains("://") {
+        return None;
+    }
+    let origin = url_origin(page_url);
+    if origin.is_empty() {
+        return None;
+    }
+    let base = url_path(page_url);
+    let dir = match base.rfind('/') {
+        Some(i) => &base[..=i],
+        None => "/",
+    };
+    let joined = format!("{dir}{href}");
+    let (path_part, query) = match joined.split_once('?') {
+        Some((path, query)) => (path.to_owned(), Some(query)),
+        None => (joined, None),
+    };
+    let path = normalize_dot_segments(&path_part);
+    match query {
+        Some(query) => Some(format!("{origin}{path}?{query}")),
+        None => Some(format!("{origin}{path}")),
+    }
+}
+
+fn url_path(url: &str) -> String {
+    let rest = url.split("://").nth(1).unwrap_or("");
+    let path = rest
+        .find('/')
+        .map(|i| &rest[i..])
+        .unwrap_or("/")
+        .split('?')
+        .next()
+        .unwrap_or("/")
+        .split('#')
+        .next()
+        .unwrap_or("/");
+    if path.is_empty() { "/".to_owned() } else { path.to_owned() }
+}
+
+fn normalize_dot_segments(path: &str) -> String {
+    let mut out = Vec::new();
+    for seg in path.split('/') {
+        if seg.is_empty() || seg == "." {
+            continue;
+        }
+        if seg == ".." {
+            out.pop();
+            continue;
+        }
+        out.push(seg);
+    }
+    format!("/{}", out.join("/"))
+}
+
+/// 目录卡片里写着的集数，例如「更新至18集」。没有就返回空。
+fn episode_count_note(inner: &str) -> Option<String> {
+    let text = anchor_text(inner);
+    let at = text.find("更新至")?;
+    let rest = &text[at..];
+    let end = rest.find('集')?;
+    let phrase: String = rest[..=end + "集".len() - 1]
+        .chars()
+        .filter(|ch| !ch.is_whitespace())
+        .collect();
+    if phrase.chars().any(|ch| ch.is_ascii_digit()) {
+        Some(phrase)
+    } else {
+        None
+    }
+}
+
+/// 一部剧的一集。库里仍是一部一条；这一集只在选集时出现。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SeriesEpisode {
+    pub season: u32,
+    pub number: u32,
+    pub title: String,
+    pub url: String,
+    /// 页面标明需要付费或未解锁。不发起播放。
+    pub unavailable: bool,
+}
+
+/// 从剧集页解析选集。
+///
+/// 这一页自己就能播（已经有 m3u8 / mp4）时返回空，单集站点保持原样。
+/// 至少两集才当成一部剧，避免把「相关推荐」收成选集。
+pub fn parse_series_episodes(html: &str, page_url: &str) -> Vec<SeriesEpisode> {
+    if extract_media_url(html).is_some() || relative_media_url(html, page_url).is_some() {
+        return Vec::new();
+    }
+    let host = url_host(page_url);
+    let mut episodes = Vec::new();
+    let mut seen = HashSet::new();
+    let mut cursor = 0usize;
+    while let Some(open) = find_from(html, cursor, "<a") {
+        let is_anchor = html[open + 2..]
+            .chars()
+            .next()
+            .map(|ch| ch.is_whitespace() || ch == '>')
+            .unwrap_or(false);
+        if !is_anchor {
+            cursor = open + 2;
+            continue;
+        }
+        let Some(tag_len) = html[open..].find('>') else {
+            break;
+        };
+        let tag_end = open + tag_len;
+        let tag = &html[open..=tag_end.min(html.len() - 1)];
+        let Some(close_len) = html[tag_end..].find("</a>") else {
+            break;
+        };
+        let inner = &html[tag_end + 1..tag_end + close_len];
+        cursor = tag_end + close_len + "</a>".len();
+        let Some(href) = attr_value(tag, "href") else {
+            continue;
+        };
+        let Some(url) = resolve_page_href(&href, page_url) else {
+            continue;
+        };
+        if !host.is_empty() && url_host(&url) != host {
+            continue;
+        }
+        if normalize_url(&url) == normalize_url(page_url) {
+            continue;
+        }
+        let text = anchor_text(inner);
+        if is_watch_cta(&text)
+            && attr_value(tag, "data-episode-number").is_none()
+            && !class_has_episode(tag)
+        {
+            continue;
+        }
+        if !looks_like_episode(tag, &url, &text) {
+            continue;
+        }
+        let key = normalize_url(&url);
+        if !seen.insert(key) {
+            continue;
+        }
+        let season = season_number(&url).unwrap_or(1);
+        let number = episode_number(tag, &url, &text).unwrap_or(episodes.len() as u32 + 1);
+        let title = episode_title(tag, &text, number);
+        episodes.push(SeriesEpisode {
+            season,
+            number,
+            title,
+            url,
+            unavailable: episode_unavailable(tag),
+        });
+    }
+    episodes.sort_by(|a, b| a.season.cmp(&b.season).then(a.number.cmp(&b.number)));
+    if episodes.len() < 2 {
+        Vec::new()
+    } else {
+        episodes
+    }
+}
+
+fn is_watch_cta(text: &str) -> bool {
+    matches!(
+        text.trim(),
+        "立即观看" | "立即播放" | "播放" | "观看" | "play" | "watch" | "watch now"
+    )
+}
+
+fn class_has_episode(tag: &str) -> bool {
+    attr_value(tag, "class")
+        .unwrap_or_default()
+        .to_ascii_lowercase()
+        .split_whitespace()
+        .any(|part| part.contains("episode"))
+}
+
+fn looks_like_episode(tag: &str, url: &str, text: &str) -> bool {
+    if attr_value(tag, "data-episode-number").is_some() || attr_value(tag, "data-episode").is_some() {
+        return true;
+    }
+    let class = attr_value(tag, "class").unwrap_or_default().to_ascii_lowercase();
+    if class.split_whitespace().any(|part| part.contains("episode")) {
+        return true;
+    }
+    if episode_number_in_path(url).is_some() {
+        return true;
+    }
+    text_episode_number(text).is_some()
+}
+
+fn episode_unavailable(tag: &str) -> bool {
+    for name in ["data-paid", "data-locked", "data-vip"] {
+        if let Some(value) = attr_value(tag, name) {
+            let value = value.to_ascii_lowercase();
+            if value == "true" || value == "1" || value == "yes" {
+                return true;
+            }
+        }
+    }
+    let class = attr_value(tag, "class").unwrap_or_default().to_ascii_lowercase();
+    class.split_whitespace().any(|part| part == "paid" || part == "locked" || part == "vip")
+}
+
+fn episode_number(tag: &str, url: &str, text: &str) -> Option<u32> {
+    attr_value(tag, "data-episode-number")
+        .and_then(|value| value.parse().ok())
+        .or_else(|| episode_number_in_path(url))
+        .or_else(|| text_episode_number(text))
+}
+
+fn episode_number_in_path(url: &str) -> Option<u32> {
+    let path = url_path(url).to_ascii_lowercase();
+    for marker in ["episode-", "episode/", "ep-", "ep/"] {
+        if let Some(at) = path.find(marker) {
+            let rest = &path[at + marker.len()..];
+            let digits: String = rest.chars().take_while(|ch| ch.is_ascii_digit()).collect();
+            if let Ok(n) = digits.parse::<u32>() {
+                if n > 0 {
+                    return Some(n);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn text_episode_number(text: &str) -> Option<u32> {
+    let chars: Vec<char> = text.chars().collect();
+    let mut i = 0usize;
+    while i + 1 < chars.len() {
+        if chars[i] == '第' {
+            let mut j = i + 1;
+            while j < chars.len() && chars[j].is_whitespace() {
+                j += 1;
+            }
+            let start = j;
+            while j < chars.len() && chars[j].is_ascii_digit() {
+                j += 1;
+            }
+            if j > start && j < chars.len() && chars[j] == '集' {
+                let n: String = chars[start..j].iter().collect();
+                if let Ok(n) = n.parse::<u32>() {
+                    if n > 0 {
+                        return Some(n);
+                    }
+                }
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+fn season_number(url: &str) -> Option<u32> {
+    let path = url_path(url).to_ascii_lowercase();
+    for marker in ["season-", "season/"] {
+        if let Some(at) = path.find(marker) {
+            let rest = &path[at + marker.len()..];
+            let digits: String = rest.chars().take_while(|ch| ch.is_ascii_digit()).collect();
+            if let Ok(n) = digits.parse::<u32>() {
+                if n > 0 {
+                    return Some(n);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn episode_title(tag: &str, text: &str, number: u32) -> String {
+    if let Some(title) = attr_value(tag, "title") {
+        let title = decode_entities(title.trim());
+        if !title.is_empty() {
+            return title;
+        }
+    }
+    let text = text.trim();
+    if !text.is_empty() && text_episode_number(text).is_none() {
+        return text.to_owned();
+    }
+    format!("第{number}集")
 }
 
 /// 取锚点内第一张 `<img>` 的 `src`（卡片封面图地址）。
@@ -1094,9 +2050,30 @@ fn extract_title(inner: &str) -> Option<String> {
             }
         }
     }
-    attr_value(inner, "alt")
-        .map(|alt| decode_entities(alt.trim()))
-        .filter(|alt| !alt.is_empty())
+    if let Some(alt) = attr_value(inner, "alt") {
+        let alt = decode_entities(alt.trim());
+        if !alt.is_empty() {
+            return Some(alt);
+        }
+    }
+    // 有的目录把标题放在 h3，而不是带 title 的 class。
+    for tag in ["<h1", "<h2", "<h3"] {
+        let Some(at) = find_ci(inner, tag) else {
+            continue;
+        };
+        let Some(gt) = inner[at..].find('>') else {
+            continue;
+        };
+        let start = at + gt + 1;
+        let Some(lt) = inner[start..].find('<') else {
+            continue;
+        };
+        let text = decode_entities(inner[start..start + lt].trim());
+        if !text.is_empty() {
+            return Some(text);
+        }
+    }
+    None
 }
 
 /// 取标签属性值，兼容 `name="v"` / `name='v'` / `name=v` 三种写法。
@@ -1764,6 +2741,119 @@ fn stream_file_name(url: &str) -> String {
     format!("online-{:016x}.mp4", fnv1a_64(url))
 }
 
+/// 播放器节点上的 `data-video`。没有这个节点就不是「先向站点要地址」的页面。
+fn player_video_id(html: &str) -> Option<String> {
+    let lower = html.to_ascii_lowercase();
+    let mut from = 0usize;
+    while let Some(rel) = lower[from..]
+        .find("id=\"player\"")
+        .or_else(|| lower[from..].find("id='player'"))
+    {
+        let at = from + rel;
+        let start = html[..at].rfind('<').unwrap_or(at);
+        let end = html[at..]
+            .find('>')
+            .map(|i| at + i)
+            .unwrap_or(html.len().saturating_sub(1));
+        let tag = &html[start..=end.min(html.len() - 1)];
+        if let Some(id) = attr_value(tag, "data-video") {
+            let id = id.trim();
+            if !id.is_empty()
+                && id
+                    .chars()
+                    .all(|ch| ch.is_ascii_hexdigit() || ch == '-')
+            {
+                return Some(id.to_owned());
+            }
+        }
+        from = at + 8;
+    }
+    None
+}
+
+fn playback_media_url(body: &str, origin: &str) -> Option<String> {
+    let value: serde_json::Value = serde_json::from_str(body).ok()?;
+    let url = value.get("url")?.as_str()?.trim();
+    if url.is_empty() {
+        return None;
+    }
+    if url.starts_with("http://") || url.starts_with("https://") {
+        Some(url.to_owned())
+    } else {
+        resolve_page_href(url, &format!("{origin}/"))
+    }
+}
+
+fn playback_locked(body: &str) -> bool {
+    body.contains("未解锁") || body.contains("需要付费") || body.contains("付费")
+}
+
+fn playback_error_text(status: u16, body: &str) -> String {
+    if let Ok(value) = serde_json::from_str::<serde_json::Value>(body) {
+        if let Some(message) = value.get("error").and_then(|item| item.as_str()) {
+            let message = message.trim();
+            if !message.is_empty() {
+                return message.to_owned();
+            }
+        }
+    }
+    if status == 402 {
+        "这一集未解锁".to_owned()
+    } else if status == 401 {
+        "播放凭证无效，请重试".to_owned()
+    } else {
+        format!("播放地址获取失败（{status}）")
+    }
+}
+
+fn netscape_from_set_cookie(header: &str, host: &str) -> Option<String> {
+    let mut parts = header.split(';');
+    let pair = parts.next()?.trim();
+    let (name, value) = pair.split_once('=')?;
+    let name = name.trim();
+    let value = value.trim();
+    if name.is_empty() || name.starts_with('$') {
+        return None;
+    }
+    let mut path = "/".to_owned();
+    let mut secure = false;
+    let mut http_only = false;
+    let mut max_age: Option<i64> = None;
+    let mut domain = host.to_owned();
+    for attr in parts {
+        let attr = attr.trim();
+        if attr.eq_ignore_ascii_case("secure") {
+            secure = true;
+        } else if attr.eq_ignore_ascii_case("httponly") {
+            http_only = true;
+        } else if let Some((key, val)) = attr.split_once('=') {
+            let val = val.trim().trim_matches('"');
+            if key.trim().eq_ignore_ascii_case("path") && !val.is_empty() {
+                path = val.to_owned();
+            } else if key.trim().eq_ignore_ascii_case("domain") && !val.is_empty() {
+                domain = val.trim_start_matches('.').to_owned();
+            } else if key.trim().eq_ignore_ascii_case("max-age") {
+                max_age = val.parse().ok();
+            }
+        }
+    }
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    let expiry = match max_age {
+        Some(age) if age > 0 => now + age,
+        _ => 0,
+    };
+    let domain = if http_only {
+        format!("#HttpOnly_{domain}")
+    } else {
+        domain
+    };
+    let secure = if secure { "TRUE" } else { "FALSE" };
+    Some(format!("{domain}\tFALSE\t{path}\t{secure}\t{expiry}\t{name}\t{value}"))
+}
+
 /// 详情页里可直接播放的媒体地址：先 HLS（`.m3u8`），再直链视频（`.mp4`）。
 ///
 /// 站点的播放器由 `<script>` 初始化（`const source = '…m3u8…'`），yt-dlp 的 generic
@@ -1774,6 +2864,34 @@ pub(crate) fn extract_media_url(html: &str) -> Option<String> {
         .iter()
         .find_map(|needle| find_url_containing(html, needle))
         .map(|url| decode_entities(&url))
+}
+
+/// 页面里的相对媒体地址，例如 `<video src="/s/1.mp4?q=high">`。
+fn relative_media_url(html: &str, page_url: &str) -> Option<String> {
+    for needle in [".m3u8", ".mp4"] {
+        let mut cursor = 0usize;
+        while let Some(rel) = html[cursor..].find(needle) {
+            let at = cursor + rel;
+            cursor = at + needle.len();
+            let head = &html[..at];
+            let start = head.rfind(['"', '\'']).map(|i| i + 1)?;
+            if head[start..].chars().any(|ch| ch.is_whitespace() || ch == '>') {
+                continue;
+            }
+            let tail = &html[at..];
+            let end = tail
+                .find(|ch: char| matches!(ch, '"' | '\'' | '>' | '<' | ')' | ']') || ch.is_whitespace())
+                .unwrap_or(tail.len());
+            let raw = decode_entities(&html[start..at + end]);
+            if raw.starts_with("http://") || raw.starts_with("https://") {
+                continue;
+            }
+            if let Some(abs) = resolve_page_href(&raw, page_url) {
+                return Some(abs);
+            }
+        }
+    }
+    None
 }
 
 /// 找到第一个「包含 `needle` 且形如完整 URL」的片段。
@@ -1849,11 +2967,41 @@ fn fnv1a_64(text: &str) -> u64 {
 mod tests {
     use super::*;
 
+    use std::collections::VecDeque;
     use std::sync::atomic::AtomicBool;
 
     /// 一段「JPEG 头正确」的最小字节串：`fetch_cover_image` 只校验前三字节 magic，
     /// 因此不必造一张真图。
     const JPEG_BYTES: [u8; 4] = [0xff, 0xd8, 0xff, 0xe0];
+
+    struct ScriptedJsonPost {
+        replies: Mutex<VecDeque<JsonReply>>,
+        calls: Mutex<Vec<String>>,
+    }
+
+    impl ScriptedJsonPost {
+        fn new(replies: Vec<JsonReply>) -> Self {
+            Self {
+                replies: Mutex::new(replies.into()),
+                calls: Mutex::new(Vec::new()),
+            }
+        }
+
+        fn calls(&self) -> Vec<String> {
+            self.calls.lock().expect("锁不可中毒").clone()
+        }
+    }
+
+    impl SiteJsonPost for ScriptedJsonPost {
+        fn post_empty_json(&self, url: &str, _cookie: &str, _referer: &str) -> Result<JsonReply> {
+            self.calls.lock().expect("锁不可中毒").push(url.to_owned());
+            self.replies
+                .lock()
+                .expect("锁不可中毒")
+                .pop_front()
+                .ok_or_else(|| PortError::Backend("没有预设的 JSON 响应".into()))
+        }
+    }
 
     /// 替身运行器的一次「调用结局」：直接返回文本，或模拟 `--write-pages`
     /// 把页面写进工作目录后以失败退出，或模拟下载直链图片把字节写到 `-o` 路径。
@@ -2198,6 +3346,248 @@ mod tests {
     }
 
     #[test]
+    fn next_page_follows_query_page_without_asking_for_a_range() {
+        let next = next_listing_url(LISTING_HTML, "https://site.test/search?genre=x")
+            .expect("列表页上的 page=2 应被当成下一页");
+        assert_eq!(next, "https://site.test/search?genre=x&page=2");
+    }
+
+    #[test]
+    fn listing_pages_finds_catalog_then_follows_pagination() {
+        let home = r#"<a href="/login">登录</a><a href="/videos">最新影片</a>"#;
+        let page1 = r#"
+            <a href="/videos?page=2">下一页</a>
+            <a href="https://site.test/watch?v=1"><img src="https://cdn.test/1.jpg"><div class="home-rows-videos-title">甲</div></a>
+        "#;
+        let page2 = r#"
+            <a href="https://site.test/watch?v=2"><img src="https://cdn.test/2.jpg"><div class="home-rows-videos-title">乙</div></a>
+        "#;
+        let runner = Arc::new(FakeRunner::new(vec![
+            FakeOut::Text("Unsupported URL".into()),
+            FakeOut::Dump(home.into()),
+            FakeOut::Dump(page1.into()),
+            FakeOut::Dump(page2.into()),
+        ]));
+        let provider = provider(runner.clone(), unique_dir("crawl"));
+        let pages = provider
+            .listing_pages("https://site.test/")
+            .expect("首页应自动找到目录并翻页");
+        assert_eq!(
+            pages,
+            vec![
+                "https://site.test/videos".to_owned(),
+                "https://site.test/videos?page=2".to_owned(),
+            ]
+        );
+
+        let sink = CollectSink::new();
+        let stat = provider
+            .discover(&online_source("https://site.test/videos"), &sink)
+            .expect("已抓过的列表页不应再联网");
+        assert_eq!(stat.discovered, 1);
+        assert_eq!(runner.calls().len(), 4, "结构化枚举 1 次 + 首页 + 两页列表；发现阶段命中缓存");
+    }
+
+    const GATE_HTML: &str = r#"
+      <h1>18+</h1>
+      <a href="/age?next=/">我已满 18 岁，进入</a>
+    "#;
+
+    const CATALOG_HTML: &str = r#"
+      <div class="grid">
+        <a class="card" href="/watch/1"><span class="thumb"><img src="/p/1.jpg" alt=""></span><span class="b"><h3>甲</h3></span></a>
+        <a class="card" href="/watch/2"><span class="thumb"><img src="/p/2.jpg" alt=""></span><span class="b"><h3>乙</h3></span></a>
+      </div>
+      <a class="pill" href="/?page=2&amp;q=&amp;sort=">下一页 →</a>
+    "#;
+
+    const CATALOG_PAGE2_HTML: &str = r#"
+      <div class="grid">
+        <a class="card" href="/watch/3"><img src="/p/3.jpg"><div class="home-rows-videos-title">丙</div></a>
+      </div>
+    "#;
+
+    #[test]
+    fn listing_follows_same_site_age_entry_then_paginates() {
+        let runner = Arc::new(FakeRunner::new(vec![
+            FakeOut::Text("Unsupported URL".into()),
+            FakeOut::Dump(GATE_HTML.into()),
+            FakeOut::Dump("<p>ok</p>".into()),
+            FakeOut::Dump(CATALOG_HTML.into()),
+            FakeOut::Dump(CATALOG_PAGE2_HTML.into()),
+        ]));
+        let covers = unique_dir("age-gate");
+        let provider = provider(runner.clone(), covers.clone());
+        let pages = provider
+            .listing_pages("https://site.test/")
+            .expect("确认进入后应读到目录并翻页");
+        assert_eq!(
+            pages,
+            vec![
+                "https://site.test/".to_owned(),
+                "https://site.test/?page=2&q=&sort=".to_owned(),
+            ]
+        );
+
+        let urls: Vec<String> = runner
+            .calls()
+            .into_iter()
+            .filter_map(|(_, args)| args.last().cloned())
+            .collect();
+        assert!(
+            urls.iter().any(|url| url.contains("/age?next=")),
+            "必须访问页面上的同站进入链接，实际为：{urls:?}"
+        );
+        let jar = covers.join("site-cookies").join("site.test.txt");
+        assert!(jar.is_file(), "会话文件应留在该源的封面目录旁");
+        for (_, args) in runner.calls() {
+            assert!(
+                args.windows(2).any(|w| w[0] == "--cookies" && w[1] == jar.to_string_lossy()),
+                "后续请求要带上同一次确认得到的 cookie 文件：{args:?}"
+            );
+        }
+
+        let sink = CollectSink::new();
+        let stat = provider
+            .discover(&online_source("https://site.test/"), &sink)
+            .expect("确认后的目录页应可复用");
+        assert_eq!(stat.discovered, 2);
+        assert_eq!(sink.items()[0].url.as_deref(), Some("https://site.test/watch/1"));
+        assert_eq!(sink.items()[0].title_hint.as_deref(), Some("甲"));
+    }
+
+    #[test]
+    fn cookie_header_only_reads_cookies_the_site_already_stored() {
+        let covers = unique_dir("cookie-header");
+        let provider = provider(Arc::new(FakeRunner::never_called()), covers.clone());
+        assert!(provider.cookie_header("https://site.test/watch/1").is_none());
+        let jar = covers.join("site-cookies").join("site.test.txt");
+        std::fs::create_dir_all(jar.parent().expect("目录")).expect("建 cookie 目录");
+        std::fs::write(
+            &jar,
+            "# Netscape HTTP Cookie File\n.site.test\tTRUE\t/\tFALSE\t0\tage_ok\t1\n",
+        )
+        .expect("写入站点发回的 cookie");
+        assert_eq!(
+            provider.cookie_header("https://site.test/watch/1").as_deref(),
+            Some("age_ok=1")
+        );
+    }
+
+    #[test]
+    fn series_page_lists_episodes_and_skips_paid_ones() {
+        let html = r#"
+          <a class="watch-now" href="/dramas/demo/season-1/episode-1/">立即观看</a>
+          <a class="series-episode-link" data-episode-number="1" data-paid="false" title="开场" href="/dramas/demo/season-1/episode-1/"><span>01</span>开场</a>
+          <a class="series-episode-link" data-episode-number="2" data-paid="true" title="付费集" href="/dramas/demo/season-1/episode-2/">02</a>
+          <a class="series-episode-link" data-episode-number="1" data-paid="false" title="第二季" href="/dramas/demo/season-2/episode-1/">第二季</a>
+        "#;
+        let episodes = parse_series_episodes(html, "https://site.test/dramas/demo/");
+        assert_eq!(episodes.len(), 3);
+        assert_eq!(episodes[0].season, 1);
+        assert_eq!(episodes[0].number, 1);
+        assert_eq!(episodes[0].title, "开场");
+        assert!(!episodes[0].unavailable);
+        assert_eq!(episodes[0].url, "https://site.test/dramas/demo/season-1/episode-1/");
+        assert!(episodes[1].unavailable);
+        assert_eq!(episodes[2].season, 2);
+    }
+
+    #[test]
+    fn playable_page_is_not_treated_as_a_series() {
+        let html = r#"
+          <video src="https://site.test/media/demo/master.m3u8"></video>
+          <a class="series-episode-link" data-episode-number="1" href="/dramas/demo/season-1/episode-1/">1</a>
+          <a class="series-episode-link" data-episode-number="2" href="/dramas/demo/season-1/episode-2/">2</a>
+        "#;
+        assert!(parse_series_episodes(html, "https://site.test/dramas/demo/season-1/episode-1/").is_empty());
+    }
+
+    #[test]
+    fn catalog_card_keeps_episode_count_note() {
+        let html = r#"
+          <a href="https://site.test/dramas/demo/">
+            <img src="/p/1.jpg" alt="海报">
+            <p class="drama-card-title">示例短剧</p>
+            <span>更新至5集</span>
+          </a>
+        "#;
+        let cards = parse_cards(html, "https://site.test/dramas/");
+        assert_eq!(cards.len(), 1);
+        assert_eq!(cards[0].title.as_deref(), Some("示例短剧"));
+        assert_eq!(cards[0].note.as_deref(), Some("更新至5集"));
+    }
+
+    #[test]
+    fn official_playback_url_replaces_bare_playlist_and_keeps_site_cookies() {
+        let html = r#"
+          <section id="player" data-video="ef200f18-d930-4d22-b482-49bb325d60a3" data-price="0"></section>
+          <script type="application/ld+json">{"contentUrl":"https://site.test/media/bare/master.m3u8"}</script>
+        "#;
+        let post = Arc::new(ScriptedJsonPost::new(vec![
+            JsonReply {
+                status: 200,
+                body: "{}".into(),
+                set_cookies: vec!["eden_account=guest; Path=/; Secure; HttpOnly".into()],
+            },
+            JsonReply {
+                status: 200,
+                body: r#"{"url":"https://site.test/media/ef200f18/ver/master.m3u8","expires_at":"soon"}"#.into(),
+                set_cookies: vec![
+                    "eden_play_ef200f18=tok; Path=/media/ef200f18/; Max-Age=900; Secure; HttpOnly".into(),
+                ],
+            },
+        ]));
+        let runner = Arc::new(FakeRunner::new(vec![FakeOut::Dump(html.into())]));
+        let covers = unique_dir("playback-cookies");
+        let provider = provider(runner, covers.clone()).with_json_post(post.clone());
+        let opened = provider.open(&online_item("https://site.test/dramas/demo/season-1/episode-1/")).expect("应拿到播放接口返回的地址");
+        assert_eq!(opened.location, "https://site.test/media/ef200f18/ver/master.m3u8");
+        assert!(opened.location.contains("bare").eq(&false));
+        let cookie = opened.headers.iter().find(|(k, _)| k == "Cookie").map(|(_, v)| v.as_str());
+        assert!(cookie.unwrap_or("").contains("eden_account=guest"), "账户 cookie 要交给播放器");
+        assert!(cookie.unwrap_or("").contains("eden_play_ef200f18=tok"), "播放 cookie 要交给播放器");
+        let calls = post.calls();
+        assert!(calls.iter().any(|url| url.ends_with("/api/account/bootstrap")));
+        assert!(calls.iter().any(|url| url.contains("/api/playback/ef200f18-d930-4d22-b482-49bb325d60a3")));
+        assert!(covers.join("site-cookies").join("site.test.txt").is_file());
+    }
+
+    #[test]
+    fn locked_playback_response_does_not_fall_back_to_the_bare_url() {
+        let html = r#"<section id="player" data-video="aaaaaaaa-1111-2222-3333-444444444444" data-paid="true"></section>
+          <script>{"contentUrl":"https://site.test/media/paid/master.m3u8"}</script>"#;
+        let post = Arc::new(ScriptedJsonPost::new(vec![
+            JsonReply { status: 200, body: "{}".into(), set_cookies: vec!["eden_account=guest; Path=/".into()] },
+            JsonReply { status: 402, body: r#"{"error":"这一集未解锁"}"#.into(), set_cookies: vec![] },
+        ]));
+        let runner = Arc::new(FakeRunner::new(vec![FakeOut::Dump(html.into())]));
+        let provider = provider(runner, unique_dir("playback-locked")).with_json_post(post);
+        let err = provider.open(&online_item("https://site.test/watch/paid")).expect_err("付费集不能播放");
+        assert!(err.reason().contains("未解锁"), "{}", err.reason());
+    }
+
+    #[test]
+    fn page_without_player_id_still_uses_the_direct_media_url() {
+        let html = r#"<script>const source = 'https://cdn.test/show/master.m3u8';</script>"#;
+        let runner = Arc::new(FakeRunner::new(vec![FakeOut::Dump(html.into())]));
+        let post = Arc::new(ScriptedJsonPost::new(vec![]));
+        let provider = provider(runner, unique_dir("direct-still")).with_json_post(post.clone());
+        let opened = provider.open(&online_item("https://site.test/watch/1")).expect("直链站点仍可播");
+        assert_eq!(opened.location, "https://cdn.test/show/master.m3u8");
+        assert!(post.calls().is_empty());
+    }
+
+    #[test]
+    fn relative_watch_video_src_becomes_absolute() {
+        let html = r#"<video src="/s/1.mp4?q=high"></video>"#;
+        assert_eq!(
+            relative_media_url(html, "https://site.test/watch/1").as_deref(),
+            Some("https://site.test/s/1.mp4?q=high")
+        );
+    }
+
+    #[test]
     fn discover_reports_error_when_both_paths_fail() {
         // 两条路径都拿不到东西：结构化枚举解析失败、页面也没落盘
         let runner = Arc::new(FakeRunner::new(vec![
@@ -2241,9 +3631,10 @@ mod tests {
             "open 必须返回本地缓存文件路径（不是远端直链）"
         );
         assert!(ref_.headers.is_empty(), "读本地文件不需要防盗链请求头");
-        assert!(
-            runner.calls().is_empty(),
-            "open 必须零联网：任何前台 yt-dlp 调用都会阻塞主线程（卡死根因）"
+        assert_eq!(
+            runner.calls().len(),
+            1,
+            "找不到直链时只探测一次详情页，然后改为后台下载"
         );
 
         let spawns = runner.spawns();

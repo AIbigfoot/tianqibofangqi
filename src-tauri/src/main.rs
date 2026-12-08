@@ -32,7 +32,7 @@ use cinema_adapters::media_source::{
 use cinema_adapters::mpv::MpvProber;
 use cinema_adapters::thumbs;
 use cinema_adapters::online_site::{
-    DownloadRegistry, DownloadState, OnlineDetail, OnlineSiteProvider,
+    DownloadRegistry, DownloadState, OnlineDetail, OnlineSiteProvider, SeriesEpisode,
 };
 use cinema_adapters::player::MpvPlayerCore;
 use cinema_app::decode_quota::DecodeQuota;
@@ -63,7 +63,8 @@ use cinema_domain::tagging::{
 use cinema_infra::db::Database;
 use cinema_infra::now_ms;
 use cinema_infra::repo::{
-    CachedHighlight, CommentedItem, MediaItemRepo, MediaSourceRepo, MetadataRepo, SourceRootRepo,
+    CachedHighlight, CommentedItem, MediaItemRepo, MediaSourceRepo, MetadataRepo, PlaybackRepo,
+    SourceRootRepo,
 };
 use cinema_infra::subtitle_repo::SettingRepo;
 use cinema_infra::tag_repo::{DimensionRepo, ItemTagRepo, SearchIndexRepo, TagRepo};
@@ -264,6 +265,8 @@ struct ItemView {
     missing: bool,
     /// 有真实封面可展示（在线站点源抓到的封面；本地源一律为 false，由前端生成占位图）。
     has_poster: bool,
+    /// 目录卡片上的集数说明，例如「更新至18集」。
+    episode_note: Option<String>,
     /// 在线源条目的保存状态：`online` | `downloaded` | `downloading`。本地条目为 `None`。
     download_state: Option<String>,
 }
@@ -1109,66 +1112,41 @@ fn ytdlp_path() -> std::result::Result<PathBuf, String> {
     })
 }
 
-/// 一次联网导入最多展开的页数上限：防误填页码，把一次导入拖成几小时。
-const MAX_IMPORT_PAGES: u32 = 300;
-
-/// 去掉 URL 里的分页参数 `page`，用于派生源身份与源地址。
-///
-/// 同一搜索页的第 1 页与第 3 页是同一批内容的不同页，不应各登记成一个源；
-/// 因此源 id 与源地址都基于去掉 `page` 的地址，其它查询参数与锚点原样保留。
-fn strip_page_param(url: &str) -> String {
-    let (head, frag) = match url.find('#') {
-        Some(i) => (&url[..i], &url[i..]),
-        None => (url, ""),
-    };
-    let Some(q) = head.find('?') else {
-        return url.to_owned();
-    };
-    let (path, query) = head.split_at(q);
-    let kept: Vec<&str> = query[1..]
-        .split('&')
-        .filter(|part| !part.is_empty() && *part != "page" && !part.starts_with("page="))
-        .collect();
-    if kept.is_empty() {
-        format!("{path}{frag}")
-    } else {
-        format!("{path}?{}{frag}", kept.join("&"))
-    }
+/// 网站地址的主机名（小写、去掉端口与账号）。
+fn http_host(url: &str) -> String {
+    let rest = url.split("://").nth(1).unwrap_or("");
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let host = authority.rsplit('@').next().unwrap_or(authority);
+    host.split(':').next().unwrap_or(host).trim().to_ascii_lowercase()
 }
 
-/// 生成某一页的地址：已有 `page=` 就替换取值，没有就追加，保留其它查询参数与锚点。
-fn page_url(base: &str, page: u32) -> String {
-    let (head, frag) = match base.find('#') {
-        Some(i) => (&base[..i], &base[i..]),
-        None => (base, ""),
-    };
-    let (path, query) = match head.find('?') {
-        Some(i) => head.split_at(i),
-        None => (head, ""),
-    };
-    let mut parts: Vec<String> = if query.is_empty() {
-        Vec::new()
+/// 一个网站只对应一个源：`https://host`，不带路径和页码。
+fn site_origin(url: &str) -> std::result::Result<String, String> {
+    let scheme = if url.starts_with("https://") {
+        "https"
+    } else if url.starts_with("http://") {
+        "http"
     } else {
-        query[1..]
-            .split('&')
-            .filter(|part| !part.is_empty())
-            .map(str::to_owned)
-            .collect()
+        return Err("请填写以 http:// 或 https:// 开头的网站地址".into());
     };
-    let mut replaced = false;
-    for part in parts.iter_mut() {
-        if part == "page" || part.starts_with("page=") {
-            *part = format!("page={page}");
-            replaced = true;
-        }
+    let host = http_host(url);
+    if host.is_empty() {
+        return Err("请填写完整的网站地址".into());
     }
-    if !replaced {
-        parts.push(format!("page={page}"));
-    }
-    format!("{path}?{}{frag}", parts.join("&"))
+    Ok(format!("{scheme}://{host}"))
 }
 
-/// 由列表页 URL 派生源显示名：取主机名（如 `hanime1.me`），失败则回落到原 URL。
+/// 同一主机上已经有的在线源。再次添加或刷新时沿用它的 id，避免进度被拆成两个源。
+fn existing_online_source(state: &AppState, origin: &str) -> std::result::Result<Option<MediaSource>, String> {
+    let host = http_host(origin);
+    let db = state.db.lock().map_err(|_| "数据库锁不可用".to_string())?;
+    let sources = MediaSourceRepo::list(db.conn()).map_err(|e| e.to_string())?;
+    Ok(sources.into_iter().find(|src| {
+        src.kind == SourceKind::OnlineSite && http_host(&src.location) == host
+    }))
+}
+
+/// 由网站地址派生源显示名：取主机名（如 `hanime1.me`），失败则回落到原 URL。
 fn site_label(url: &str) -> String {
     let rest = url.split("://").nth(1).unwrap_or(url);
     let host = rest
@@ -2849,77 +2827,45 @@ struct OnlineImportView {
     failed_pages: Vec<u32>,
 }
 
-/// 添加或刷新在线源：把列表页登记进片库，同步标题、封面与详情，不下载完整视频。
+/// 添加或刷新在线源：粘贴网站地址后自动找目录、翻页，同步标题、封面与详情。
 ///
-/// 给出 `start_page` / `end_page` 时按页码翻页，条目仍登记到**同一个源**
-/// （源 id 由去掉 `page` 参数的地址派生）；不给出时只读取地址这一页。
-///
-/// 同一 URL 再次调用会命中同一源 id 并幂等合并条目。观看进度、标签和已经
+/// 不下载完整视频。同一个网站再次添加或刷新会命中同一源，观看进度、标签和已经
 /// 「下载保存」的文件都保留。封面按文件是否存在决定是否重抓。
 ///
-/// yt-dlp 缺失时**在开子进程之前**就返回可读提示。枚举列表页可能较久，
+/// yt-dlp 缺失时**在开子进程之前**就返回可读提示。解析网站可能较久，
 /// 放到后台线程，避免窗口无响应。
 #[tauri::command]
-async fn online_import(
-    app: AppHandle,
-    url: String,
-    start_page: Option<u32>,
-    end_page: Option<u32>,
-) -> std::result::Result<OnlineImportView, String> {
+async fn online_import(app: AppHandle, url: String) -> std::result::Result<OnlineImportView, String> {
     tauri::async_runtime::spawn_blocking(move || {
         let state = app.state::<AppState>();
-        online_import_inner(&state, url, start_page, end_page)
+        online_import_inner(&state, url)
     })
     .await
     .map_err(|e| e.to_string())?
 }
 
-fn online_import_inner(
-    state: &AppState,
-    url: String,
-    start_page: Option<u32>,
-    end_page: Option<u32>,
-) -> std::result::Result<OnlineImportView, String> {
+fn online_import_inner(state: &AppState, url: String) -> std::result::Result<OnlineImportView, String> {
     let raw = url.trim().to_string();
-    if !raw.starts_with("http://") && !raw.starts_with("https://") {
-        return Err("请填写以 http(s) 开头的列表页地址".into());
-    }
-
-    // 源身份与源地址都不带分页参数：翻页导入的是同一个源的不同页
-    let base = strip_page_param(&raw);
-    let pages: Vec<(Option<u32>, String)> = match (start_page, end_page) {
-        (None, None) => vec![(None, raw.clone())],
-        (start, end) => {
-            let start = start.unwrap_or(1).max(1);
-            let end = end.unwrap_or(start);
-            if end < start {
-                return Err("结束页不能小于起始页".into());
-            }
-            if end - start + 1 > MAX_IMPORT_PAGES {
-                return Err(format!("一次最多展开 {MAX_IMPORT_PAGES} 页，请缩小页码范围"));
-            }
-            (start..=end)
-                .map(|page| {
-                    // 第 1 页直接用原地址：站点未必接受显式的 page=1
-                    let target = if page == 1 {
-                        base.clone()
-                    } else {
-                        page_url(&base, page)
-                    };
-                    (Some(page), target)
-                })
-                .collect()
-        }
-    };
+    let origin = site_origin(&raw)?;
 
     let ytdlp = ytdlp_path()?;
     let covers = poster_dir()?;
+    let provider = OnlineSiteProvider::new(ytdlp, covers, streams_dir()?, Arc::clone(&state.downloads));
+    // 从用户粘贴的那一页出发：首页则自己找目录，站内页则直接解析并翻页。
+    let pages = provider.listing_pages(&raw).map_err(|e| e.reason().to_string())?;
 
+    let existing = existing_online_source(state, &origin)?;
     let src = MediaSource {
-        id: source_id_for(&base),
+        id: existing
+            .as_ref()
+            .map(|src| src.id.clone())
+            .unwrap_or_else(|| source_id_for(&origin)),
         kind: SourceKind::OnlineSite,
-        name: site_label(&base),
-        location: base.clone(),
+        name: existing
+            .as_ref()
+            .map(|src| src.name.clone())
+            .unwrap_or_else(|| site_label(&origin)),
+        location: origin,
         exclude_rules: None,
         state: SourceState::Idle,
         last_scan_at: None,
@@ -2929,15 +2875,14 @@ fn online_import_inner(
         MediaSourceRepo::upsert(db.conn(), &src).map_err(|e| e.to_string())?;
     }
 
-    let provider = OnlineSiteProvider::new(ytdlp, covers, streams_dir()?, Arc::clone(&state.downloads));
     let mut discovered = 0u64;
     let mut stored = 0u64;
     let mut probed = 0u64;
     let mut succeeded = 0u64;
-    let mut failed_pages: Vec<u32> = Vec::new();
+    let failed_pages: Vec<u32> = Vec::new();
     let mut first_error: Option<String> = None;
 
-    for (page_no, target) in &pages {
+    for target in &pages {
         // 每页都换成一个同 id、只在 location 上不同的临时源：条目 id 由详情页地址
         // 派生，所以跨页重复的条目会幂等合并，不会因为翻页产生第二份
         let page_src = MediaSource {
@@ -2952,9 +2897,6 @@ fn online_import_inner(
                 succeeded += 1;
             }
             Err(err) => {
-                if let Some(page) = page_no {
-                    failed_pages.push(*page);
-                }
                 if first_error.is_none() {
                     first_error = Some(err.reason().to_string());
                 }
@@ -2983,7 +2925,7 @@ fn online_import_inner(
         MediaSourceRepo::upsert(db.conn(), &restore).map_err(|e| e.to_string())?;
     }
     if succeeded == 0 {
-        return Err(first_error.unwrap_or_else(|| "未能读取该列表页".to_string()));
+        return Err(first_error.unwrap_or_else(|| "未能解析该网站".to_string()));
     }
     state
         .store
@@ -2993,11 +2935,8 @@ fn online_import_inner(
     // 导入成功就顺手在后台把每一页的封面各抓一遍：封面来自列表页卡片，
     // 与条目枚举共用同一页抓取，因此此刻抓最省事；用户若只是「导入完就退出」，
     // 封面也不会等到下次浏览才补
-    spawn_cover_fetch_pages(
-        &state,
-        &src,
-        pages.iter().map(|(_, target)| target.clone()).collect(),
-    );
+    let page_count = pages.len() as u32;
+    spawn_cover_fetch_pages(&state, &src, pages);
 
     // 列表页只给标题与详情页地址：字段、评论与截图在后台逐条补齐，不阻塞本次导入
     spawn_online_scrape(&state, &src.id);
@@ -3008,7 +2947,7 @@ fn online_import_inner(
         discovered,
         stored,
         probed,
-        pages: pages.len() as u32,
+        pages: page_count,
         failed_pages,
     })
 }
@@ -4112,6 +4051,7 @@ fn search_items(
             missing: missing.contains(item.id.as_str()),
             has_poster,
             download_state,
+            episode_note: episode_note_of(item.overview.as_deref()),
         });
     }
     Ok(out)
@@ -6298,6 +6238,118 @@ async fn scrape_missing(
     .map_err(|e| format!("批量刮削异常中止：{e}"))?
 }
 
+fn episode_note_of(overview: Option<&str>) -> Option<String> {
+    let text = overview?.trim();
+    if text.chars().count() <= 16 && text.contains('集') {
+        Some(text.to_owned())
+    } else {
+        None
+    }
+}
+
+fn episode_item_id(stable_key: &str) -> ItemId {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in stable_key.as_bytes() {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    ItemId(format!("it-{hash:016x}"))
+}
+
+/// 一部剧的一集。`item_id` 为空表示页面标明未解锁，不能播放。
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct EpisodeView {
+    item_id: Option<String>,
+    season: u32,
+    number: u32,
+    title: String,
+    unavailable: bool,
+    position_ms: i64,
+    watched: bool,
+}
+
+/// 读取一部剧的公开选集，并把可播放的各集登记成隐藏条目，方便按集记进度。
+///
+/// 单集可播放页返回空列表，海报墙和播放保持原样。
+#[tauri::command]
+fn series_outline(
+    state: State<'_, AppState>,
+    item_id: String,
+) -> std::result::Result<Vec<EpisodeView>, String> {
+    let (item, src) = load_item(&state, &item_id)?;
+    if src.kind != SourceKind::OnlineSite {
+        return Ok(Vec::new());
+    }
+    let page = item.url.clone().or(item.detail_url.clone()).unwrap_or_default();
+    if page.is_empty() {
+        return Ok(Vec::new());
+    }
+    let (Ok(ytdlp), Ok(covers), Ok(streams)) = (ytdlp_path(), poster_dir(), streams_dir()) else {
+        return Ok(Vec::new());
+    };
+    let provider = OnlineSiteProvider::new(ytdlp, covers, streams, Arc::clone(&state.downloads));
+    let episodes = provider
+        .series_episodes(&page)
+        .map_err(|err| err.reason().to_string())?;
+    if episodes.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut out = Vec::with_capacity(episodes.len());
+    let db = state.db.lock().map_err(|_| "数据库锁不可用".to_string())?;
+    for episode in episodes {
+        out.push(episode_view(&db, &item, &src, &episode)?);
+    }
+    Ok(out)
+}
+
+fn episode_view(
+    db: &cinema_infra::db::Database,
+    parent: &MediaItem,
+    src: &MediaSource,
+    episode: &SeriesEpisode,
+) -> std::result::Result<EpisodeView, String> {
+    if episode.unavailable {
+        return Ok(EpisodeView {
+            item_id: None,
+            season: episode.season,
+            number: episode.number,
+            title: episode.title.clone(),
+            unavailable: true,
+            position_ms: 0,
+            watched: false,
+        });
+    }
+    let stable_key = format!("{}|{}", src.id.as_str(), episode.url.trim_end_matches('/'));
+    let id = episode_item_id(&stable_key);
+    let title = if episode.title.starts_with('第') {
+        episode.title.clone()
+    } else {
+        format!("第{}集 {}", episode.number, episode.title)
+    };
+    let saved = MediaItemRepo::upsert_episode(
+        db.conn(),
+        &id,
+        &parent.id,
+        &src.id,
+        &stable_key,
+        &episode.url,
+        &title,
+    )
+    .map_err(|err| err.to_string())?;
+    let progress = PlaybackRepo::get(db.conn(), &saved).map_err(|err| err.to_string())?;
+    let watched = PlaybackRepo::is_watched(db.conn(), &saved).map_err(|err| err.to_string())?;
+    Ok(EpisodeView {
+        item_id: Some(saved.as_str().to_string()),
+        season: episode.season,
+        number: episode.number,
+        title,
+        unavailable: false,
+        position_ms: progress.map(|row| row.position_ms).unwrap_or(0),
+        watched,
+    })
+}
+
 /// 条目详情：元数据 + 截图 + 十条高赞短评 + 五类标签。
 #[tauri::command]
 fn item_detail(
@@ -7007,6 +7059,7 @@ fn main() {
             pause_online_downloads,
             resume_online_downloads,
             item_detail,
+            series_outline,
             series_peers,
             item_screenshot,
             fill_screenshots,

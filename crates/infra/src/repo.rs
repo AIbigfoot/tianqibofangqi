@@ -388,6 +388,48 @@ impl MediaItemRepo {
         Ok(ItemId(id))
     }
 
+    /// 把一集登记在某部剧下面。片库列表不展示它，进度按这一集的 id 保存。
+    ///
+    /// 再次刷新只更新标题和地址，不碰观看进度。
+    pub fn upsert_episode(
+        conn: &Connection,
+        id: &ItemId,
+        parent_id: &ItemId,
+        source_id: &SourceId,
+        stable_key: &str,
+        url: &str,
+        title: &str,
+    ) -> Result<ItemId> {
+        let ts = now_ms();
+        let saved: String = conn.query_row(
+            "INSERT INTO media_item (
+                 id, source_id, stable_key, rel_path, url, title, year, duration_ms, rating,
+                 overview, poster_id, size_bytes, mtime, identify_state, meta_state, field_locks,
+                 missing_at, created_at, updated_at, parent_id
+             ) VALUES (?1, ?2, ?3, NULL, ?4, ?5, NULL, NULL, NULL,
+                       NULL, NULL, NULL, NULL, 'pending', 'pending_fill', NULL,
+                       NULL, ?6, ?6, ?7)
+             ON CONFLICT(stable_key) DO UPDATE SET
+                 url = excluded.url,
+                 title = excluded.title,
+                 parent_id = excluded.parent_id,
+                 missing_at = NULL,
+                 updated_at = excluded.updated_at
+             RETURNING id",
+            params![
+                id.as_str(),
+                source_id.as_str(),
+                stable_key,
+                url,
+                title,
+                ts,
+                parent_id.as_str()
+            ],
+            |row| row.get(0),
+        )?;
+        Ok(ItemId(saved))
+    }
+
     pub fn get(conn: &Connection, id: &ItemId) -> Result<Option<MediaItem>> {
         let found = conn
             .query_row(
@@ -403,11 +445,11 @@ impl MediaItemRepo {
     pub fn list(conn: &Connection, source_id: Option<&SourceId>) -> Result<Vec<MediaItem>> {
         let (sql, args): (String, Vec<String>) = match source_id {
             Some(id) => (
-                format!("SELECT {ITEM_COLUMNS} FROM media_item WHERE source_id = ?1 ORDER BY id"),
+                format!("SELECT {ITEM_COLUMNS} FROM media_item WHERE source_id = ?1 AND parent_id IS NULL ORDER BY id"),
                 vec![id.0.clone()],
             ),
             None => (
-                format!("SELECT {ITEM_COLUMNS} FROM media_item ORDER BY id"),
+                format!("SELECT {ITEM_COLUMNS} FROM media_item WHERE parent_id IS NULL ORDER BY id"),
                 Vec::new(),
             ),
         };
@@ -611,14 +653,18 @@ impl MediaItemRepo {
     }
 
     pub fn count(conn: &Connection) -> Result<u64> {
-        let n: i64 = conn.query_row("SELECT count(*) FROM media_item", params![], |row| row.get(0))?;
+        let n: i64 = conn.query_row(
+            "SELECT count(*) FROM media_item WHERE parent_id IS NULL",
+            params![],
+            |row| row.get(0),
+        )?;
         Ok(n as u64)
     }
 
     /// 某源下的条目数（「库管理」列源时展示，也让用户判断清除的影响面）。
     pub fn count_by_source(conn: &Connection, source_id: &SourceId) -> Result<u64> {
         let n: i64 = conn.query_row(
-            "SELECT count(*) FROM media_item WHERE source_id = ?1",
+            "SELECT count(*) FROM media_item WHERE source_id = ?1 AND parent_id IS NULL",
             params![source_id.as_str()],
             |row| row.get(0),
         )?;
@@ -633,7 +679,7 @@ impl MediaItemRepo {
     ) -> Result<Vec<(String, String)>> {
         let mut stmt = conn.prepare(
             "SELECT id, title FROM media_item
-             WHERE source_id = ?1
+             WHERE source_id = ?1 AND parent_id IS NULL
              ORDER BY updated_at DESC
              LIMIT ?2",
         )?;
@@ -660,7 +706,7 @@ impl MediaItemRepo {
     ) -> Result<Vec<(String, String)>> {
         let sql = if present {
             "SELECT m.id, m.title FROM media_item m
-             WHERE m.source_id = ?1 AND EXISTS (
+             WHERE m.source_id = ?1 AND m.parent_id IS NULL AND EXISTS (
                SELECT 1 FROM item_tag it
                JOIN tag t ON t.id = it.tag_id
                WHERE it.item_id = m.id AND t.dimension_id = ?2 AND t.name = ?3
@@ -669,7 +715,7 @@ impl MediaItemRepo {
              LIMIT ?4"
         } else {
             "SELECT m.id, m.title FROM media_item m
-             WHERE m.source_id = ?1 AND NOT EXISTS (
+             WHERE m.source_id = ?1 AND m.parent_id IS NULL AND NOT EXISTS (
                SELECT 1 FROM item_tag it
                JOIN tag t ON t.id = it.tag_id
                WHERE it.item_id = m.id AND t.dimension_id = ?2 AND t.name = ?3
