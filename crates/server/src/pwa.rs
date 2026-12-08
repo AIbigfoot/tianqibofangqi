@@ -1,8 +1,8 @@
 //! 内嵌手机/平板响应式 PWA 与客厅无线遥控器前端资源（单文件零构建依赖）。
 
 pub const PWA_MANIFEST: &str = r##"{
-  "name": "AI Cinema 影院终端",
-  "short_name": "AI Cinema",
+  "name": "Nior · Private Cinema",
+  "short_name": "Nior",
   "start_url": "/",
   "display": "standalone",
   "background_color": "#0b0d14",
@@ -18,7 +18,7 @@ pub const PWA_HTML: &str = r##"<!DOCTYPE html>
 <meta name="apple-mobile-web-app-capable" content="yes" />
 <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
 <link rel="manifest" href="/manifest.webmanifest" />
-<title>AI Cinema · 移动影院 & 客厅遥控</title>
+<title>Nior · 移动影院 & 客厅遥控</title>
 <style>
   :root {
     --bg: #0a0c12;
@@ -123,7 +123,10 @@ pub const PWA_HTML: &str = r##"<!DOCTYPE html>
 </head>
 <body>
 <header>
-  <div class="logo">🎬 AI Cinema</div>
+  <div class="logo" style="display:flex;align-items:center;gap:7px;">
+    <svg viewBox="0 0 64 64" width="22" height="22" fill="none"><rect x="2" y="2" width="60" height="60" rx="15" fill="#181b26"/><path d="M16 48V18C16 16.9 16.9 16 18 16H22.2L42 40.5V28H48V46C48 47.1 47.1 48 46 48H41.8L22 23.5V48H16Z" fill="#F8FAFC"/><circle cx="45" cy="18.5" r="5" fill="#EF4444"/></svg>
+    <span>Nior</span>
+  </div>
   <input id="q" class="search" type="search" placeholder="搜索片名、番号、标签..." />
   <button id="pinBtn" class="pill" title="设置配对 PIN">🔑 PIN</button>
 </header>

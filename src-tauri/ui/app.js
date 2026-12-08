@@ -5864,8 +5864,13 @@ function toggleSelectMode() {
 function applyView() {
   const stageOn = inMulti && !browsingLibrary;
   const consoleMode = consoleShown();
-  // 主机层与经典界面互斥：显示主机层时整层隐藏经典 chrome（播放中主机层不可见）
-  els['console'].classList.toggle('hidden', !consoleMode);
+  // 主机层与经典界面互斥：若挂载了 Vue 3 主机模式 2.0，则由其全权接管 10-Foot 舞台
+  if (window.__CINEMA_VUE__ && window.__CINEMA_VUE__.handlesConsole) {
+    els['console'].classList.add('hidden');
+    window.__CINEMA_VUE__.setConsoleMode(consoleMode);
+  } else {
+    els['console'].classList.toggle('hidden', !consoleMode);
+  }
   els.topbar.classList.toggle('hidden', consoleMode);
   els.searchbar.classList.toggle('hidden', stageOn || consoleMode);
   els.library.classList.toggle('hidden', stageOn || consoleMode);
@@ -7586,8 +7591,8 @@ function onConsoleKey(event) {
   if (modalOpen()) {
     return; // 弹层存在时把键盘交给弹层，不改现有二选一语义
   }
-  if (!consoleShown()) {
-    return; // 播放中主机层已隐藏，键盘交还给经典界面
+  if (!consoleShown() || (window.__CINEMA_VUE__ && window.__CINEMA_VUE__.handlesConsole)) {
+    return; // 播放中或由 Vue 3 主机模式 2.0 接管时，跳过遗留键盘逻辑
   }
   if (event.key === 'Escape' && !els['c-settings-panel'].classList.contains('hidden')) {
     event.preventDefault();
@@ -8231,6 +8236,12 @@ async function initPrivacyAndHwdec() {
   window.__CINEMA_LEGACY_ACTIONS__ = {
     onCardClick(item) {
       onCardClick(item);
+    },
+    onPlayItemDirect(itemId, startMs, item) {
+      void play(itemId, startMs || 0, item || items.find((it) => it.id === itemId));
+    },
+    onExitConsole() {
+      exitConsole();
     },
     onCardHoverStart(item, cardEl) {
       if (selectMode) return;

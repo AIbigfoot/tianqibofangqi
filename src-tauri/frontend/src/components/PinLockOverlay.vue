@@ -60,8 +60,14 @@ async function submitUnlock() {
       aria-label="应用已锁定"
     >
       <div class="pin-lock-card">
-        <div class="pin-lock-icon">🔒</div>
-        <h3>影院已锁定</h3>
+        <div class="pin-lock-icon" style="display:flex;justify-content:center">
+          <svg viewBox="0 0 64 64" width="44" height="44" fill="none">
+            <rect x="2" y="2" width="60" height="60" rx="15" fill="#111318" />
+            <path d="M16 48V18C16 16.9 16.9 16 18 16H22.2L42 40.5V28H48V46C48 47.1 47.1 48 46 48H41.8L22 23.5V48H16Z" fill="#F8FAFC" />
+            <circle cx="45" cy="18.5" r="5" fill="#EF4444" />
+          </svg>
+        </div>
+        <h3>Nior 已锁定</h3>
         <p class="muted">请输入 4–8 位 PIN 码解锁继续观看</p>
         <input
           ref="inputRef"

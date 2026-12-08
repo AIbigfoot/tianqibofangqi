@@ -1,6 +1,6 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
-  "productName": "AI Cinema",
+  "productName": "Nior",
   "version": "1.0.0",
   "identifier": "com.cinema.desktop",
   "build": {
@@ -11,7 +11,7 @@
     "windows": [
       {
         "label": "main",
-        "title": "AI智能家庭影院",
+        "title": "Nior",
         "width": 1280,
         "height": 800,
         "resizable": true

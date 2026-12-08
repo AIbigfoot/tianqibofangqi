@@ -570,3 +570,92 @@ export const v1Api = {
 
   checkAppUpdate: () => tauriInvoke<AppUpdateView>('check_app_update'),
 };
+
+// ---------------------------------------------------------------------------
+// Nior Console Mode 2.0 专属接口（推荐看点 / 详情 / 维度 / 片源）
+// ---------------------------------------------------------------------------
+
+export interface RecommendItemView {
+  itemId: string;
+  title: string;
+  code: string | null;
+  rating: number | null;
+  hasPoster: boolean;
+  highlight: string;
+  likes: number;
+  comments: number;
+  sources: number;
+  source: string;
+}
+
+export interface RecommendView {
+  items: RecommendItemView[];
+  llm: boolean;
+  requested: boolean;
+  message: string | null;
+}
+
+export interface ItemDetailView {
+  id: string;
+  title: string;
+  code: string | null;
+  releaseDate: string | null;
+  durationMs: number | null;
+  rating: number | null;
+  detailUrl: string | null;
+  hasPoster: boolean;
+  screenshots: string[];
+  comments: Array<{
+    author: string | null;
+    score: number | null;
+    content: string;
+    likes: number;
+    postedAt: string | null;
+  }>;
+  categories: string[];
+  series: string[];
+  maker: string[];
+  director: string[];
+  actors: string[];
+  hasTrailer: boolean;
+  trailerUrl: string | null;
+  online: boolean;
+  downloaded: boolean;
+  scrapeState: string;
+  scrapeError: string | null;
+}
+
+export interface DimensionView {
+  id: string;
+  label: string;
+  selector: string;
+  source: string;
+  order: number;
+  editable: boolean;
+  lockable: boolean;
+}
+
+export interface TagUsageView {
+  id: string;
+  name: string;
+  count: number;
+}
+
+export interface SourceView {
+  id: string;
+  name: string;
+  location: string;
+  kind: string;
+  state: string;
+  itemCount: number;
+}
+
+export const consoleApi = {
+  recommendHighlights: (limit = 12, refresh = false) =>
+    tauriInvoke<RecommendView>('recommend_highlights', { limit, refresh }),
+  itemDetail: (itemId: string) => tauriInvoke<ItemDetailView>('item_detail', { itemId }),
+  listDimensions: () => tauriInvoke<DimensionView[]>('list_dimensions'),
+  listDimensionTags: (dimensionId: string) =>
+    tauriInvoke<TagUsageView[]>('list_dimension_tags', { dimensionId }),
+  listSources: () => tauriInvoke<SourceView[]>('list_sources'),
+};

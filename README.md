@@ -1,4 +1,4 @@
-# AI 智能家庭影院（AI Cinema / `tianqibofangqi`）
+# Nior — Private Cinema (`tianqibofangqi`)
 
 > **Rust 四层六边形核心 + Tauri v2 + 原生 `libmpv` GPU 硬解引擎 + 多屏同播 + F10 主机大屏模式**  
 > 为本地海量片库与多源视听爱好者打造的原生桌面私人超级影院。

@@ -34,6 +34,8 @@ interface TauriGlobal {
 }
 
 interface CinemaVueBridge {
+  handlesConsole: boolean;
+  setConsoleMode: (active: boolean) => void;
   setWallItems: (items: import('./api/cinema').ItemView[], total: number) => void;
   setWallSize: (size: 'large' | 'mid' | 'small') => void;
   setSelectMode: (on: boolean, selectedIds: string[]) => void;
@@ -52,6 +54,8 @@ declare global {
     __CINEMA_VUE__?: CinemaVueBridge;
     __CINEMA_LEGACY_ACTIONS__?: {
       onCardClick: (item: import('./api/cinema').ItemView) => void;
+      onPlayItemDirect: (itemId: string, startMs: number, item?: import('./api/cinema').ItemView) => void;
+      onExitConsole: () => void;
       onCardHoverStart: (item: import('./api/cinema').ItemView, cardEl: HTMLElement) => void;
       onCardHoverLeave: () => void;
       onToggleSelect: (itemId: string) => void;
