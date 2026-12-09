@@ -589,47 +589,53 @@ pub fn subtitle_set_display(
 }
 
 #[tauri::command]
-pub fn subtitle_poll(
-    state: State<'_, AppState>,
+pub async fn subtitle_poll(
+    app: tauri::AppHandle,
     slot: Option<u32>,
 ) -> std::result::Result<SubtitlePollView, String> {
-    let mut runtime = state
-        .subtitles
-        .lock()
-        .map_err(|_| "实时字幕状态锁不可用".to_string())?;
-    let ctx = match slot {
-        Some(slot) => runtime.slot(slot),
-        None => runtime.main(),
-    };
+    use tauri::Manager;
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        let mut runtime = state
+            .subtitles
+            .lock()
+            .map_err(|_| "实时字幕状态锁不可用".to_string())?;
+        let ctx = match slot {
+            Some(slot) => runtime.slot(slot),
+            None => runtime.main(),
+        };
 
-    // 先查水位（降级动作由 check_watermark 返回），再拉取引擎事件
-    let degrade = ctx.service.check_watermark();
-    let views = ctx.service.poll();
-    let target_lang = ctx.target_lang.clone();
+        // 先查水位（降级动作由 check_watermark 返回），再拉取引擎事件
+        let degrade = ctx.service.check_watermark();
+        let views = ctx.service.poll();
+        let target_lang = ctx.target_lang.clone();
 
-    let mut events = Vec::new();
-    if let Some(action) = degrade_tag(degrade) {
-        events.push(SubtitleEventView {
-            action: Some(action.to_owned()),
-            ..empty_event("degraded")
-        });
-    }
-    events.extend(
-        views
-            .into_iter()
-            .map(|view| event_view(view, target_lang.as_deref())),
-    );
+        let mut events = Vec::new();
+        if let Some(action) = degrade_tag(degrade) {
+            events.push(SubtitleEventView {
+                action: Some(action.to_owned()),
+                ..empty_event("degraded")
+            });
+        }
+        events.extend(
+            views
+                .into_iter()
+                .map(|view| event_view(view, target_lang.as_deref())),
+        );
 
-    let status = ctx.service.status();
-    Ok(SubtitlePollView {
-        state: state_tag(status.state).to_owned(),
-        display: display_tag(status.display).to_owned(),
-        quality: status.quality.map(|l| quality_tag(l).to_owned()),
-        failure: status.failure,
-        paused_for_resources: status.paused_for_resources,
-        cue_count: status.cue_count as i64,
-        events,
+        let status = ctx.service.status();
+        Ok(SubtitlePollView {
+            state: state_tag(status.state).to_owned(),
+            display: display_tag(status.display).to_owned(),
+            quality: status.quality.map(|l| quality_tag(l).to_owned()),
+            failure: status.failure,
+            paused_for_resources: status.paused_for_resources,
+            cue_count: status.cue_count as i64,
+            events,
+        })
     })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]

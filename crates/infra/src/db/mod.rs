@@ -42,10 +42,17 @@ impl Database {
         Ok(db)
     }
 
-    /// WAL + 外键 + 适度同步（架构 §8 指定 SQLite + WAL）。
+    /// WAL + 外键 + 适度同步 + 64MB 页缓存 + 256MB mmap + 内存临时表（架构 §8）。
     fn configure(&self) -> Result<()> {
-        self.conn
-            .execute_batch("PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON; PRAGMA synchronous=NORMAL;")?;
+        self.conn.execute_batch(
+            "PRAGMA journal_mode=WAL;
+             PRAGMA foreign_keys=ON;
+             PRAGMA synchronous=NORMAL;
+             PRAGMA cache_size=-65536;
+             PRAGMA mmap_size=268435456;
+             PRAGMA temp_store=MEMORY;
+             PRAGMA busy_timeout=5000;",
+        )?;
         Ok(())
     }
 

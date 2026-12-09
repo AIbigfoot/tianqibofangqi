@@ -65,7 +65,7 @@ const rowVirtualizerOptions = computed(() => ({
   count: rowCount.value,
   getScrollElement: scrollElementGetter,
   estimateSize: () => estimatedRowHeight.value,
-  overscan: 4,
+  overscan: 2,
 }));
 
 const rowVirtualizer = useVirtualizer(rowVirtualizerOptions);

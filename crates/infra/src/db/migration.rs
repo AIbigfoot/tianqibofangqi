@@ -94,6 +94,11 @@ pub const MIGRATIONS: &[Migration] = &[
         name: "0013_ai_multimodal",
         sql: include_str!("../../migrations/0013_ai_multimodal.sql"),
     },
+    Migration {
+        version: 14,
+        name: "0014_perf_indexes",
+        sql: include_str!("../../migrations/0014_perf_indexes.sql"),
+    },
 ];
 
 /// 旧库自愈：`0003_metadata` 曾被改写成最终形态，但已登记 version=3 的库不会重跑，

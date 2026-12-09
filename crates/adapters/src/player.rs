@@ -378,7 +378,11 @@ impl MpvPlayerCore {
         self.tap
             .lock()
             .ok()
-            .and_then(|guard| guard.as_ref().map(|state| Arc::clone(&state.inst)))
+            .and_then(|guard| {
+                guard
+                    .as_ref()
+                    .and_then(|state| state.inst.as_ref().map(Arc::clone))
+            })
     }
 
     /// 取或惰性创建抽取实例；任一步失败返回 `None`（不 panic）。
@@ -421,7 +425,7 @@ impl MpvPlayerCore {
         }
 
         Some(TapState {
-            inst: Arc::new(inst),
+            inst: Some(Arc::new(inst)),
             file,
             cursor: Arc::new(AtomicU64::new(0)),
             pending: Arc::new(Mutex::new(Vec::new())),
@@ -569,9 +573,10 @@ impl PlayerCore for MpvPlayerCore {
         let state = self.ensure_tap()?;
         Some(Box::new(MpvPcmTap {
             file: state.file.clone(),
+            reader: Mutex::new(None),
             cursor: Arc::clone(&state.cursor),
             pending: Arc::clone(&state.pending),
-            _inst: Arc::clone(&state.inst),
+            _state: state,
         }))
     }
 
@@ -621,10 +626,21 @@ fn unique_tap_path() -> PathBuf {
 
 /// 抽取实例的共享状态：实例、PCM 文件、读取游标与遗留的奇数尾字节。
 struct TapState {
-    inst: Arc<MpvInstance>,
+    inst: Option<Arc<MpvInstance>>,
     file: PathBuf,
     cursor: Arc<AtomicU64>,
     pending: Arc<Mutex<Vec<u8>>>,
+}
+
+impl Drop for TapState {
+    fn drop(&mut self) {
+        // Windows 上必须先销毁 mpv 实例释放 PCM 文件句柄，才能成功删除临时文件
+        if let Some(inst) = self.inst.take() {
+            let _ = inst.command(&["stop"]);
+            drop(inst);
+        }
+        let _ = std::fs::remove_file(&self.file);
+    }
 }
 
 /// 从 `ao=pcm` 写出的裸 PCM 文件读取新样本。
@@ -633,12 +649,14 @@ struct TapState {
 /// 在本开发沙箱（无 GUI、无真实媒体文件）**无法实机验证**，需人工确认。
 struct MpvPcmTap {
     file: PathBuf,
+    /// 复用的持久文件句柄，避免每次轮询重复 `File::open`。
+    reader: Mutex<Option<File>>,
     /// 已读取的字节偏移。
     cursor: Arc<AtomicU64>,
     /// 上次遗留的奇数尾字节（最多 1 字节），凑够 2 字节才算一个样本。
     pending: Arc<Mutex<Vec<u8>>>,
-    /// 保持抽取实例存活（重命名不可读字段以规避 dead_code）。
-    _inst: Arc<MpvInstance>,
+    /// 保持抽取状态存活，最后一份释放时触发 `TapState::drop` 清理临时文件。
+    _state: Arc<TapState>,
 }
 
 impl AudioTap for MpvPcmTap {
@@ -652,13 +670,24 @@ impl AudioTap for MpvPcmTap {
         let want = (out.len() * 2) as u64;
         let read_len = (file_len - cursor).min(want) as usize;
 
-        let mut file = File::open(&self.file)
-            .map_err(|e| PortError::Backend(format!("打开音频抽取文件失败：{e}")))?;
-        file.seek(SeekFrom::Start(cursor))
-            .map_err(|e| PortError::Backend(format!("定位音频抽取游标失败：{e}")))?;
         let mut raw = vec![0u8; read_len];
-        file.read_exact(&mut raw)
-            .map_err(|e| PortError::Backend(format!("读取音频抽取数据失败：{e}")))?;
+        {
+            let mut guard = self
+                .reader
+                .lock()
+                .map_err(|_| PortError::Backend("音频抽取文件句柄锁不可用".into()))?;
+            if guard.is_none() {
+                *guard = Some(
+                    File::open(&self.file)
+                        .map_err(|e| PortError::Backend(format!("打开音频抽取文件失败：{e}")))?,
+                );
+            }
+            let file = guard.as_mut().unwrap();
+            file.seek(SeekFrom::Start(cursor))
+                .map_err(|e| PortError::Backend(format!("定位音频抽取游标失败：{e}")))?;
+            file.read_exact(&mut raw)
+                .map_err(|e| PortError::Backend(format!("读取音频抽取数据失败：{e}")))?;
+        }
         self.cursor.store(cursor + read_len as u64, Ordering::SeqCst);
 
         let mut pending = self

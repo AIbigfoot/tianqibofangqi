@@ -21,13 +21,12 @@ const emit = defineEmits<{
 const cardRef = ref<HTMLElement | null>(null);
 const imgRef = ref<HTMLImageElement | null>(null);
 const imgHidden = ref(false);
-const imgLoaded = ref(true);
+const retriedVersion = ref<number | null>(null);
 
 function syncCachedImgState() {
   const el = imgRef.value;
   if (el && el.complete && el.naturalWidth > 0) {
     imgHidden.value = false;
-    imgLoaded.value = true;
     emit('posterLoaded', props.item.id);
   }
 }
@@ -41,7 +40,7 @@ const placeholderBg = computed(
 
 const posterSrc = computed(() => {
   if (!props.item.hasPoster) return '';
-  const bust = imgHidden.value ? props.retryTick : props.coverGen;
+  const bust = retriedVersion.value ?? props.coverGen;
   return assetUrl('thumb', props.item.id, bust);
 });
 
@@ -63,8 +62,8 @@ const downloadLabel = computed(() => {
 watch(
   () => [props.item.id, props.coverGen],
   () => {
+    retriedVersion.value = null;
     imgHidden.value = false;
-    imgLoaded.value = true;
     void nextTick(syncCachedImgState);
   },
 );
@@ -75,8 +74,9 @@ onMounted(() => {
 
 watch(
   () => props.retryTick,
-  () => {
+  (nextTickVal) => {
     if (imgHidden.value && props.item.hasPoster) {
+      retriedVersion.value = nextTickVal;
       imgHidden.value = false;
     }
   },
@@ -84,7 +84,6 @@ watch(
 
 function onImgLoad() {
   imgHidden.value = false;
-  imgLoaded.value = true;
   emit('posterLoaded', props.item.id);
 }
 
@@ -127,8 +126,8 @@ function onMouseLeave() {
         ref="imgRef"
         :src="posterSrc"
         :alt="item.title"
+        loading="lazy"
         decoding="async"
-        :style="{ opacity: imgLoaded ? 1 : 0 }"
         @load="onImgLoad"
         @error="onImgError"
       />
