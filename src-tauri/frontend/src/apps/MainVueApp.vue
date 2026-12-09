@@ -553,6 +553,12 @@ onMounted(async () => {
   if (hasTauri()) {
     await syncPrivacyLock();
     unlisteners.push(
+      await tauriListen<{ name?: string; stored?: number }>('cinema://auto-imported', (ev) => {
+        showLocalToast(`🎬 下载完成并已自动入库：${ev?.name || '新影片'}`);
+        onEcoLibraryChanged();
+      }),
+    );
+    unlisteners.push(
       await tauriListen<string>('cinema://covers-ready', () => {
         retryTick.value = Date.now();
       }),
@@ -922,6 +928,7 @@ onBeforeUnmount(() => {
     :visible="aiHubModalOpen"
     @close="switchDockView('library')"
     @apply-search-results="onApplyAiSearch"
+    @play-at="(id, startMs) => handleConsolePlay(id, startMs)"
     @toast="showLocalToast"
   />
 

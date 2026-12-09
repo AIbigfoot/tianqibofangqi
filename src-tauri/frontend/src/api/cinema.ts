@@ -101,6 +101,22 @@ export interface SourceMetaStatsView {
   noCode: number;
 }
 
+export interface NextEpisodeView {
+  id: string;
+  title: string;
+  hasPoster: boolean;
+}
+
+export interface DialogueHitView {
+  itemId: string;
+  title: string;
+  hasPoster: boolean;
+  lang: string;
+  startMs: number;
+  endMs: number;
+  text: string;
+}
+
 export interface FolderItemEntryView {
   id: string;
   title: string;
@@ -278,6 +294,8 @@ export const cinemaApi = {
   revealItemInExplorer: (itemId: string) => tauriInvoke<void>('reveal_item_in_explorer', { itemId }),
   listFolderEntries: (sourceId: string | null) =>
     tauriInvoke<FolderGroupView[]>('list_folder_entries', { sourceId }),
+  nextEpisodeFor: (itemId: string) =>
+    tauriInvoke<NextEpisodeView | null>('next_episode_for', { itemId }),
   listSources: () => tauriInvoke<SourceView[]>('list_sources'),
   sourceMetadataStats: () => tauriInvoke<SourceMetaStatsView[]>('source_metadata_stats'),
   scanSource: (sourceId: string) => tauriInvoke<unknown>('scan_source', { sourceId }),
@@ -387,6 +405,8 @@ export const aiApi = {
   websearchSettings: () => tauriInvoke<WebSearchSettingsView>('websearch_settings'),
   saveWebsearchSettings: (engine: string, endpoint: string, apiKey: string) =>
     tauriInvoke<WebSearchSettingsView>('save_websearch_settings', { engine, endpoint, apiKey }),
+  searchDialogue: (query: string, limit = 40) =>
+    tauriInvoke<DialogueHitView[]>('ai_search_dialogue', { query, limit }),
 };
 
 
@@ -628,6 +648,16 @@ export const ecoApi = {
   saveTmdbKey: (apiKey: string) => tauriInvoke<boolean>('save_tmdb_api_key', { apiKey }),
   universalSearch: (provider: 'bangumi' | 'tmdb', query: string) =>
     tauriInvoke<UniversalCandidateView[]>('universal_scrape_search', { provider, query }),
+  applyManualMetadata: (payload: {
+    itemId: string;
+    title: string;
+    year: number | null;
+    releaseDate: string | null;
+    rating: number | null;
+    overview: string | null;
+    posterUrl: string | null;
+    tags: string[];
+  }) => tauriInvoke<void>('apply_manual_metadata', payload),
   openSiteLogin: (url: string) => tauriInvoke<void>('open_site_login_window', { url }),
 
   pluginList: () => tauriInvoke<SourcePluginView[]>('plugin_list'),

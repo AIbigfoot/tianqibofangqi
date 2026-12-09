@@ -2017,6 +2017,12 @@ function handlePlayerBarAction(msg) {
           .catch((err) => showToast(String(err)));
       }
       break;
+    case 'next-episode':
+      if (msg && msg.value) {
+        revealPlayerBar();
+        void play(String(msg.value), 0);
+      }
+      break;
     case 'wheel-vol':
       revealPlayerBar();
       changeVolume(Number(msg && msg.value) || 0);

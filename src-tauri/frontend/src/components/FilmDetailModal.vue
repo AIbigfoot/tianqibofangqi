@@ -3,6 +3,7 @@ import { computed, ref, watch } from 'vue';
 import {
   assetUrl,
   cinemaApi,
+  ecoApi,
   formatDuration,
   hueOf,
   v1Api,
@@ -10,6 +11,7 @@ import {
   type ItemView,
   type SeriesPeerView,
   type SimilarItemView,
+  type UniversalCandidateView,
 } from '@/api/cinema';
 
 const props = defineProps<{
@@ -37,6 +39,14 @@ const posterPortrait = ref(false);
 const posterError = ref(false);
 const scraping = ref(false);
 const enriching = ref(false);
+
+// VidHub 风格：详情页一键「手动刮削纠错」候选搜索与覆盖写入
+const fixOpen = ref(false);
+const fixProvider = ref<'bangumi' | 'tmdb'>('bangumi');
+const fixQuery = ref('');
+const fixBusy = ref(false);
+const fixApplying = ref(false);
+const fixCandidates = ref<UniversalCandidateView[]>([]);
 
 let loadToken = 0;
 
@@ -227,6 +237,52 @@ async function revealFile() {
   }
 }
 
+function openManualFix() {
+  fixOpen.value = !fixOpen.value;
+  if (fixOpen.value) {
+    fixQuery.value = detail.value?.title || props.item?.title || '';
+    fixCandidates.value = [];
+  }
+}
+
+async function searchManualFix() {
+  if (!fixQuery.value.trim() || fixBusy.value) return;
+  fixBusy.value = true;
+  try {
+    fixCandidates.value = await ecoApi.universalSearch(fixProvider.value, fixQuery.value.trim());
+    if (!fixCandidates.value.length) emit('toast', '未搜到匹配条目，可尝试精简关键词或切换数据源');
+  } catch (err) {
+    emit('toast', String(err));
+  } finally {
+    fixBusy.value = false;
+  }
+}
+
+async function applyManualFix(c: UniversalCandidateView) {
+  if (!props.item || fixApplying.value) return;
+  fixApplying.value = true;
+  try {
+    await ecoApi.applyManualMetadata({
+      itemId: props.item.id,
+      title: c.title,
+      year: c.year,
+      releaseDate: c.releaseDate,
+      rating: c.rating,
+      overview: c.overview || null,
+      posterUrl: c.posterUrl,
+      tags: c.tags || [],
+    });
+    emit('toast', `已手动匹配并更新海报与元数据：${c.title}`);
+    fixOpen.value = false;
+    emit('libraryChanged');
+    await loadAll(props.item);
+  } catch (err) {
+    emit('toast', String(err));
+  } finally {
+    fixApplying.value = false;
+  }
+}
+
 function addMulti() {
   if (!props.item) return;
   emit('close');
@@ -312,6 +368,9 @@ function addMulti() {
                 <button class="btn" type="button" :disabled="enriching" @click="doEnrich">
                   {{ enriching ? '补全中...' : '✨ 补全资料' }}
                 </button>
+                <button class="btn" type="button" @click="openManualFix">
+                  {{ fixOpen ? '收起纠错' : '🎯 手动纠错' }}
+                </button>
                 <button
                   v-if="detail && !detail.online && detail.relPath"
                   class="btn ghost"
@@ -330,6 +389,48 @@ function addMulti() {
         <div class="fd-body">
           <div v-if="loading" class="muted" style="padding: 18px 0; text-align: center">
             正在读取影片完整元数据与技术规格…
+          </div>
+
+          <!-- VidHub 风格：手动刮削纠错候选面板 -->
+          <div v-if="fixOpen" class="fd-fix-box">
+            <div class="fd-fix-head">
+              <strong style="font-size: 13px">🎯 手动刮削纠错（选择正确条目替换标题 / 海报 / 简介）</strong>
+              <select v-model="fixProvider" class="select" style="height: 28px !important">
+                <option value="bangumi">Bangumi 番组</option>
+                <option value="tmdb">TMDB 影视库</option>
+              </select>
+            </div>
+            <div style="display: flex; gap: 8px; margin-top: 8px">
+              <input
+                v-model="fixQuery"
+                class="dir-input"
+                style="flex: 1; margin: 0"
+                type="text"
+                placeholder="输入准确片名或关键字搜索候选…"
+                @keydown.enter="searchManualFix"
+              />
+              <button class="btn primary" type="button" :disabled="fixBusy" @click="searchManualFix">
+                {{ fixBusy ? '搜索中...' : '搜索候选' }}
+              </button>
+            </div>
+            <div v-if="fixCandidates.length" class="fd-fix-list">
+              <div v-for="c in fixCandidates.slice(0, 8)" :key="`${c.provider}-${c.externalId}`" class="fd-fix-row">
+                <img v-if="c.posterUrl" :src="c.posterUrl" class="fd-fix-poster" alt="" />
+                <div style="flex: 1; min-width: 0">
+                  <div style="font-size: 13px; font-weight: 700; overflow: hidden; text-overflow: ellipsis; white-space: nowrap">
+                    {{ c.title }}
+                    <span v-if="c.year" class="muted" style="font-weight: 500">({{ c.year }})</span>
+                    <span v-if="c.rating" class="fd-star" style="margin-left: 6px">★ {{ c.rating.toFixed(1) }}</span>
+                  </div>
+                  <div class="muted" style="font-size: 11.5px; margin-top: 2px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap">
+                    {{ c.overview || c.originalTitle || '暂无简介' }}
+                  </div>
+                </div>
+                <button class="btn primary" type="button" :disabled="fixApplying" @click="applyManualFix(c)">
+                  {{ fixApplying ? '写入中...' : '应用此条' }}
+                </button>
+              </div>
+            </div>
           </div>
 
           <!-- 可点击标签分组 -->
@@ -858,6 +959,43 @@ function addMulti() {
   font-family: ui-monospace, Consolas, monospace;
   color: var(--txt-dim);
   word-break: break-all;
+}
+
+.fd-fix-box {
+  padding: 14px 16px;
+  border-radius: 14px;
+  background: var(--bg-subtle);
+  border: 1.5px solid var(--blue-border);
+}
+.fd-fix-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.fd-fix-list {
+  margin-top: 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  max-height: 240px;
+  overflow-y: auto;
+}
+.fd-fix-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 8px 10px;
+  border-radius: 10px;
+  background: var(--bg-surface);
+  border: 1px solid var(--line-soft);
+}
+.fd-fix-poster {
+  width: 38px;
+  height: 54px;
+  border-radius: 6px;
+  object-fit: cover;
+  flex: none;
 }
 
 .fd-lightbox {

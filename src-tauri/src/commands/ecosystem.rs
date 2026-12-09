@@ -948,6 +948,64 @@ pub(crate) async fn universal_scrape_search(
         .collect())
 }
 
+/// 详情页「手动刮削纠错」（对标 VidHub）：将用户点选的 TMDB / Bangumi 候选条目写入当前影片，
+/// 并自动下载新海报覆盖本地缓存，同时刷新 FTS5 搜索索引。
+#[tauri::command]
+pub(crate) async fn apply_manual_metadata(
+    state: State<'_, AppState>,
+    item_id: String,
+    title: String,
+    year: Option<i32>,
+    release_date: Option<String>,
+    rating: Option<f32>,
+    overview: Option<String>,
+    poster_url: Option<String>,
+    tags: Vec<String>,
+) -> std::result::Result<(), String> {
+    let posters = poster_dir()?;
+    let id_clone = item_id.clone();
+    let downloaded_poster = if let Some(url) = poster_url.filter(|u| u.starts_with("http")) {
+        let dest = posters.join(format!("{id_clone}.jpg"));
+        tauri::async_runtime::spawn_blocking(move || {
+            media_server::download_poster_to(&url, "", &dest)
+        })
+        .await
+        .unwrap_or(false)
+    } else {
+        false
+    };
+
+    let db = state.db.lock().map_err(|_| "数据库锁不可用".to_string())?;
+    let id = ItemId::from(item_id);
+    let mut item = MediaItemRepo::get(db.conn(), &id)
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| format!("条目不存在：{}", id.0))?;
+    if !title.trim().is_empty() {
+        item.title = title.trim().to_owned();
+    }
+    if year.is_some() {
+        item.year = year;
+    }
+    if let Some(rd) = release_date.filter(|s| !s.trim().is_empty()) {
+        item.release_date = Some(rd);
+    }
+    if rating.is_some() {
+        item.rating = rating;
+    }
+    if let Some(ov) = overview.filter(|s| !s.trim().is_empty()) {
+        item.overview = Some(ov);
+    }
+    if downloaded_poster {
+        item.poster_id = Some(format!("{}.jpg", id.as_str()));
+    }
+    MediaItemRepo::upsert(db.conn(), &item).map_err(|e| e.to_string())?;
+    if !tags.is_empty() {
+        let _ = ItemTagRepo::replace_derived(db.conn(), &id, DIM_CATEGORY, &tags);
+    }
+    let _ = SearchIndexRepo::reindex_item(db.conn(), &id);
+    Ok(())
+}
+
 /// 打开内置 Tauri 辅助登录窗口（告别 F12 手动复制 Cookie）。
 #[tauri::command]
 pub(crate) fn open_site_login_window(

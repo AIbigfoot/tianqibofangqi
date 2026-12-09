@@ -15,7 +15,7 @@ use librqbit::http_api::{HttpApi, HttpApiOptions};
 use librqbit::limits::LimitsConfig;
 use librqbit::{AddTorrent, AddTorrentOptions, Session, SessionOptions};
 use serde::Serialize;
-use tauri::{AppHandle, State};
+use tauri::{AppHandle, Emitter, State};
 use tauri_plugin_dialog::DialogExt;
 
 use cinema_adapters::p2p_download::{
@@ -679,9 +679,77 @@ pub(crate) async fn dl_submit_bt_with_files(
     Ok(format!("已开始精准下载（仅下载已选 {count} 个文件）"))
 }
 
+/// 已经触发过「下载完成自动入库」的任务集合，避免轮询重复扫描。
+fn auto_imported_ids() -> &'static Mutex<HashSet<String>> {
+    static SET: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+    SET.get_or_init(|| Mutex::new(HashSet::new()))
+}
+
+fn maybe_trigger_auto_import(app: &AppHandle, state: &AppState, task_key: &str, task_name: &str) {
+    let should_run = {
+        let Ok(mut set) = auto_imported_ids().lock() else {
+            return;
+        };
+        set.insert(task_key.to_owned())
+    };
+    if !should_run {
+        return;
+    }
+    let auto_on = state
+        .db
+        .lock()
+        .ok()
+        .map(|db| read_auto_import(&db))
+        .unwrap_or(false);
+    if !auto_on {
+        return;
+    }
+    let db_arc = Arc::clone(&state.db);
+    let store = Arc::clone(&state.store);
+    let prober = state.prober.clone();
+    let downloads = Arc::clone(&state.downloads);
+    let app_bg = app.clone();
+    let name_owned = task_name.to_owned();
+    tauri::async_runtime::spawn_blocking(move || {
+        let Ok(dir) = db_arc.lock().ok().and_then(|db| resolve_video_download_dir(&db).ok()).ok_or(()) else {
+            return;
+        };
+        let dir_str = dir.to_string_lossy().into_owned();
+        let sid = source_id_for(&dir_str);
+        let src = MediaSource {
+            id: sid,
+            kind: SourceKind::LocalFolder,
+            name: "Nior 视频下载".into(),
+            location: dir_str,
+            exclude_rules: None,
+            state: SourceState::Idle,
+            last_scan_at: Some(cinema_infra::now_ms()),
+        };
+        if let Ok(db) = db_arc.lock() {
+            let _ = MediaSourceRepo::upsert(db.conn(), &src);
+        }
+        if let Ok(provider) = provider_for(&src, prober.as_ref(), &downloads) {
+            if let Ok(report) = ImportService::import_with(
+                store.as_ref(),
+                provider.as_ref(),
+                &src,
+                &ScanControl::default(),
+            ) {
+                let _ = app_bg.emit(
+                    "cinema://auto-imported",
+                    serde_json::json!({ "name": name_owned, "stored": report.stored }),
+                );
+            }
+        }
+    });
+}
+
 /// 列出所有下载任务（原生 librqbit BT 任务 + HTTP 直链 + ED2K 队列）。
 #[tauri::command]
-pub(crate) async fn dl_list_tasks() -> Result<Vec<UnifiedDownloadTaskView>, String> {
+pub(crate) async fn dl_list_tasks(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<Vec<UnifiedDownloadTaskView>, String> {
     let mut out = Vec::new();
 
     // 1. 原生 librqbit BT 任务（若尚未初始化则返回空，绝不拖慢首次打开）
@@ -751,11 +819,16 @@ pub(crate) async fn dl_list_tasks() -> Result<Vec<UnifiedDownloadTaskView>, Stri
             let stream_url = best_video_idx
                 .map(|fidx| format!("http://127.0.0.1:{port}/torrents/{tid}/stream/{fidx}"));
 
+            let task_id_str = format!("bt-{tid}");
+            let task_name = t.name.unwrap_or_else(|| format!("Torrent #{tid}"));
+            if state_str == "done" {
+                maybe_trigger_auto_import(&app, &state, &task_id_str, &task_name);
+            }
             out.push(UnifiedDownloadTaskView {
-                id: format!("bt-{tid}"),
+                id: task_id_str,
                 engine: "librqbit".into(),
                 protocol: "magnet".into(),
-                name: t.name.unwrap_or_else(|| format!("Torrent #{tid}")),
+                name: task_name,
                 state: state_str,
                 progress,
                 downloaded_bytes: prog_bytes,

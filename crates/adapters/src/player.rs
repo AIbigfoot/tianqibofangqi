@@ -243,6 +243,31 @@ impl MpvPlayerCore {
         let _ = self.inst.command(&["sub-seek", arg]);
     }
 
+    /// 读取当前正在播放的音轨与字幕轨语言标签（供按目录自动记忆偏好使用）。
+    pub fn active_track_langs(&self) -> (Option<String>, Option<String>) {
+        let alang = self
+            .inst
+            .get_string("current-tracks/audio/lang")
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty());
+        let slang = self
+            .inst
+            .get_string("current-tracks/sub/lang")
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty());
+        (alang, slang)
+    }
+
+    /// 按目录偏好下发首选音轨与字幕语言标签（Frame Player 风格：按语言匹配而非脆弱轨道号）。
+    pub fn apply_preferred_langs(&self, audio_lang: Option<&str>, sub_lang: Option<&str>) {
+        if let Some(a) = audio_lang.filter(|s| !s.trim().is_empty()) {
+            let _ = self.inst.set_string("alang", a.trim());
+        }
+        if let Some(s) = sub_lang.filter(|s| !s.trim().is_empty()) {
+            let _ = self.inst.set_string("slang", s.trim());
+        }
+    }
+
     /// 读取当前媒体文件内嵌章节列表（供进度条章节刻度与自动跳过片头使用）。
     pub fn chapters(&self) -> Vec<(String, i64)> {
         let count = self

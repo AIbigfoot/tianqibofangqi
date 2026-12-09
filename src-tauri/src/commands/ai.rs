@@ -1086,3 +1086,58 @@ pub(crate) fn save_websearch_settings(
         proxy_detected: cinema_adapters::websearch::detect_system_proxy(),
     })
 }
+
+/// 台词全文检索命中项（AI 影院 2.0：搜一句台词直达视频对应秒数）。
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct DialogueHitView {
+    pub(crate) item_id: String,
+    pub(crate) title: String,
+    pub(crate) has_poster: bool,
+    pub(crate) lang: String,
+    pub(crate) start_ms: i64,
+    pub(crate) end_ms: i64,
+    pub(crate) text: String,
+}
+
+#[tauri::command]
+pub(crate) fn ai_search_dialogue(
+    state: State<'_, AppState>,
+    query: String,
+    limit: Option<usize>,
+) -> std::result::Result<Vec<DialogueHitView>, String> {
+    let db = state.db.lock().map_err(|_| "数据库锁不可用".to_string())?;
+    let hits = cinema_infra::subtitle_repo::SubtitleTrackRepo::search_dialogue(
+        db.conn(),
+        &query,
+        limit.unwrap_or(40),
+    )
+        .map_err(|e| e.to_string())?;
+    let mut item_cache: std::collections::HashMap<String, (String, bool)> =
+        std::collections::HashMap::new();
+    let mut out = Vec::with_capacity(hits.len());
+    for (item_id, lang, start_ms, end_ms, text) in hits {
+        let key = item_id.0.clone();
+        let (title, has_poster) = if let Some(cached) = item_cache.get(&key) {
+            cached.clone()
+        } else {
+            let info = MediaItemRepo::get(db.conn(), &item_id)
+                .ok()
+                .flatten()
+                .map(|m| (m.title, m.poster_id.is_some()))
+                .unwrap_or_else(|| ("未知影片".into(), false));
+            item_cache.insert(key.clone(), info.clone());
+            info
+        };
+        out.push(DialogueHitView {
+            item_id: key,
+            title,
+            has_poster,
+            lang,
+            start_ms,
+            end_ms,
+            text,
+        });
+    }
+    Ok(out)
+}
