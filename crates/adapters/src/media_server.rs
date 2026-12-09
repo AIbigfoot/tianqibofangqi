@@ -348,6 +348,56 @@ pub fn parse_items_json(base: &str, token: &str, body: &str) -> Result<Vec<Media
     Ok(out)
 }
 
+/// 从 Nior `stable_key`（格式 `emby:{endpoint}:{remote_id}`）提取远端 Emby/Jellyfin ItemId。
+pub fn extract_remote_id_from_stable_key(stable_key: &str) -> Option<String> {
+    let rest = stable_key.strip_prefix("emby:")?;
+    let idx = rest.rfind(':')?;
+    let id = rest[idx + 1..].trim();
+    if id.is_empty() {
+        None
+    } else {
+        Some(id.to_owned())
+    }
+}
+
+/// 将 Nior 观看进度与已看状态回写给 Emby / Jellyfin 服务器（跨设备无缝接力）。
+pub fn report_playback_progress(
+    endpoint: &str,
+    token: &str,
+    user_id: Option<&str>,
+    remote_id: &str,
+    position_ms: i64,
+    watched: bool,
+) -> Result<()> {
+    let base = endpoint.trim().trim_end_matches('/');
+    if base.is_empty() || token.trim().is_empty() || remote_id.trim().is_empty() {
+        return Ok(());
+    }
+    let agent = build_agent();
+    let ticks = position_ms.max(0).saturating_mul(10_000);
+    let body = serde_json::json!({
+        "ItemId": remote_id,
+        "PositionTicks": ticks,
+    });
+    let _ = agent
+        .post(&format!("{base}/Sessions/Playing/Stopped"))
+        .set("Content-Type", "application/json")
+        .set("X-Emby-Token", token)
+        .set("X-Emby-Authorization", &emby_auth_header(Some(token)))
+        .send_string(&body.to_string());
+
+    if watched {
+        if let Some(uid) = user_id.filter(|u| !u.trim().is_empty()) {
+            let _ = agent
+                .post(&format!("{base}/Users/{uid}/PlayedItems/{remote_id}"))
+                .set("X-Emby-Token", token)
+                .set("X-Emby-Authorization", &emby_auth_header(Some(token)))
+                .call();
+        }
+    }
+    Ok(())
+}
+
 /// 下载 Emby / Jellyfin Primary 海报到 Nior 本地海报缓存（失败静默跳过，不阻断入库）。
 pub fn download_poster_to(url: &str, token: &str, dest: &Path) -> bool {
     let agent = build_agent();
@@ -409,5 +459,10 @@ mod tests {
         let pref = playable_ref_for_media_server(&items[0].stream_url, Some("tok999"));
         assert_eq!(pref.location, "http://192.168.1.20:8096/Videos/abc123/stream?static=true");
         assert!(pref.headers.iter().any(|(k, v)| k == "X-Emby-Token" && v == "tok999"));
+        assert_eq!(
+            extract_remote_id_from_stable_key("emby:http://192.168.1.20:8096:abc123").as_deref(),
+            Some("abc123")
+        );
+        assert_eq!(extract_remote_id_from_stable_key("local:abc"), None);
     }
 }

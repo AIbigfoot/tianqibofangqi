@@ -170,7 +170,7 @@ pub(crate) fn set_slot_buffering(state: &AppState, slot: u32, active: bool) {
     }
 }
 
-/// 某格进度落库（按条目维度）。关闭 / 退出前调用。
+/// 某格进度落库（按条目维度）。关闭 / 退出前调用；若是 Emby / Jellyfin 条目，同步异步回写服务器进度。
 pub(crate) fn finish_slot_progress(state: &AppState, slot: u32) {
     let Some(item_id) = slot_item(state, slot) else {
         return;
@@ -181,6 +181,36 @@ pub(crate) fn finish_slot_progress(state: &AppState, slot: u32) {
     let position = core.position_ms().unwrap_or(0);
     let duration = core.duration_ms();
     let _ = ProgressService::finish(state.store.as_ref(), &item_id, position, duration);
+
+    // 异步回写 Emby / Jellyfin 播放进度与已看状态（不阻塞退出返回）
+    if position > 5_000 {
+        let scrobble = state.db.lock().ok().and_then(|db| {
+            let item = MediaItemRepo::get(db.conn(), &item_id).ok().flatten()?;
+            let remote_id = cinema_adapters::media_server::extract_remote_id_from_stable_key(
+                &item.stable_key,
+            )?;
+            let src = MediaSourceRepo::get(db.conn(), &item.source_id).ok().flatten()?;
+            let token = crate::commands::ecosystem::load_media_server_token(&db, &src)?;
+            let user_id = crate::commands::ecosystem::load_media_server_user_id(&db, &src);
+            let watched = duration
+                .filter(|d| *d > 0)
+                .map(|d| (position as f64 / d as f64) >= 0.90)
+                .unwrap_or(false);
+            Some((src.location, token, user_id, remote_id, position, watched))
+        });
+        if let Some((endpoint, token, user_id, remote_id, pos, watched)) = scrobble {
+            std::thread::spawn(move || {
+                let _ = cinema_adapters::media_server::report_playback_progress(
+                    &endpoint,
+                    &token,
+                    user_id.as_deref(),
+                    &remote_id,
+                    pos,
+                    watched,
+                );
+            });
+        }
+    }
 }
 
 fn folder_pref_key_for_item(item: &MediaItem) -> Option<String> {
@@ -1679,4 +1709,26 @@ pub(crate) fn set_hwdec_mode(
     let db = state.db.lock().map_err(|_| "数据库锁不可用".to_string())?;
     SettingRepo::set(db.conn(), KEY_HWDEC_MODE, &effective).map_err(|e| e.to_string())?;
     Ok(effective)
+}
+
+/// 读取当前保存的进阶 `mpv.conf` 自定义文本。
+#[tauri::command]
+pub(crate) fn get_custom_mpv_conf(state: State<'_, AppState>) -> std::result::Result<String, String> {
+    let db = state.db.lock().map_err(|_| "数据库锁不可用".to_string())?;
+    Ok(SettingRepo::get(db.conn(), KEY_CUSTOM_MPV_CONF)
+        .map_err(|e| e.to_string())?
+        .unwrap_or_default())
+}
+
+/// 保存进阶 `mpv.conf` 自定义文本，并即时同步至播放器运行时（新开影片生效）。
+#[tauri::command]
+pub(crate) fn save_custom_mpv_conf(
+    state: State<'_, AppState>,
+    content: String,
+) -> std::result::Result<usize, String> {
+    let parsed_count = cinema_adapters::player::parse_mpv_conf_lines(&content).len();
+    cinema_adapters::player::set_custom_mpv_conf(content.clone());
+    let db = state.db.lock().map_err(|_| "数据库锁不可用".to_string())?;
+    SettingRepo::set(db.conn(), KEY_CUSTOM_MPV_CONF, &content).map_err(|e| e.to_string())?;
+    Ok(parsed_count)
 }

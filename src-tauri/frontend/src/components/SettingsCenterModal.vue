@@ -23,13 +23,64 @@ const emit = defineEmits<{
 
 const { themeMode } = useTheme();
 
-type SectionId = 'appearance' | 'library' | 'storage' | 'security';
+type SectionId = 'appearance' | 'player' | 'library' | 'storage' | 'security';
 const activeSection = ref<SectionId>('appearance');
 const updateInfo = ref<AppUpdateView | null>(null);
 const checking = ref(false);
+const mpvConfText = ref('');
+const mpvConfLoaded = ref(false);
+const mpvConfSaving = ref(false);
+
+const mpvPresets: Array<{ label: string; snippet: string }> = [
+  {
+    label: 'HDR 影院映射',
+    snippet: '# HDR 影院色调映射 (gpu-next)\nvo=gpu-next\ntone-mapping=bt.2446a\nhdr-compute-peak=yes\n',
+  },
+  {
+    label: '去色带 + 锐化',
+    snippet: '# 动漫/电影去色带与高质量缩放\ndeband=yes\ndeband-iterations=2\nscale=ewa_lanczossharp\ncscale=ewa_lanczossharp\n',
+  },
+  {
+    label: '高刷流畅补帧',
+    snippet: '# 120Hz/144Hz 显示器平滑补帧\nvideo-sync=display-resample\ninterpolation=yes\ntscale=oversample\n',
+  },
+];
+
+async function loadMpvConf() {
+  if (mpvConfLoaded.value) return;
+  try {
+    mpvConfText.value = await v1Api.getCustomMpvConf();
+    mpvConfLoaded.value = true;
+  } catch {
+    // 忽略加载失败
+  }
+}
+
+function applyMpvPreset(snippet: string) {
+  const base = mpvConfText.value.trim();
+  mpvConfText.value = base ? `${base}\n\n${snippet.trim()}\n` : snippet;
+}
+
+async function saveMpvConf() {
+  mpvConfSaving.value = true;
+  try {
+    const count = await v1Api.saveCustomMpvConf(mpvConfText.value);
+    emit(
+      'toast',
+      count > 0
+        ? `已保存 ${count} 条 mpv.conf 参数，下次打开影片生效`
+        : '已清空自定义 mpv.conf，恢复默认内核参数',
+    );
+  } catch (err) {
+    emit('toast', `保存失败：${String(err)}`);
+  } finally {
+    mpvConfSaving.value = false;
+  }
+}
 
 const sections: Array<{ id: SectionId; icon: string; label: string; desc: string }> = [
   { id: 'appearance', icon: '🎨', label: '外观与体验', desc: '皮肤主题、动效与交互' },
+  { id: 'player', icon: '🎛️', label: '播放内核', desc: '进阶 mpv.conf 自定义与画质预设' },
   { id: 'library', icon: '📁', label: '片库与来源', desc: '本地目录、云盘与源管理' },
   { id: 'storage', icon: '💾', label: '存储与数据', desc: '存储路径、元数据与迁移' },
   { id: 'security', icon: '🛡️', label: '安全与体检', desc: '老板键、PIN 锁、GPU 与自检' },
@@ -65,8 +116,11 @@ async function checkUpdates() {
 watch(
   () => props.visible,
   (open) => {
-    if (open && !updateInfo.value) {
-      void v1Api.checkAppUpdate().then((u) => (updateInfo.value = u)).catch(() => {});
+    if (open) {
+      if (!updateInfo.value) {
+        void v1Api.checkAppUpdate().then((u) => (updateInfo.value = u)).catch(() => {});
+      }
+      void loadMpvConf();
     }
   },
 );
@@ -192,7 +246,49 @@ watch(
               </div>
             </div>
 
-            <!-- 2. 片库与来源 -->
+            <!-- 2. 播放内核 (mpv.conf) -->
+            <div v-else-if="activeSection === 'player'" key="player" class="settings-pane">
+              <div class="mpv-preset-bar">
+                <span class="mpv-preset-label">一键追加预设：</span>
+                <button
+                  v-for="p in mpvPresets"
+                  :key="p.label"
+                  class="btn ghost mpv-preset-chip"
+                  type="button"
+                  @click="applyMpvPreset(p.snippet)"
+                >
+                  + {{ p.label }}
+                </button>
+                <button
+                  class="btn ghost mpv-preset-chip"
+                  type="button"
+                  @click="mpvConfText = ''"
+                >
+                  清空
+                </button>
+              </div>
+              <textarea
+                v-model="mpvConfText"
+                class="mpv-conf-editor"
+                spellcheck="false"
+                placeholder="# 每行一条 mpv 选项，支持 # 注释，例如：&#10;vo=gpu-next&#10;tone-mapping=bt.2446a&#10;deband=yes"
+              />
+              <div class="mpv-conf-foot">
+                <span class="sr-desc">
+                  保存后下次打开影片生效；系统会自动忽略非法参数与 wid，避免破坏播放窗口。
+                </span>
+                <button
+                  class="btn primary"
+                  type="button"
+                  :disabled="mpvConfSaving"
+                  @click="saveMpvConf"
+                >
+                  {{ mpvConfSaving ? '保存中...' : '保存 mpv.conf' }}
+                </button>
+              </div>
+            </div>
+
+            <!-- 3. 片库与来源 -->
             <div v-else-if="activeSection === 'library'" key="library" class="settings-pane">
               <div class="action-grid">
                 <button class="action-tile" type="button" @click="runAndClose('add-folder')">
@@ -470,5 +566,47 @@ watch(
   font-size: 11.5px;
   color: var(--txt-faint);
   line-height: 1.45;
+}
+.mpv-preset-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+.mpv-preset-label {
+  font-size: 12px;
+  color: var(--txt-faint);
+  font-weight: 500;
+}
+.mpv-preset-chip {
+  height: 28px;
+  padding: 0 10px;
+  font-size: 12px;
+  border-radius: 999px;
+}
+.mpv-conf-editor {
+  width: 100%;
+  min-height: 240px;
+  resize: vertical;
+  padding: 12px 14px;
+  border-radius: 12px;
+  border: 1px solid var(--line);
+  background: var(--bg-inset);
+  color: var(--txt);
+  font-family: ui-monospace, 'Cascadia Code', Consolas, monospace;
+  font-size: 12.5px;
+  line-height: 1.55;
+  outline: none;
+  transition: border-color 0.16s ease, box-shadow 0.16s ease;
+}
+.mpv-conf-editor:focus {
+  border-color: var(--blue);
+  box-shadow: 0 0 0 3px var(--blue-soft);
+}
+.mpv-conf-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
 }
 </style>

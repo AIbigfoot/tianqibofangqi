@@ -14,7 +14,7 @@ mod store;
 mod subtitle;
 
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use tauri::Manager;
 
@@ -22,7 +22,7 @@ use cinema_adapters::javdb::JavdbProvider;
 use cinema_adapters::mpv::MpvProber;
 use cinema_adapters::online_site::{DownloadRegistry, OnlineSiteProvider};
 use cinema_app::playback_service::PlaybackService;
-use cinema_domain::model::SourceState;
+use cinema_domain::model::{ItemId, MediaItem, MediaSource, SourceId, SourceKind, SourceState};
 use cinema_domain::ports::tag_dimension::TagDimensionDef;
 use cinema_infra::db::Database;
 use cinema_infra::repo::{MediaItemRepo, MediaSourceRepo};
@@ -47,11 +47,92 @@ use player::{FactoryHandle, MpvPlayerFactory};
 use state::*;
 use store::DbStore;
 
+static STARTUP_LAUNCH_ARGS: OnceLock<Mutex<Vec<String>>> = OnceLock::new();
+
+fn capture_startup_launch_args() {
+    let args: Vec<String> = std::env::args()
+        .skip(1)
+        .map(|s| s.trim().trim_matches('"').to_owned())
+        .filter(|s| !s.is_empty() && !s.starts_with('-'))
+        .collect();
+    let lock = STARTUP_LAUNCH_ARGS.get_or_init(|| Mutex::new(Vec::new()));
+    if let Ok(mut guard) = lock.lock() {
+        *guard = args;
+    }
+}
+
+/// 消费启动时由操作系统双击/命令行传入的文件路径或磁链（仅消费一次）。
+#[tauri::command]
+fn consume_startup_launch_args() -> Vec<String> {
+    STARTUP_LAUNCH_ARGS
+        .get_or_init(|| Mutex::new(Vec::new()))
+        .lock()
+        .map(|mut g| std::mem::take(&mut *g))
+        .unwrap_or_default()
+}
+
+/// 将外部双击传入的本地视频文件登记到「外部打开」源并返回可立即播放的 `item_id`。
+#[tauri::command]
+fn open_external_video_file(
+    state: tauri::State<'_, AppState>,
+    path: String,
+) -> std::result::Result<String, String> {
+    let trimmed = path.trim();
+    let p = std::path::Path::new(trimmed);
+    if !p.is_file() {
+        return Err(format!("文件不存在或不可读：{trimmed}"));
+    }
+    let abs = std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+    // 去掉 Windows `\\?\` 扩展前缀，避免 libmpv 或标题展示异常
+    let clean_path = abs
+        .to_string_lossy()
+        .strip_prefix(r"\\?\")
+        .map(str::to_owned)
+        .unwrap_or_else(|| abs.to_string_lossy().into_owned());
+    let title = p
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or("外部视频")
+        .to_owned();
+
+    // 确定性 FNV-1a 64-bit 哈希：重复双击同一视频保留续播进度
+    let mut hash: u64 = 0xcbf29ce484222325;
+    for b in clean_path.to_ascii_lowercase().as_bytes() {
+        hash ^= *b as u64;
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    let sid = SourceId("nior-external-open".into());
+    let item_id = ItemId(format!("ext-{hash:016x}"));
+
+    let db = state.db.lock().map_err(|_| "数据库锁不可用".to_string())?;
+    MediaSourceRepo::upsert(
+        db.conn(),
+        &MediaSource {
+            id: sid.clone(),
+            kind: SourceKind::LocalFolder,
+            name: "外部打开".into(),
+            location: "__external__".into(),
+            exclude_rules: None,
+            state: SourceState::Idle,
+            last_scan_at: Some(cinema_infra::now_ms()),
+        },
+    )
+    .map_err(|e| e.to_string())?;
+
+    let mut item = MediaItem::pending_fill(item_id.clone(), sid, title);
+    item.stable_key = format!("ext|{}", clean_path.to_ascii_lowercase());
+    item.rel_path = Some(clean_path);
+    MediaItemRepo::upsert(db.conn(), &item).map_err(|e| e.to_string())?;
+    Ok(item_id.0)
+}
+
 // ---------------------------------------------------------------------------
 // 启动
 // ---------------------------------------------------------------------------
 
 fn main() {
+    capture_startup_launch_args();
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .plugin(
@@ -128,6 +209,17 @@ fn main() {
                     "[解码] 硬件解码模式 = {}（默认）",
                     cinema_adapters::mpv::hwdec_mode()
                 );
+            }
+
+            // 【进阶 mpv.conf】恢复用户自定义 libmpv 参数
+            if let Some(conf) = SettingRepo::get(db.conn(), KEY_CUSTOM_MPV_CONF)
+                .map_err(|e| e.to_string())?
+            {
+                let count = cinema_adapters::player::parse_mpv_conf_lines(&conf).len();
+                cinema_adapters::player::set_custom_mpv_conf(conf);
+                if count > 0 {
+                    println!("[mpv.conf] 已加载 {count} 条自定义内核参数");
+                }
             }
 
             let start_locked = privacy::pin_enabled(&db);
@@ -395,6 +487,10 @@ fn main() {
             player_set_subtitle_delay,
             get_hwdec_mode,
             set_hwdec_mode,
+            get_custom_mpv_conf,
+            save_custom_mpv_conf,
+            consume_startup_launch_args,
+            open_external_video_file,
             video_presets,
             player_apply_preset,
             player_set_eq,

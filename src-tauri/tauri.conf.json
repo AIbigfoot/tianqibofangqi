@@ -30,6 +30,20 @@
       "icons/icon.png",
       "icons/icon.ico"
     ],
+    "fileAssociations": [
+      {
+        "ext": ["mp4", "mkv", "avi", "mov", "webm", "m4v", "ts", "flv", "wmv", "mpg", "mpeg", "rmvb"],
+        "name": "Nior Video",
+        "description": "使用 Nior 私人影院播放视频",
+        "role": "Viewer"
+      },
+      {
+        "ext": ["torrent"],
+        "name": "BitTorrent File",
+        "description": "使用 Nior 下载中心边下边播种子文件",
+        "role": "Viewer"
+      }
+    ],
     "windows": {
       "nsis": {
         "installMode": "currentUser",
