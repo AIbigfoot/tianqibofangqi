@@ -144,8 +144,13 @@ fn main() {
                 })
                 .build(),
         )
-        .register_uri_scheme_protocol("cinema-asset", |ctx, request| {
-            handle_asset_protocol(ctx.app_handle(), request.uri().path())
+        .register_asynchronous_uri_scheme_protocol("cinema-asset", |ctx, request, responder| {
+            let app = ctx.app_handle().clone();
+            let uri_path = request.uri().path().to_owned();
+            tauri::async_runtime::spawn_blocking(move || {
+                let response = handle_asset_protocol(&app, &uri_path);
+                responder.respond(response);
+            });
         })
         .setup(|app| {
             let window = app
@@ -165,15 +170,7 @@ fn main() {
             // 播种内置标签维度：幂等，已存在的 id 不覆盖（用户改过的配置优先）
             DimensionRepo::seed(db.conn(), &TagDimensionDef::builtin_defaults())
                 .map_err(|e| e.to_string())?;
-            // 历史库补写年份标签：有年份 / 发行日期但还没有「年份」取值的条目
-            match store::backfill_year_tags(&db) {
-                Ok(0) => {}
-                Ok(count) => println!("[标签] 已补齐 {count} 个条目的年份标签"),
-                Err(err) => eprintln!("[标签] 年份标签补齐失败：{err}"),
-            }
-            // 系列解析上线前抓过的在线条目没有系列信息。这里只恢复「被误复位为
-            // pending、但实际抓取过」的条目，真正的重抓由「补齐元数据」按 cutoff
-            // 分批追加（见 scrape_missing），避免一次把全库塞进队列。
+            // 单条 SQL 秒级恢复误复位条目，不再阻塞启动加载全库
             match store::restore_reset_online_scrapes(&db) {
                 Ok(0) => {}
                 Ok(count) => println!("[系列] 恢复 {count} 条在线条目为已完成"),
@@ -306,34 +303,55 @@ fn main() {
                 let _ = MediaItemRepo::reset_running_scrapes(db.conn());
             }
 
-            // 【启动自愈】在线源的封面是「懒抓」的：启动时检查一遍，
-            // 只要某个在线源存在「已登记封面但本地文件缺失」的条目，就后台补抓一次。
+            // 【启动自愈 · 后台化】年份标签回填 + 在线源缺图巡检（单次 read_dir 替代 8600 次 is_file()）
             {
-                let state = app.state::<AppState>();
-                let sources = {
-                    let db = state.db.lock().map_err(|_| "数据库锁不可用".to_string())?;
-                    MediaSourceRepo::list(db.conn()).map_err(|e| e.to_string())?
-                };
-                for s in &sources {
-                    let missing_covers = {
-                        let db = state.db.lock().map_err(|_| "数据库锁不可用".to_string())?;
-                        let items =
-                            MediaItemRepo::list(db.conn(), Some(&s.id)).map_err(|e| e.to_string())?;
-                        let covers = poster_dir()?;
-                        items
-                            .iter()
-                            .filter(|it| {
+                let bg_app = app.handle().clone();
+                std::thread::spawn(move || {
+                    let state = bg_app.state::<AppState>();
+                    if let Ok(db) = state.db.lock() {
+                        match store::backfill_year_tags(&db) {
+                            Ok(0) => {}
+                            Ok(count) => println!("[标签] 后台已补齐 {count} 个条目的年份标签"),
+                            Err(err) => eprintln!("[标签] 年份标签补齐失败：{err}"),
+                        }
+                    }
+                    let Ok(covers) = poster_dir() else {
+                        return;
+                    };
+                    let existing_files: std::collections::HashSet<std::ffi::OsString> =
+                        std::fs::read_dir(&covers)
+                            .ok()
+                            .map(|rd| {
+                                rd.filter_map(|e| e.ok())
+                                    .map(|e| e.file_name())
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+                    let sources = {
+                        let Ok(db) = state.db.lock() else {
+                            return;
+                        };
+                        MediaSourceRepo::list(db.conn()).unwrap_or_default()
+                    };
+                    for s in sources.iter().filter(|s| s.kind == SourceKind::OnlineSite) {
+                        let has_missing = {
+                            let Ok(db) = state.db.lock() else {
+                                break;
+                            };
+                            let items = MediaItemRepo::list(db.conn(), Some(&s.id))
+                                .unwrap_or_default();
+                            items.iter().any(|it| {
                                 it.poster_id
                                     .as_deref()
-                                    .map(|p| !covers.join(p).is_file())
+                                    .map(|p| !existing_files.contains(std::ffi::OsStr::new(p)))
                                     .unwrap_or(true)
                             })
-                            .count()
-                    };
-                    if missing_covers > 0 {
-                        spawn_cover_fetch(&state, s);
+                        };
+                        if has_missing {
+                            spawn_cover_fetch(&state, s);
+                        }
                     }
-                }
+                });
             }
 
             // 【启动回填】下载目录里已完成的视频对应的条目，补上「已下载」标签。

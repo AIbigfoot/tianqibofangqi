@@ -17,18 +17,23 @@ const emit = defineEmits<{
 const collapsed = ref(false);
 const dismissed = ref<Set<string>>(new Set());
 
-const resumingItems = computed(() =>
-  props.items
-    .filter(
-      (it) =>
-        !dismissed.value.has(it.id) &&
-        !it.watched &&
-        it.resumePercent !== null &&
-        it.resumePercent > 0 &&
-        it.resumePercent < 96,
-    )
-    .slice(0, 12),
-);
+const resumingItems = computed(() => {
+  const out: ItemView[] = [];
+  const skip = dismissed.value;
+  for (const it of props.items) {
+    if (
+      !skip.has(it.id) &&
+      !it.watched &&
+      it.resumePercent !== null &&
+      it.resumePercent > 0 &&
+      it.resumePercent < 96
+    ) {
+      out.push(it);
+      if (out.length >= 12) break;
+    }
+  }
+  return out;
+});
 
 function remainingText(item: ItemView): string {
   if (!item.durationMs || item.durationMs <= 0) {

@@ -60,41 +60,53 @@ pub fn backfill_year_tags(db: &Database) -> Result<usize> {
     let conn = db.conn();
     let dimension = cinema_domain::tagging::DIM_YEAR;
     let rows = MediaItemRepo::items_missing_year_tag(conn, dimension).map_err(port_err)?;
-    let mut count = 0usize;
-    for (id, year, release_date) in rows {
-        let Some(label) = cinema_domain::tagging::year_label_from(release_date.as_deref(), year)
-        else {
-            continue;
-        };
-        ItemTagRepo::replace_metadata(conn, &id, dimension, &[label]).map_err(port_err)?;
-        SearchIndexRepo::reindex_item(conn, &id).map_err(port_err)?;
-        count += 1;
+    if rows.is_empty() {
+        return Ok(0);
     }
-    Ok(count)
+    conn.execute_batch("BEGIN IMMEDIATE")
+        .map_err(|e| PortError::Backend(e.to_string()))?;
+    let mut count = 0usize;
+    let res: Result<()> = (|| {
+        for (id, year, release_date) in rows {
+            let Some(label) =
+                cinema_domain::tagging::year_label_from(release_date.as_deref(), year)
+            else {
+                continue;
+            };
+            ItemTagRepo::replace_metadata(conn, &id, dimension, &[label]).map_err(port_err)?;
+            SearchIndexRepo::reindex_item(conn, &id).map_err(port_err)?;
+            count += 1;
+        }
+        Ok(())
+    })();
+    match res {
+        Ok(()) => {
+            conn.execute_batch("COMMIT")
+                .map_err(|e| PortError::Backend(e.to_string()))?;
+            Ok(count)
+        }
+        Err(err) => {
+            let _ = conn.execute_batch("ROLLBACK");
+            Err(err)
+        }
+    }
 }
 
 /// 把「在线源、曾被复位为 pending、但实际抓取过（`scraped_at` 非空）」的条目恢复为
-/// `done`。从未抓过的在线条目 `scraped_at` 为空，不受影响。
+/// `done`（单条 SQL 原子完成，零内存加载）。
 pub fn restore_reset_online_scrapes(db: &Database) -> Result<usize> {
     let conn = db.conn();
-    let online: std::collections::HashSet<SourceId> = MediaSourceRepo::list(conn)
-        .map_err(port_err)?
-        .into_iter()
-        .filter(|src| src.kind == SourceKind::OnlineSite)
-        .map(|src| src.id)
-        .collect();
-    let mut count = 0usize;
-    for item in MediaItemRepo::list(conn, None).map_err(port_err)? {
-        if online.contains(&item.source_id)
-            && item.scrape_state == ScrapeState::Pending
-            && item.scraped_at.is_some()
-        {
-            MediaItemRepo::set_scrape_state(conn, &item.id, ScrapeState::Done, None)
-                .map_err(port_err)?;
-            count += 1;
-        }
-    }
-    Ok(count)
+    let changed = conn
+        .execute(
+            "UPDATE media_item
+             SET scrape_state = 'done', scrape_error = NULL
+             WHERE scrape_state = 'pending'
+               AND scraped_at IS NOT NULL
+               AND source_id IN (SELECT id FROM media_source WHERE kind = 'online_site')",
+            [],
+        )
+        .map_err(|e| PortError::Backend(e.to_string()))?;
+    Ok(changed)
 }
 
 /// 系列解析的时间界线：在它之前抓过的在线条目需要重抓一次才能补上「系列」。
@@ -253,7 +265,7 @@ impl DbStore {
     pub fn mark_downloaded(&self, id: &ItemId) -> Result<()> {
         self.with(|db| {
             ItemTagRepo::replace_derived(db.conn(), id, DIM_DOWNLOAD, &[DOWNLOAD_DONE.to_owned()])
-                .map_err(port_err)?;
+                .map_err(|e| PortError::Backend(e.to_string()))?;
             SearchIndexRepo::reindex_item(db.conn(), id).map_err(port_err)
         })
     }

@@ -795,18 +795,21 @@ pub(crate) fn build_item_views(
     state: &AppState,
     hits: Vec<cinema_app::search_service::SearchHit>,
 ) -> std::result::Result<Vec<ItemView>, String> {
-    // 缺失标记、已下载标记、在线源与全部观看进度各用 1 次 SQL 取全量，彻底消灭 N+1 查询
+    // 分页视图（<= 300 条）按主键点查观看进度，避免每次翻页全表扫描 playback_state
     let inflight = inflight_download_ids(state);
-    let progress_map = state
-        .store
-        .all_progress_map()
-        .map_err(|e| e.reason().to_string())?;
-    let (missing, downloaded, online_sources): (
+    let (progress_map, missing, downloaded, online_sources): (
+        std::collections::HashMap<String, cinema_infra::repo::PlaybackSnapshot>,
         std::collections::BTreeSet<String>,
         std::collections::BTreeSet<String>,
         std::collections::BTreeSet<String>,
     ) = {
         let db = state.db.lock().map_err(|_| "数据库锁不可用".to_string())?;
+        let progress_map = if hits.len() <= 300 {
+            let ids: Vec<&str> = hits.iter().map(|h| h.item.id.as_str()).collect();
+            PlaybackRepo::progress_for_ids(db.conn(), &ids).map_err(|e| e.to_string())?
+        } else {
+            PlaybackRepo::list_all(db.conn()).map_err(|e| e.to_string())?
+        };
         let missing = MediaItemRepo::missing_ids(db.conn())
             .map_err(|e| e.to_string())?
             .into_iter()
@@ -822,7 +825,7 @@ pub(crate) fn build_item_views(
             .filter(|src| src.kind == SourceKind::OnlineSite)
             .map(|src| src.id.as_str().to_string())
             .collect();
-        (missing, downloaded, online_sources)
+        (progress_map, missing, downloaded, online_sources)
     };
 
     let mut out = Vec::with_capacity(hits.len());

@@ -1412,6 +1412,37 @@ impl PlaybackRepo {
         Ok(found)
     }
 
+    /// 按主键批量点查给定条目集合的观看进度快照，供分页视图按页精准回表。
+    pub fn progress_for_ids(
+        conn: &Connection,
+        ids: &[&str],
+    ) -> Result<HashMap<String, PlaybackSnapshot>> {
+        let mut out = HashMap::with_capacity(ids.len());
+        if ids.is_empty() {
+            return Ok(out);
+        }
+        let mut stmt = conn.prepare_cached(
+            "SELECT position_ms, duration_ms, watched, updated_at FROM playback_state WHERE item_id = ?1",
+        )?;
+        for id in ids {
+            if let Some(snap) = stmt
+                .query_row(params![id], |row| {
+                    let watched: i64 = row.get(2)?;
+                    Ok(PlaybackSnapshot {
+                        position_ms: row.get(0)?,
+                        duration_ms: row.get(1)?,
+                        watched: watched != 0,
+                        updated_at: row.get(3)?,
+                    })
+                })
+                .optional()?
+            {
+                out.insert((*id).to_owned(), snap);
+            }
+        }
+        Ok(out)
+    }
+
     pub fn set_watched(conn: &Connection, item_id: &ItemId, watched: bool) -> Result<()> {
         conn.execute(
             "UPDATE playback_state SET watched = ?2, updated_at = ?3 WHERE item_id = ?1",
