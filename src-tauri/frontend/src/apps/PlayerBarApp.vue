@@ -2,6 +2,7 @@
 import { computed, onBeforeUnmount, onMounted, reactive, ref } from 'vue';
 import {
   assetUrl,
+  cinemaApi,
   proApi,
   tauriEmit,
   tauriListen,
@@ -9,6 +10,7 @@ import {
   type BookmarkView,
   type ChapterView,
   type EnergyCurveView,
+  type NextEpisodeView,
   type SpriteMetaView,
 } from '@/api/cinema';
 
@@ -56,6 +58,13 @@ const spriteMeta = ref<SpriteMetaView | null>(null);
 const lastSpriteItem = ref<string | null>(null);
 const energyCurve = ref<EnergyCurveView | null>(null);
 const chapters = ref<ChapterView[]>([]);
+const nextEpisode = ref<NextEpisodeView | null>(null);
+
+const showNextEpPill = computed(() => {
+  if (!nextEpisode.value || !state.durationMs) return false;
+  const remMs = state.durationMs - (state.positionMs || 0);
+  return remMs <= 60_000 && remMs >= -2000;
+});
 
 const chapterTicks = computed(() => {
   const dur = state.durationMs;
@@ -194,11 +203,13 @@ async function ensureSpriteFor(itemId: string | null) {
   spriteMeta.value = null;
   energyCurve.value = null;
   chapters.value = [];
+  nextEpisode.value = null;
   try {
-    const [meta, curve, chs] = await Promise.all([
+    const [meta, curve, chs, nextEp] = await Promise.all([
       proApi.getTimelineSprite(itemId).catch(() => null),
       v1Api.getEnergyCurve(itemId, false).catch(() => null),
       proApi.getChapters().catch(() => [] as ChapterView[]),
+      cinemaApi.nextEpisodeFor(itemId).catch(() => null),
     ]);
     if (meta && meta.itemId === state.itemId) {
       spriteMeta.value = meta;
@@ -208,6 +219,9 @@ async function ensureSpriteFor(itemId: string | null) {
     }
     if (chs && chs.length && itemId === state.itemId) {
       chapters.value = chs;
+    }
+    if (nextEp && itemId === state.itemId) {
+      nextEpisode.value = nextEp;
     }
   } catch {
     /* ignore */
@@ -358,9 +372,18 @@ onBeforeUnmount(() => {
 
 <template>
   <div class="bar-stage" :class="{ out: !visible }" @wheel.prevent="onStageWheel">
-    <!-- 跳过片头悬浮胶囊（Frame Player / SenPlayer / Plex 风格） -->
+    <!-- 跳过片头 / 下一集悬浮胶囊（Frame Player / SenPlayer / Plex 风格） -->
     <button
-      v-if="skipIntroTargetMs !== null"
+      v-if="showNextEpPill && nextEpisode"
+      class="skip-intro-pill"
+      type="button"
+      :title="`点击立即连播下一集：${nextEpisode.title}`"
+      @click="send('next-episode', nextEpisode.id)"
+    >
+      ▶ 下一集：{{ nextEpisode.title.slice(0, 22) }}
+    </button>
+    <button
+      v-else-if="skipIntroTargetMs !== null"
       class="skip-intro-pill"
       type="button"
       title="一键跳过当前片头 / OP"

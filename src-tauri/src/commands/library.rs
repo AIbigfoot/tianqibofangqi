@@ -1181,3 +1181,69 @@ pub(crate) fn list_folder_entries(
     Ok(out)
 }
 
+/// 同目录 / 同系列「下一集」视图（支持片尾自动连播提示）。
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct NextEpisodeView {
+    pub(crate) id: String,
+    pub(crate) title: String,
+    pub(crate) has_poster: bool,
+}
+
+#[tauri::command]
+pub(crate) fn next_episode_for(
+    state: State<'_, AppState>,
+    item_id: String,
+) -> std::result::Result<Option<NextEpisodeView>, String> {
+    let db = state.db.lock().map_err(|_| "数据库锁不可用".to_string())?;
+    let id = ItemId::from(item_id);
+    let Some(cur) = MediaItemRepo::get(db.conn(), &id).map_err(|e| e.to_string())? else {
+        return Ok(None);
+    };
+    let Some(cur_rel) = cur.rel_path.as_deref() else {
+        return Ok(None);
+    };
+    let norm = cur_rel.replace('\\', "/");
+    let cur_dir = norm.rfind('/').map(|i| &norm[..i]).unwrap_or("");
+
+    let mut stmt = db
+        .conn()
+        .prepare(
+            "SELECT id, title, rel_path, poster_id
+             FROM media_item
+             WHERE source_id = ?1 AND rel_path IS NOT NULL
+             ORDER BY rel_path ASC, title ASC",
+        )
+        .map_err(|e| e.to_string())?;
+    let mut rows = stmt
+        .query([cur.source_id.as_str()])
+        .map_err(|e| e.to_string())?;
+
+    let mut siblings: Vec<(String, String, String, bool)> = Vec::new();
+    while let Some(row) = rows.next().map_err(|e| e.to_string())? {
+        let sid: String = row.get(0).map_err(|e| e.to_string())?;
+        let title: String = row.get(1).map_err(|e| e.to_string())?;
+        let rp: String = row.get(2).map_err(|e| e.to_string())?;
+        let has_poster: bool = row.get::<_, Option<String>>(3).map_err(|e| e.to_string())?.is_some();
+        let n = rp.replace('\\', "/");
+        let dir = n.rfind('/').map(|i| &n[..i]).unwrap_or("");
+        if dir == cur_dir {
+            siblings.push((sid, title, n, has_poster));
+        }
+    }
+    if siblings.len() < 2 {
+        return Ok(None);
+    }
+    let pos = siblings.iter().position(|(sid, _, _, _)| sid == cur.id.as_str());
+    if let Some(i) = pos {
+        if let Some((next_id, next_title, _, has_poster)) = siblings.get(i + 1) {
+            return Ok(Some(NextEpisodeView {
+                id: next_id.clone(),
+                title: next_title.clone(),
+                has_poster: *has_poster,
+            }));
+        }
+    }
+    Ok(None)
+}
+

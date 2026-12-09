@@ -189,6 +189,49 @@ impl SubtitleTrackRepo {
         conn.execute("DELETE FROM subtitle_track WHERE id = ?1", params![id])?;
         Ok(())
     }
+
+    /// 全库台词全文检索（跨所有已生成/外挂字幕轨），支持精确命中影片与时间戳直达画面。
+    pub fn search_dialogue(
+        conn: &Connection,
+        query: &str,
+        limit: usize,
+    ) -> Result<Vec<(ItemId, String, i64, i64, String)>> {
+        let needle = query.trim().to_lowercase();
+        if needle.is_empty() {
+            return Ok(Vec::new());
+        }
+        let max_hits = limit.clamp(1, 100);
+        let like_pat = format!("%{needle}%");
+        let mut stmt = conn.prepare(
+            "SELECT item_id, lang, uri_or_blob
+             FROM subtitle_track
+             WHERE uri_or_blob IS NOT NULL AND lower(uri_or_blob) LIKE ?1
+             ORDER BY created_at DESC
+             LIMIT 120",
+        )?;
+        let mut rows = stmt.query(params![like_pat])?;
+        let mut hits = Vec::new();
+        while let Some(row) = rows.next()? {
+            let item_id = ItemId(row.get::<_, String>(0)?);
+            let lang: Option<String> = row.get(1)?;
+            let blob: String = row.get(2)?;
+            for cue in cues_decode(&blob) {
+                if cue.text.to_lowercase().contains(&needle) {
+                    hits.push((
+                        item_id.clone(),
+                        cue.lang.or_else(|| lang.clone()).unwrap_or_default(),
+                        cue.start_ms,
+                        cue.end_ms,
+                        cue.text,
+                    ));
+                    if hits.len() >= max_hits {
+                        return Ok(hits);
+                    }
+                }
+            }
+        }
+        Ok(hits)
+    }
 }
 
 fn read_track(row: &Row<'_>) -> rusqlite::Result<SubtitleTrack> {
@@ -377,6 +420,42 @@ mod tests {
         SubtitleTrackRepo::delete(db.conn(), "tr-1").expect("删除轨道");
         assert!(SubtitleTrackRepo::get(db.conn(), "tr-1").unwrap().is_none());
         assert!(SubtitleTrackRepo::list_by_item(db.conn(), &item).unwrap().is_empty());
+    }
+
+    #[test]
+    fn search_dialogue_finds_matching_cues_with_timestamps() {
+        let db = db();
+        let item = add_item(&db, "it-dialogue");
+        let t = SubtitleTrack {
+            id: "sub-d1".into(),
+            item_id: item.clone(),
+            kind: SubtitleKind::Generated,
+            lang: Some("zh".into()),
+            source_engine: Some("whisper".into()),
+            locked: false,
+            cues: vec![
+                SubtitleCue {
+                    start_ms: 12000,
+                    end_ms: 15000,
+                    text: "你是谁？为什么在这里？".into(),
+                    lang: Some("zh".into()),
+                },
+                SubtitleCue {
+                    start_ms: 45000,
+                    end_ms: 48000,
+                    text: "We will meet again at dawn.".into(),
+                    lang: Some("en".into()),
+                },
+            ],
+        };
+        SubtitleTrackRepo::upsert(db.conn(), &t).unwrap();
+        let hits = SubtitleTrackRepo::search_dialogue(db.conn(), "你是谁", 10).unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].0, item);
+        assert_eq!(hits[0].2, 12000);
+        let hits_en = SubtitleTrackRepo::search_dialogue(db.conn(), "dawn", 10).unwrap();
+        assert_eq!(hits_en.len(), 1);
+        assert_eq!(hits_en[0].2, 45000);
     }
 
     #[test]

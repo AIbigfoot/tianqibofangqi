@@ -3,11 +3,13 @@ import { onBeforeUnmount, onMounted, ref, watch } from 'vue';
 import SlidingSegmented from '@/components/SlidingSegmented.vue';
 import {
   aiApi,
+  formatDuration,
   tauriListen,
   v1Api,
   type AppUpdateView,
   type AsrDownloadProgressView,
   type AsrModelsStatusView,
+  type DialogueHitView,
   type ItemView,
   type LanServerStatusView,
   type MultimodalStatusView,
@@ -24,6 +26,7 @@ const props = defineProps<{
 const emit = defineEmits<{
   close: [];
   applySearchResults: [items: ItemView[], total: number, explanation: string];
+  playAt: [itemId: string, startMs: number, title: string];
   toast: [message: string];
 }>();
 
@@ -62,6 +65,33 @@ const downloadPct = ref(0);
 const nlPrompt = ref('');
 const nlBusy = ref(false);
 const nlResult = ref<NaturalSearchResultView | null>(null);
+
+// AI 影院 2.0：台词全文检索直达画面
+const dialogueQuery = ref('');
+const dialogueBusy = ref(false);
+const dialogueHits = ref<DialogueHitView[]>([]);
+const dialogueSearched = ref(false);
+
+async function runDialogueSearch() {
+  if (!dialogueQuery.value.trim() || dialogueBusy.value) return;
+  dialogueBusy.value = true;
+  dialogueSearched.value = true;
+  try {
+    dialogueHits.value = await aiApi.searchDialogue(dialogueQuery.value.trim(), 40);
+    if (!dialogueHits.value.length) {
+      emit('toast', '未在已生成的 AI/外挂字幕中搜到该台词');
+    }
+  } catch (err) {
+    emit('toast', String(err));
+  } finally {
+    dialogueBusy.value = false;
+  }
+}
+
+function jumpToDialogue(hit: DialogueHitView) {
+  emit('close');
+  emit('playAt', hit.itemId, hit.startMs, hit.title);
+}
 const nlPresets = [
   '找 2024 年以后评分高还没看过的影片',
   '随机推荐带中文字幕的影片',
@@ -481,6 +511,46 @@ onBeforeUnmount(() => {
               <button class="btn primary" type="button" @click="emit('close')">查看海报墙结果</button>
             </div>
           </div>
+
+          <!-- AI 影院 2.0：台词全文检索直达画面（独家王牌） -->
+          <div class="ai-sub-box" style="margin-top: 6px">
+            <div class="ai-row-title" style="margin-bottom: 6px">
+              <span>💬 台词全文搜片（搜一句台词，一键空降对应画面秒数）</span>
+            </div>
+            <div class="storage-actions" style="align-items: center">
+              <input
+                v-model="dialogueQuery"
+                class="dir-input"
+                type="text"
+                placeholder="输入记忆中的一句中文或外语台词，如：你好 / dawn…"
+                style="flex: 1; margin: 0"
+                @keydown.enter="runDialogueSearch"
+              />
+              <button class="btn primary" type="button" :disabled="dialogueBusy" @click="runDialogueSearch">
+                {{ dialogueBusy ? '检索中…' : '搜台词' }}
+              </button>
+            </div>
+            <div v-if="dialogueHits.length" class="ai-list" style="margin-top: 8px; max-height: 220px; overflow-y: auto">
+              <button
+                v-for="(h, idx) in dialogueHits"
+                :key="`${h.itemId}-${h.startMs}-${idx}`"
+                type="button"
+                class="ai-dlg-row"
+                @click="jumpToDialogue(h)"
+              >
+                <span class="ai-dlg-time">▶ {{ formatDuration(h.startMs) || '0:00' }}</span>
+                <div style="flex: 1; min-width: 0; text-align: left">
+                  <div class="ai-dlg-text">{{ h.text }}</div>
+                  <div class="muted" style="font-size: 11px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap">
+                    {{ h.title }}
+                  </div>
+                </div>
+              </button>
+            </div>
+            <div v-else-if="dialogueSearched && !dialogueBusy" class="muted" style="font-size: 12px; margin-top: 8px">
+              未命中台词（仅检索已挂载外挂字幕或已开启 AI 实时字幕生成的影片）
+            </div>
+          </div>
         </div>
 
         <!-- Tab 3: 标签归一 & 代理多引擎联网搜索 -->
@@ -854,5 +924,40 @@ onBeforeUnmount(() => {
   border-radius: 12px;
   background: var(--blue-soft);
   border: 1px solid var(--blue-border);
+}
+.ai-dlg-row {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 8px 10px;
+  border-radius: 10px;
+  border: 1px solid var(--line-soft);
+  background: var(--bg-surface);
+  color: var(--txt);
+  cursor: pointer;
+  transition: border-color 0.15s ease, background-color 0.15s ease;
+}
+.ai-dlg-row:hover {
+  border-color: var(--blue-border);
+  background: var(--blue-soft);
+}
+.ai-dlg-time {
+  flex: none;
+  padding: 2px 8px;
+  border-radius: 7px;
+  background: var(--blue-soft);
+  color: var(--blue-ink);
+  font-size: 11px;
+  font-weight: 700;
+  font-family: ui-monospace, Consolas, monospace;
+}
+.ai-dlg-text {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--txt);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 </style>

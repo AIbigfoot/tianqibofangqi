@@ -183,8 +183,40 @@ pub(crate) fn finish_slot_progress(state: &AppState, slot: u32) {
     let _ = ProgressService::finish(state.store.as_ref(), &item_id, position, duration);
 }
 
+fn folder_pref_key_for_item(item: &MediaItem) -> Option<String> {
+    let rel = item.rel_path.as_deref()?.replace('\\', "/");
+    let dir = rel.rfind('/').map(|i| &rel[..i]).unwrap_or("");
+    Some(format!("folder_track_pref:{}:{}", item.source_id.as_str(), dir))
+}
+
+fn save_folder_track_pref(state: &AppState, slot: u32) {
+    let Some(item_id) = slot_item(state, slot) else {
+        return;
+    };
+    let Some(core) = state.factory.screen(slot) else {
+        return;
+    };
+    let (alang, slang) = core.active_track_langs();
+    if alang.is_none() && slang.is_none() {
+        return;
+    }
+    if let Ok(db) = state.db.lock() {
+        if let Ok(Some(item)) = MediaItemRepo::get(db.conn(), &item_id) {
+            if let Some(key) = folder_pref_key_for_item(&item) {
+                let val = format!(
+                    "{}|{}",
+                    alang.unwrap_or_default(),
+                    slang.unwrap_or_default()
+                );
+                let _ = SettingRepo::set(db.conn(), &key, &val);
+            }
+        }
+    }
+}
+
 /// 关闭某格：发声窗口先行字幕收尾 → 落库进度 → 释放实例与画面窗口 → 同步状态。
 pub(crate) fn close_slot(state: &AppState, slot: u32) {
+    save_folder_track_pref(state, slot);
     // 实时字幕的音频抽头绑定在该格实例上：关闭该格即关闭它的字幕会话。
     // 并发发声模式下每格各有一份会话（键为屏位）；否则会话只在「发声窗口」的主上下文。
     let (was_speaker, concurrent) = state
@@ -730,6 +762,23 @@ pub(crate) fn finish_open_player(
     }
 
     // 打开成功才登记屏位状态（探测失败时 facts 为空，视为无内嵌字幕）
+    // 按目录自动应用记忆的首选音轨/字幕语言标签（Frame Player 风格）
+    if let Some(pref_key) = folder_pref_key_for_item(&prepared.item) {
+        let saved = state
+            .db
+            .lock()
+            .ok()
+            .and_then(|db| SettingRepo::get(db.conn(), &pref_key).ok().flatten());
+        if let Some(val) = saved {
+            let mut parts = val.splitn(2, '|');
+            let alang = parts.next().filter(|s| !s.is_empty());
+            let slang = parts.next().filter(|s| !s.is_empty());
+            if let Some(core) = state.factory.screen(0) {
+                core.apply_preferred_langs(alang, slang);
+            }
+        }
+    }
+
     if let Ok(mut screens) = state.screens.lock() {
         screens.insert(
             0,
