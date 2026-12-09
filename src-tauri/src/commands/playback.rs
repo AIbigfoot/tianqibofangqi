@@ -246,6 +246,10 @@ fn save_folder_track_pref(state: &AppState, slot: u32) {
 
 /// 关闭某格：发声窗口先行字幕收尾 → 落库进度 → 释放实例与画面窗口 → 同步状态。
 pub(crate) fn close_slot(state: &AppState, slot: u32) {
+    close_slot_inner(state, slot, true);
+}
+
+fn close_slot_inner(state: &AppState, slot: u32, drop_host: bool) {
     save_folder_track_pref(state, slot);
     // 实时字幕的音频抽头绑定在该格实例上：关闭该格即关闭它的字幕会话。
     // 并发发声模式下每格各有一份会话（键为屏位）；否则会话只在「发声窗口」的主上下文。
@@ -274,22 +278,29 @@ pub(crate) fn close_slot(state: &AppState, slot: u32) {
         svc.close_screen(slot);
     }
     state.factory.forget_screen(slot);
-    if let Ok(mut hosts) = state.hosts.lock() {
-        hosts.screens.remove(&slot);
+    if drop_host {
+        if let Ok(mut hosts) = state.hosts.lock() {
+            hosts.screens.remove(&slot);
+        }
     }
     if let Ok(mut screens) = state.screens.lock() {
         screens.remove(&slot);
     }
 }
 
-/// 关闭全部窗口并收尾实时字幕（单路播放 / 全部停止共用）。
+/// 关闭全部窗口并收尾实时字幕（主线程调用：同步销毁宿主窗口）。
 pub(crate) fn close_all_screens(state: &AppState) {
+    close_all_screens_inner(state, true);
+}
+
+/// 在后台线程关闭全部播放实例与下载，**不销毁** Win32 `HostWindow`（留给主线程安全 `DestroyWindow`）。
+fn close_all_screens_inner(state: &AppState, drop_hosts: bool) {
     if let Ok(mut runtime) = state.subtitles.lock() {
         // 主上下文与全部并发格上下文一并收尾
         runtime.close_all(state.store.as_ref());
     }
     for slot in open_slots(state) {
-        close_slot(state, slot);
+        close_slot_inner(state, slot, drop_hosts);
     }
     // 兜底：任何未登记到屏位的下载（例如中途失败重开）也一并收尾
     state.downloads.stop_all();
@@ -1510,9 +1521,17 @@ pub(crate) async fn close_player(app: AppHandle) -> std::result::Result<(), Stri
     let app_bg = app.clone();
     let _ = tauri::async_runtime::spawn_blocking(move || {
         let state = app_bg.state::<AppState>();
-        close_all_screens(&state);
+        close_all_screens_inner(&state, false);
     })
     .await;
+    // Win32 DestroyWindow 必须在创建它的 UI 主线程执行，否则静默失败并永久泄漏 HWND 与轮询线程
+    let app_ui = app.clone();
+    let _ = app.run_on_main_thread(move || {
+        let state = app_ui.state::<AppState>();
+        if let Ok(mut hosts) = state.hosts.lock() {
+            hosts.screens.clear();
+        };
+    });
     Ok(())
 }
 

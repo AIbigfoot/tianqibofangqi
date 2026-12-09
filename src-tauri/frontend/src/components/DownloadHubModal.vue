@@ -423,6 +423,8 @@ async function saveAlist() {
   }
 }
 
+let pollBusy = false;
+
 watch(
   () => props.visible,
   (open) => {
@@ -432,11 +434,20 @@ watch(
       void loadVideoSettings();
       void detectClipboardLinks();
       if (!pollTimer) {
-        pollTimer = setInterval(() => void refreshTasks(), 1500);
+        pollTimer = setInterval(async () => {
+          if (pollBusy || activeTab.value !== 'queue' || tasks.value.length === 0) return;
+          pollBusy = true;
+          try {
+            await refreshTasks();
+          } finally {
+            pollBusy = false;
+          }
+        }, 1500);
       }
     } else if (pollTimer) {
       clearInterval(pollTimer);
       pollTimer = null;
+      pollBusy = false;
       filePickerTaskId.value = null;
     }
   },

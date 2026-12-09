@@ -46,14 +46,39 @@ export function startGamepadConsoleLoop(): () => void {
     }
   }
 
+  function hasConnectedPad(): boolean {
+    const pads = navigator.getGamepads ? navigator.getGamepads() : [];
+    for (let i = 0; i < pads.length; i += 1) {
+      if (pads[i]?.connected) return true;
+    }
+    return false;
+  }
+
+  function stopLoop() {
+    if (rafId) {
+      cancelAnimationFrame(rafId);
+      rafId = 0;
+    }
+    lastPressed.clear();
+  }
+
+  function ensureLoop() {
+    if (stopped || rafId) return;
+    if (hasConnectedPad()) {
+      rafId = requestAnimationFrame(tick);
+    }
+  }
+
   function tick() {
     if (stopped) return;
     const pads = navigator.getGamepads ? navigator.getGamepads() : [];
     const now = performance.now();
+    let anyConnected = false;
 
     for (let i = 0; i < pads.length; i += 1) {
       const pad = pads[i];
       if (!pad || !pad.connected) continue;
+      anyConnected = true;
       const btn = (idx: number) => !!pad.buttons[idx]?.pressed;
       const axX = pad.axes[0] ?? 0;
       const axY = pad.axes[1] ?? 0;
@@ -72,12 +97,26 @@ export function startGamepadConsoleLoop(): () => void {
       break;
     }
 
+    if (!anyConnected) {
+      stopLoop();
+      return;
+    }
     rafId = requestAnimationFrame(tick);
   }
 
-  rafId = requestAnimationFrame(tick);
+  const onConnected = () => ensureLoop();
+  const onDisconnected = () => {
+    if (!hasConnectedPad()) stopLoop();
+  };
+
+  window.addEventListener('gamepadconnected', onConnected);
+  window.addEventListener('gamepaddisconnected', onDisconnected);
+  ensureLoop();
+
   return () => {
     stopped = true;
-    if (rafId) cancelAnimationFrame(rafId);
+    stopLoop();
+    window.removeEventListener('gamepadconnected', onConnected);
+    window.removeEventListener('gamepaddisconnected', onDisconnected);
   };
 }

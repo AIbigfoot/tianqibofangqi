@@ -10,6 +10,7 @@
 use std::collections::{HashMap, HashSet};
 use std::ffi::c_void;
 use std::ptr::null_mut;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
@@ -173,7 +174,7 @@ unsafe extern "system" fn child_wnd_proc(hwnd: Hwnd, msg: u32, wp: usize, lp: is
 
 /// mpv 的渲染子窗口是**首次加载文件后**才创建的，所以要持续观察宿主窗口，
 /// 发现子窗口出现（或重建）就立刻把窗口过程换掉。
-fn watch_mpv_child(host: Hwnd) {
+fn watch_mpv_child(host: Hwnd, stop: Arc<AtomicBool>) {
     let key = host as isize;
     let started = watched_hosts()
         .lock()
@@ -183,7 +184,7 @@ fn watch_mpv_child(host: Hwnd) {
         return;
     }
     std::thread::spawn(move || {
-        while unsafe { IsWindow(key as Hwnd) } != 0 {
+        while !stop.load(Ordering::Relaxed) && unsafe { IsWindow(key as Hwnd) } != 0 {
             let child = unsafe { GetWindow(key as Hwnd, GW_CHILD) };
             if !child.is_null() && !child_registry().lock().map(|m| m.contains_key(&(child as isize))).unwrap_or(false) {
                 let original = unsafe { SetWindowLongPtrW(child, GWL_WNDPROC, child_wnd_proc as *const () as isize) };
@@ -322,9 +323,10 @@ unsafe extern "system" fn wnd_proc(hwnd: Hwnd, msg: u32, wp: usize, lp: isize) -
     unsafe { DefWindowProcW(hwnd, msg, wp, lp) }
 }
 
-/// 一个画面宿主子窗口。`Drop` 时销毁。
+/// 一个画面宿主子窗口。`Drop` 时必须在创建它的主线程销毁。
 pub struct HostWindow {
     hwnd: Hwnd,
+    stop_watch: Arc<AtomicBool>,
 }
 
 impl HostWindow {
@@ -355,7 +357,10 @@ impl HostWindow {
         if hwnd.is_null() {
             return Err(PortError::Backend("创建画面宿主窗口失败".into()));
         }
-        Ok(Self { hwnd })
+        Ok(Self {
+            hwnd,
+            stop_watch: Arc::new(AtomicBool::new(false)),
+        })
     }
 
     /// 句柄的整数值，供 mpv `wid` 选项使用。
@@ -453,7 +458,7 @@ impl HostWindow {
         }
         // 真正吃掉按键的是 mpv 自己建的渲染子窗口（点一下画面焦点就归它），
         // 所以还要盯住宿主窗口，把这个子窗口的窗口过程换成我们的转发器。
-        watch_mpv_child(self.hwnd);
+        watch_mpv_child(self.hwnd, Arc::clone(&self.stop_watch));
     }
 }
 
@@ -470,6 +475,7 @@ unsafe impl Sync for HostWindow {}
 
 impl Drop for HostWindow {
     fn drop(&mut self) {
+        self.stop_watch.store(true, Ordering::Relaxed);
         if !self.hwnd.is_null() {
             if let Ok(mut registry) = click_registry().lock() {
                 registry.remove(&(self.hwnd as isize));

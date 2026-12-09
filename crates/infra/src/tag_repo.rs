@@ -231,19 +231,34 @@ impl TagRepo {
         Ok(id)
     }
 
-    /// 同维度内按统一名称或别名查找。
+    /// 同维度内按统一名称或别名查找（优先走 `(dimension_id, name)` 索引精确命中）。
     fn find_by_name_or_alias(
         conn: &Connection,
         dimension_id: &str,
         name: &str,
     ) -> Result<Option<TagRow>> {
+        if let Some(exact) = conn
+            .query_row(
+                "SELECT id, dimension_id, name, aliases, locked
+                 FROM tag
+                 WHERE dimension_id = ?1 AND name = ?2
+                 LIMIT 1",
+                params![dimension_id, name],
+                read_tag,
+            )
+            .optional()?
+        {
+            return Ok(Some(exact));
+        }
         let mut stmt = conn.prepare(
-            "SELECT id, dimension_id, name, aliases, locked FROM tag WHERE dimension_id = ?1",
+            "SELECT id, dimension_id, name, aliases, locked
+             FROM tag
+             WHERE dimension_id = ?1 AND aliases IS NOT NULL AND aliases <> '' AND aliases <> '[]'",
         )?;
         let rows = stmt.query_map(params![dimension_id], read_tag)?;
         for row in rows {
             let row = row?;
-            if row.name == name || row.aliases.iter().any(|a| a == name) {
+            if row.aliases.iter().any(|a| a == name) {
                 return Ok(Some(row));
             }
         }

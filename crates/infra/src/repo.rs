@@ -961,38 +961,37 @@ impl MediaItemRepo {
     /// 因此新增标签维度只需在这里加一列，不涉及表结构。
     pub fn source_metadata_stats(conn: &Connection) -> Result<Vec<(String, SourceMetaStats)>> {
         let mut stmt = conn.prepare(
-            "SELECT m.source_id,
+            "WITH tag_flags AS (
+                 SELECT it.item_id,
+                        MAX(CASE WHEN t.dimension_id = 'actor' THEN 1 ELSE 0 END) AS has_actor,
+                        MAX(CASE WHEN t.dimension_id = 'director' THEN 1 ELSE 0 END) AS has_director,
+                        MAX(CASE WHEN t.dimension_id = 'maker' THEN 1 ELSE 0 END) AS has_maker,
+                        MAX(CASE WHEN t.dimension_id = 'series' THEN 1 ELSE 0 END) AS has_series,
+                        MAX(CASE WHEN t.dimension_id = 'category' THEN 1 ELSE 0 END) AS has_category
+                 FROM item_tag it
+                 JOIN tag t ON t.id = it.tag_id
+                 WHERE it.origin = 'metadata'
+                 GROUP BY it.item_id
+             ),
+             ss_items AS (
+                 SELECT DISTINCT item_id FROM item_screenshot
+             ),
+             cm_items AS (
+                 SELECT DISTINCT item_id FROM item_comment
+             )
+             SELECT m.source_id,
                     COUNT(*),
                     SUM(CASE WHEN m.poster_id IS NOT NULL AND m.poster_id <> '' THEN 1 ELSE 0 END),
                     SUM(CASE WHEN m.external_code IS NOT NULL AND m.external_code <> '' THEN 1 ELSE 0 END),
                     SUM(CASE WHEN m.release_date IS NOT NULL AND m.release_date <> '' THEN 1 ELSE 0 END),
-                    SUM(CASE WHEN EXISTS (
-                        SELECT 1 FROM item_tag it JOIN tag t ON t.id = it.tag_id
-                        WHERE it.item_id = m.id AND it.origin = 'metadata' AND t.dimension_id = 'actor'
-                    ) THEN 1 ELSE 0 END),
-                    SUM(CASE WHEN EXISTS (
-                        SELECT 1 FROM item_tag it JOIN tag t ON t.id = it.tag_id
-                        WHERE it.item_id = m.id AND it.origin = 'metadata' AND t.dimension_id = 'director'
-                    ) THEN 1 ELSE 0 END),
-                    SUM(CASE WHEN EXISTS (
-                        SELECT 1 FROM item_tag it JOIN tag t ON t.id = it.tag_id
-                        WHERE it.item_id = m.id AND it.origin = 'metadata' AND t.dimension_id = 'maker'
-                    ) THEN 1 ELSE 0 END),
-                    SUM(CASE WHEN EXISTS (
-                        SELECT 1 FROM item_tag it JOIN tag t ON t.id = it.tag_id
-                        WHERE it.item_id = m.id AND it.origin = 'metadata' AND t.dimension_id = 'series'
-                    ) THEN 1 ELSE 0 END),
-                    SUM(CASE WHEN EXISTS (
-                        SELECT 1 FROM item_tag it JOIN tag t ON t.id = it.tag_id
-                        WHERE it.item_id = m.id AND it.origin = 'metadata' AND t.dimension_id = 'category'
-                    ) THEN 1 ELSE 0 END),
+                    SUM(COALESCE(tf.has_actor, 0)),
+                    SUM(COALESCE(tf.has_director, 0)),
+                    SUM(COALESCE(tf.has_maker, 0)),
+                    SUM(COALESCE(tf.has_series, 0)),
+                    SUM(COALESCE(tf.has_category, 0)),
                     SUM(CASE WHEN m.trailer_file IS NOT NULL AND m.trailer_file <> '' THEN 1 ELSE 0 END),
-                    SUM(CASE WHEN EXISTS (
-                        SELECT 1 FROM item_screenshot s WHERE s.item_id = m.id
-                    ) THEN 1 ELSE 0 END),
-                    SUM(CASE WHEN EXISTS (
-                        SELECT 1 FROM item_comment c WHERE c.item_id = m.id
-                    ) THEN 1 ELSE 0 END),
+                    SUM(CASE WHEN ss.item_id IS NOT NULL THEN 1 ELSE 0 END),
+                    SUM(CASE WHEN cm.item_id IS NOT NULL THEN 1 ELSE 0 END),
                     SUM(CASE WHEN m.duration_ms IS NOT NULL AND m.duration_ms > 0 THEN 1 ELSE 0 END),
                     SUM(CASE WHEN m.scrape_state = 'done' THEN 1 ELSE 0 END),
                     SUM(CASE WHEN m.scrape_state = 'failed' THEN 1 ELSE 0 END),
@@ -1000,6 +999,9 @@ impl MediaItemRepo {
                     SUM(CASE WHEN m.scrape_state = 'no_code' THEN 1 ELSE 0 END),
                     MAX(m.scraped_at)
              FROM media_item m
+             LEFT JOIN tag_flags tf ON tf.item_id = m.id
+             LEFT JOIN ss_items ss ON ss.item_id = m.id
+             LEFT JOIN cm_items cm ON cm.item_id = m.id
              WHERE m.missing_at IS NULL
              GROUP BY m.source_id",
         )?;

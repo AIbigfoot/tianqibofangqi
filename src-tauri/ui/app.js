@@ -1409,45 +1409,53 @@ function stopTick() {
   }
 }
 
+let tickInFlight = false;
+
 async function tick() {
-  if (!playingId) {
+  if (!playingId || tickInFlight) {
     return;
   }
+  tickInFlight = true;
   let status;
   try {
     status = await invoke('tick');
   } catch (err) {
+    tickInFlight = false;
     return;
   }
-  if (!status.playing) {
-    return;
-  }
-  // 在线播放：取流失败必须让用户看见原因，而不是「进度条在、画面不来」。
-  // 用常驻错误层而不是 toast：画面本身黑着，toast 一闪而过等于没有提示。
-  if (status.fault) {
-    if (status.fault !== lastFault) {
-      lastFault = status.fault;
-      showPlayerError(status.fault);
+  try {
+    if (!status.playing) {
+      return;
     }
-  } else {
-    lastFault = null;
-    hidePlayerError();
-  }
-  currentDurationMs = status.durationMs || currentDurationMs;
-  lastPositionMs = status.positionMs || 0;
-  if (!seeking && currentDurationMs > 0) {
-    els['pb-seek'].value = Math.round((status.positionMs / currentDurationMs) * 1000);
-  }
-  // 影片还在下载 / 尚未装载成功：时长未知时提示「正在准备」，避免看起来像卡住
-  if (status.buffering && !currentDurationMs) {
-    els['pb-time'].textContent = '正在准备…';
-  } else {
-    updateTimeUi(status.positionMs, currentDurationMs);
-  }
-  // 实时字幕轮询只在播放页打开且字幕处于活动状态时才发起，避免无谓开销
-  maybeSubtitleTick(status.positionMs || 0);
-  if (status.ended) {
-    await closePlayer();
+    // 在线播放：取流失败必须让用户看见原因，而不是「进度条在、画面不来」。
+    // 用常驻错误层而不是 toast：画面本身黑着，toast 一闪而过等于没有提示。
+    if (status.fault) {
+      if (status.fault !== lastFault) {
+        lastFault = status.fault;
+        showPlayerError(status.fault);
+      }
+    } else {
+      lastFault = null;
+      hidePlayerError();
+    }
+    currentDurationMs = status.durationMs || currentDurationMs;
+    lastPositionMs = status.positionMs || 0;
+    if (!seeking && currentDurationMs > 0) {
+      els['pb-seek'].value = Math.round((status.positionMs / currentDurationMs) * 1000);
+    }
+    // 影片还在下载 / 尚未装载成功：时长未知时提示「正在准备」，避免看起来像卡住
+    if (status.buffering && !currentDurationMs) {
+      els['pb-time'].textContent = '正在准备…';
+    } else {
+      updateTimeUi(status.positionMs, currentDurationMs);
+    }
+    // 实时字幕轮询只在播放页打开且字幕处于活动状态时才发起，避免无谓开销
+    maybeSubtitleTick(status.positionMs || 0);
+    if (status.ended) {
+      await closePlayer();
+    }
+  } finally {
+    tickInFlight = false;
   }
 }
 
@@ -1883,9 +1891,11 @@ async function exportCurrentSubtitle(format) {
   }
 }
 
+let lastPlayerBarSig = '';
+
 function pushPlayerBarState() {
   if (!emit) return;
-  emit('player-bar-state', {
+  const payload = {
     itemId: playingId,
     title: els['pb-title'].textContent || '—',
     paused,
@@ -1903,7 +1913,12 @@ function pushPlayerBarState() {
     volume: volumeLevel,
     muted: volumeLevel <= 0,
     bookmarks: currentBookmarks,
-  }).catch(() => {});
+  };
+  // 暂停或无状态变化时跳过重复跨窗 IPC 序列化
+  const sig = `${payload.itemId}|${payload.paused}|${Math.floor(payload.positionMs / 250)}|${payload.durationMs}|${payload.rate}|${payload.rateOpen}|${payload.forwardSeconds}|${payload.skipIntroSec}|${payload.miniActive}|${payload.pictureOpen}|${payload.subtitleOpen}|${payload.settingsOpen}|${payload.moreOpen}|${payload.volume}|${payload.bookmarks.length}`;
+  if (sig === lastPlayerBarSig) return;
+  lastPlayerBarSig = sig;
+  emit('player-bar-state', payload).catch(() => {});
 }
 
 /** 以当前位置为基准跳转（负值为快退）；贴近片尾时停在片尾前，避免直接触发结束。 */

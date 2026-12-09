@@ -72,12 +72,11 @@ impl MpvPlayerFactory {
             .and_then(|map| map.get(&slot).cloned())
     }
 
-    /// 释放某屏位的实例句柄。若本工厂只持有这一份 `Arc`，实例随之销毁、
-    /// mpv 上下文与画面窗口一起释放。
+    /// 释放某屏位的实例句柄。先释放互斥锁再 `drop`，避免 `mpv_terminate_destroy`
+    /// 在慢速网络流上阻塞缩放与老板键。
     pub fn forget_screen(&self, slot: u32) {
-        if let Ok(mut map) = self.screens.lock() {
-            map.remove(&slot);
-        }
+        let removed = self.screens.lock().ok().and_then(|mut map| map.remove(&slot));
+        drop(removed);
     }
 
     /// 当前预览实例（悬停预览 / 详情页预告片共用），供命令层读取进度。
@@ -87,24 +86,24 @@ impl MpvPlayerFactory {
 
     /// 释放预览实例句柄，语义同 [`MpvPlayerFactory::forget_screen`]。
     pub fn forget_preview(&self) {
-        if let Ok(mut slot) = self.preview.lock() {
-            *slot = None;
-        }
+        let removed = self.preview.lock().ok().and_then(|mut slot| slot.take());
+        drop(removed);
     }
 
     /// 老板键急停：瞬间静音并暂停所有在途画面（含多屏全部格位与悬停预览）。
+    /// 先在锁内克隆 `Arc` 列表并立即解锁，防止与正在销毁的实例发生锁竞争。
     pub fn mute_and_pause_all(&self) {
-        if let Ok(map) = self.screens.lock() {
-            for core in map.values() {
-                core.set_muted(true);
-                core.command(PlayerCmd::Pause);
-            }
+        let mut cores: Vec<Arc<MpvPlayerCore>> = self
+            .screens
+            .lock()
+            .map(|map| map.values().cloned().collect())
+            .unwrap_or_default();
+        if let Some(preview) = self.preview.lock().ok().and_then(|slot| slot.clone()) {
+            cores.push(preview);
         }
-        if let Ok(slot) = self.preview.lock() {
-            if let Some(core) = slot.as_ref() {
-                core.set_muted(true);
-                core.command(PlayerCmd::Pause);
-            }
+        for core in cores {
+            core.set_muted(true);
+            core.command(PlayerCmd::Pause);
         }
     }
 }
