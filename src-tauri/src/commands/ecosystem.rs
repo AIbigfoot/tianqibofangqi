@@ -51,6 +51,10 @@ pub(crate) fn media_server_token_key(source_id: &str) -> String {
     format!("media_server.token.{source_id}")
 }
 
+pub(crate) fn media_server_user_key(source_id: &str) -> String {
+    format!("media_server.user_id.{source_id}")
+}
+
 pub(crate) fn load_media_server_token(
     db: &cinema_infra::db::Database,
     src: &MediaSource,
@@ -61,6 +65,16 @@ pub(crate) fn load_media_server_token(
     } else {
         Some(tok)
     }
+}
+
+pub(crate) fn load_media_server_user_id(
+    db: &cinema_infra::db::Database,
+    src: &MediaSource,
+) -> Option<String> {
+    SettingRepo::get(db.conn(), &media_server_user_key(src.id.as_str()))
+        .ok()
+        .flatten()
+        .filter(|s| !s.trim().is_empty())
 }
 
 pub(crate) fn load_webdav_config(
@@ -156,6 +170,9 @@ pub(crate) async fn add_media_server_source(
         let db = state.db.lock().map_err(|_| "数据库锁不可用".to_string())?;
         MediaSourceRepo::upsert(db.conn(), &src).map_err(|e| e.to_string())?;
         privacy::write_secret(&db, &media_server_token_key(sid.as_str()), &auth.access_token)?;
+        if let Some(uid) = auth.user_id.as_deref() {
+            let _ = SettingRepo::set(db.conn(), &media_server_user_key(sid.as_str()), uid);
+        }
 
         for entry in &fetched {
             let stable_key = format!("emby:{clean_url}:{}", entry.remote_id);

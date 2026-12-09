@@ -2,9 +2,11 @@
 import { computed, onBeforeUnmount, onMounted, ref, shallowRef } from 'vue';
 import {
   cinemaApi,
+  dlApi,
   hasTauri,
   tauriEmit,
   tauriListen,
+  v1Api,
   type ItemView,
   type PosterSize,
   type PrivacyStatusView,
@@ -558,6 +560,39 @@ onMounted(async () => {
         onEcoLibraryChanged();
       }),
     );
+
+    // 接管 Windows 双击关联文件或命令行传入的视频 / .torrent / magnet: 链接
+    void v1Api
+      .consumeStartupLaunchArgs()
+      .then(async (args) => {
+        if (!args || args.length === 0) return;
+        const first = args[0].trim();
+        if (!first) return;
+        const lower = first.toLowerCase();
+        if (
+          lower.startsWith('magnet:') ||
+          lower.startsWith('ed2k:') ||
+          lower.endsWith('.torrent')
+        ) {
+          switchDockView('download');
+          try {
+            await dlApi.submitLinks(args.join('\n'));
+            showLocalToast('🧲 已接管外部磁链/种子并加入下载中心');
+          } catch (err) {
+            showLocalToast(`接管外部链接失败：${String(err)}`);
+          }
+        } else {
+          try {
+            const itemId = await v1Api.openExternalVideoFile(first);
+            splashVisible.value = false;
+            handleConsolePlay(itemId, 0);
+            showLocalToast('🎬 正在直开外部视频文件');
+          } catch (err) {
+            showLocalToast(`无法打开外部视频：${String(err)}`);
+          }
+        }
+      })
+      .catch(() => {});
     unlisteners.push(
       await tauriListen<string>('cinema://covers-ready', () => {
         retryTick.value = Date.now();

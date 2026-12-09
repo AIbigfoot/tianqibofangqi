@@ -74,6 +74,8 @@ pub(crate) const KEY_MAX_SCREENS: &str = "multi_screen.max_screens";
 pub(crate) const KEY_CONCURRENT_AUDIO: &str = "multi_screen.concurrent_audio";
 /// 硬件解码策略在 `setting` 表中的键（默认 `auto-safe`）。
 pub(crate) const KEY_HWDEC_MODE: &str = "player.hwdec_mode";
+/// 进阶用户自定义 `mpv.conf` 文本在 `setting` 表中的键。
+pub(crate) const KEY_CUSTOM_MPV_CONF: &str = "player.custom_mpv_conf";
 
 /// 元数据数据源地址（`setting` 表）：站点域名会变，必须可配置。
 pub(crate) const KEY_JAVDB_BASE_URL: &str = "javdb.base_url";

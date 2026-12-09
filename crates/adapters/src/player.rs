@@ -5,7 +5,7 @@ use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use cinema_domain::error::{PortError, Result};
 use cinema_domain::model::{PlayableRef, PlayerCmd, PlayerEvent, Progress, TapMode, TrackSelection, Watermark};
@@ -74,12 +74,92 @@ pub struct MpvPlayerCore {
     last_location: Mutex<Option<String>>,
 }
 
+static CUSTOM_MPV_CONF: OnceLock<Mutex<String>> = OnceLock::new();
+
+/// 设置全局自定义 `mpv.conf` 文本（下次创建 `MpvPlayerCore` 时生效）。
+pub fn set_custom_mpv_conf(raw: String) {
+    let lock = CUSTOM_MPV_CONF.get_or_init(|| Mutex::new(String::new()));
+    if let Ok(mut guard) = lock.lock() {
+        *guard = raw;
+    }
+}
+
+/// 读取当前内存中的自定义 `mpv.conf` 文本。
+pub fn custom_mpv_conf() -> String {
+    CUSTOM_MPV_CONF
+        .get_or_init(|| Mutex::new(String::new()))
+        .lock()
+        .map(|g| g.clone())
+        .unwrap_or_default()
+}
+
+/// 将用户编写的 `mpv.conf` 文本解析为 `(key, value)` 列表。
+///
+/// 规则：
+/// - 跳过空行、`#` 注释行与 `[profile]` 分节头；
+/// - 屏蔽 `wid` 等会破坏宿主窗口嵌入的保留选项；
+/// - 支持 `key=value`（自动去掉首尾引号）与无等号布尔标志（映射为 `yes`）。
+pub fn parse_mpv_conf_lines(raw: &str) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    for raw_line in raw.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with('#') || line.starts_with('[') {
+            continue;
+        }
+        // 去掉行尾注释（要求 `#` 前有空白，避免误伤颜色值 `#RRGGBB`）
+        let clean = match line.find(" #") {
+            Some(idx) => line[..idx].trim(),
+            None => line,
+        };
+        if clean.is_empty() {
+            continue;
+        }
+        let (key, val) = match clean.split_once('=') {
+            Some((k, v)) => {
+                let k = k.trim();
+                let v = v.trim();
+                let unquoted = if (v.starts_with('"') && v.ends_with('"') && v.len() >= 2)
+                    || (v.starts_with('\'') && v.ends_with('\'') && v.len() >= 2)
+                {
+                    &v[1..v.len() - 1]
+                } else {
+                    v
+                };
+                (k, unquoted)
+            }
+            None => (clean, "yes"),
+        };
+        if key.is_empty() || key.eq_ignore_ascii_case("wid") || key.contains(char::is_whitespace) {
+            continue;
+        }
+        out.push((key.to_owned(), val.to_owned()));
+    }
+    out
+}
+
+fn apply_custom_mpv_options(inst: &MpvInstance, render: Option<i64>) {
+    // headless 探测/单测模式不应用用户视觉渲染选项
+    if render.is_none() {
+        return;
+    }
+    let raw = custom_mpv_conf();
+    if raw.trim().is_empty() {
+        return;
+    }
+    for (k, v) in parse_mpv_conf_lines(&raw) {
+        if let Err(err) = inst.set_option(&k, &v) {
+            eprintln!("[mpv.conf] 忽略无效选项 {k}={v}：{err}");
+        }
+    }
+}
+
 impl MpvPlayerCore {
     /// 创建一路播放实例。`render` 为目标窗口句柄（mpv `wid`）。
     pub fn new(render: Option<i64>) -> Result<Self> {
         let lib = MpvLib::shared()?;
         let inst = Arc::new(MpvInstance::new(lib)?);
         apply_common_options(&inst, render)?;
+        apply_custom_mpv_options(&inst, render);
         inst.initialize()?;
         // 运行时再兜底一次：`config=no` 可能让 `input-conf` 不生效，而 mpv 自带的
         // UP/DOWN 是 seek ±60 秒 —— 正是「上下键变成快进快退」的来源。这里把方向键
@@ -612,5 +692,33 @@ impl AudioTap for MpvPcmTap {
         } else {
             Watermark::Ok
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_mpv_conf_lines;
+
+    #[test]
+    fn parses_custom_mpv_conf_safely() {
+        let raw = r#"
+            # HDR 影院映射
+            vo=gpu-next
+            tone-mapping = "bt.2446a"
+            sub-color='#FFE082' # 暖色字幕
+            [high-quality]
+            wid=12345
+            deband
+        "#;
+        let parsed = parse_mpv_conf_lines(raw);
+        assert_eq!(
+            parsed,
+            vec![
+                ("vo".to_string(), "gpu-next".to_string()),
+                ("tone-mapping".to_string(), "bt.2446a".to_string()),
+                ("sub-color".to_string(), "#FFE082".to_string()),
+                ("deband".to_string(), "yes".to_string()),
+            ]
+        );
     }
 }

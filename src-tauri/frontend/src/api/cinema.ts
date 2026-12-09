@@ -753,6 +753,13 @@ export const v1Api = {
   lanServerStop: () => tauriInvoke<LanServerStatusView>('lan_server_stop'),
 
   checkAppUpdate: () => tauriInvoke<AppUpdateView>('check_app_update'),
+
+  getCustomMpvConf: () => tauriInvoke<string>('get_custom_mpv_conf'),
+  saveCustomMpvConf: (content: string) =>
+    tauriInvoke<number>('save_custom_mpv_conf', { content }),
+  consumeStartupLaunchArgs: () => tauriInvoke<string[]>('consume_startup_launch_args'),
+  openExternalVideoFile: (path: string) =>
+    tauriInvoke<string>('open_external_video_file', { path }),
 };
 
 // ---------------------------------------------------------------------------
