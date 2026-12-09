@@ -658,14 +658,15 @@ pub(crate) async fn open_player(
 
     // 窗口与播放器必须回到主线程操作：mpv 的画面宿主窗口是 Win32 窗口，
     // 跨线程创建后主线程的 SetWindowPos 等同步消息会一直等不到处理而卡死。
-    let (tx, rx) = std::sync::mpsc::channel();
+    // 使用 tokio::sync::oneshot 避免阻塞异步运行时工作线程。
+    let (tx, rx) = tokio::sync::oneshot::channel();
     let main_app = app.clone();
     app.run_on_main_thread(move || {
         let state = main_app.state::<AppState>();
         let _ = tx.send(finish_open_player(&state, prepared, start_ms));
     })
     .map_err(|e| e.to_string())?;
-    rx.recv().map_err(|_| "主线程不可用".to_string())?
+    rx.await.map_err(|_| "主线程不可用".to_string())?
 }
 
 /// `open_player` 的联网准备：解析播放引用、探测流事实。
@@ -727,6 +728,7 @@ pub(crate) fn prepare_open_player(
     // 交给独立线程解析并在 25 秒后放弃，让界面拿到明确错误并退回库页。
     let (tx, rx) = std::sync::mpsc::channel();
     let open_item = item.clone();
+    let should_probe = has_prober && item.duration_ms.is_none();
     std::thread::spawn(move || {
         let ref_ = match local_ref {
             Some(local) => local,
@@ -740,8 +742,13 @@ pub(crate) fn prepare_open_player(
                 }
             },
         };
-        // 探测失败（无 prober / 文件不可读）一律当「无内嵌字幕」处理，绝不让打开播放失败
-        let facts = if has_prober { provider.probe(&ref_).ok() } else { None };
+        // 已有时长的本地/已下载条目跳过全局串行 MpvProber 二次打开，直接秒开主播放器；
+        // 探测失败一律当「无内嵌字幕」处理，绝不让打开播放失败。
+        let facts = if should_probe {
+            provider.probe(&ref_).ok()
+        } else {
+            None
+        };
         let _ = tx.send(Ok((ref_, facts)));
     });
     let (ref_, facts) = match rx.recv_timeout(std::time::Duration::from_secs(25)) {

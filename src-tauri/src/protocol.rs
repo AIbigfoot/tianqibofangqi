@@ -6,6 +6,9 @@
 
 use std::io::Cursor;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static THUMB_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 use image::imageops::FilterType;
 use image::ImageFormat;
@@ -76,9 +79,12 @@ pub fn load_or_build_thumb(poster_path: &Path, thumbs_dir: &Path) -> std::io::Re
     let raw_bytes = std::fs::read(poster_path)?;
     if let Some(webp) = encode_webp_thumb(&raw_bytes, THUMB_MAX_WIDTH) {
         let _ = std::fs::create_dir_all(thumbs_dir);
-        let tmp = thumb_path.with_extension("webp.tmp");
+        let seq = THUMB_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let tmp = thumbs_dir.join(format!("{stem}.{}.{seq}.webp.tmp", std::process::id()));
         if std::fs::write(&tmp, &webp).is_ok() {
-            let _ = std::fs::rename(&tmp, &thumb_path);
+            if std::fs::rename(&tmp, &thumb_path).is_err() {
+                let _ = std::fs::remove_file(&tmp);
+            }
         }
         return Ok((webp, "image/webp"));
     }

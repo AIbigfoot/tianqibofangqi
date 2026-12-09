@@ -262,7 +262,14 @@ pub(crate) fn trigger_boss_key(app: &AppHandle) {
     }
 }
 
-/// 处理 `cinema-asset://` 自定义协议请求：零拷贝流式返回 360px WebP 缩略图、海报原图与截图。
+fn poster_id_cache() -> &'static std::sync::RwLock<std::collections::HashMap<String, String>> {
+    static CACHE: OnceLock<std::sync::RwLock<std::collections::HashMap<String, String>>> =
+        OnceLock::new();
+    CACHE.get_or_init(|| std::sync::RwLock::new(std::collections::HashMap::new()))
+}
+
+/// 处理 `cinema-asset://` 自定义协议请求：异步零阻塞返回 360px WebP 缩略图、海报原图与截图。
+/// 已落盘的 `item_id -> poster_id` 走内存读写锁缓存，滚动 8,600 张海报时零 DB 锁竞争。
 pub(crate) fn handle_asset_protocol(
     app: &AppHandle,
     uri_path: &str,
@@ -287,25 +294,53 @@ pub(crate) fn handle_asset_protocol(
 
     match route {
         protocol::AssetRoute::Thumb(item_id) | protocol::AssetRoute::Poster(item_id) => {
-            let is_thumb = matches!(
-                protocol::parse_asset_route(uri_path),
-                Some(protocol::AssetRoute::Thumb(_))
-            );
-            let state = app.state::<AppState>();
-            let Ok((item, src)) = load_item(&state, &item_id) else {
-                return resp(404, "text/plain", Vec::new(), "no-store");
+            let is_thumb = uri_path.starts_with("/thumb/");
+            let posters_dir = root.join("posters");
+
+            // 快速路径：命中内存 poster_id 缓存且文件存在，彻底绕过 Mutex<Database>
+            let cached_poster = poster_id_cache()
+                .read()
+                .ok()
+                .and_then(|map| map.get(&item_id).cloned());
+            let poster_path = if let Some(ref poster) = cached_poster {
+                let candidate = posters_dir.join(poster);
+                if candidate.is_file() {
+                    Some(candidate)
+                } else {
+                    None
+                }
+            } else {
+                None
             };
-            let Some(poster) = item.poster_id.as_deref() else {
-                return resp(404, "text/plain", Vec::new(), "no-store");
+
+            let poster_path = match poster_path {
+                Some(p) => p,
+                None => {
+                    let state = app.state::<AppState>();
+                    let Ok((item, src)) = load_item(&state, &item_id) else {
+                        return resp(404, "text/plain", Vec::new(), "no-store");
+                    };
+                    let Some(poster) = item.poster_id.as_deref() else {
+                        return resp(404, "text/plain", Vec::new(), "no-store");
+                    };
+                    if !protocol::is_safe_segment(poster) {
+                        return resp(400, "text/plain", Vec::new(), "no-store");
+                    }
+                    let path = posters_dir.join(poster);
+                    if !path.is_file() {
+                        spawn_cover_fetch(&state, &src);
+                        return resp(404, "text/plain", Vec::new(), "no-store");
+                    }
+                    if let Ok(mut map) = poster_id_cache().write() {
+                        if map.len() > 20_000 {
+                            map.clear();
+                        }
+                        map.insert(item_id, poster.to_owned());
+                    }
+                    path
+                }
             };
-            if !protocol::is_safe_segment(poster) {
-                return resp(400, "text/plain", Vec::new(), "no-store");
-            }
-            let poster_path = root.join("posters").join(poster);
-            if !poster_path.is_file() {
-                spawn_cover_fetch(&state, &src);
-                return resp(404, "text/plain", Vec::new(), "no-store");
-            }
+
             let result = if is_thumb {
                 protocol::load_or_build_thumb(&poster_path, &root.join("thumbs"))
             } else {
