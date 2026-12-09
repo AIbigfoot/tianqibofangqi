@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, ref, shallowRef } from 'vue';
+import { computed, defineAsyncComponent, onBeforeUnmount, onMounted, reactive, ref, shallowRef, watch } from 'vue';
 import {
   cinemaApi,
   dlApi,
@@ -13,25 +13,27 @@ import {
 } from '@/api/cinema';
 import VirtualPosterGrid from '@/components/VirtualPosterGrid.vue';
 import PinLockOverlay from '@/components/PinLockOverlay.vue';
-import PrivacyShieldModal from '@/components/PrivacyShieldModal.vue';
-import AiHubModal from '@/components/AiHubModal.vue';
-import CinemaDoctorModal from '@/components/CinemaDoctorModal.vue';
-import EcosystemHubModal from '@/components/EcosystemHubModal.vue';
-import SettingsCenterModal from '@/components/SettingsCenterModal.vue';
-import CommandPaletteModal from '@/components/CommandPaletteModal.vue';
-import DownloadHubModal from '@/components/DownloadHubModal.vue';
-import FilmDetailModal from '@/components/FilmDetailModal.vue';
-import LibraryManageModal from '@/components/LibraryManageModal.vue';
 import ContinueWatchingStrip from '@/components/ContinueWatchingStrip.vue';
-import FolderBrowserView from '@/components/FolderBrowserView.vue';
 import SlidingSegmented from '@/components/SlidingSegmented.vue';
 import NiorLogo from '@/components/NiorLogo.vue';
 import NiorSplashOverlay from '@/components/NiorSplashOverlay.vue';
-import ConsoleStageApp from '@/components/ConsoleStageApp.vue';
 import FloatingDock, { type DockAction } from '@/components/FloatingDock.vue';
 import TactileIcon from '@/components/TactileIcon.vue';
 import { startGamepadConsoleLoop } from '@/composables/useGamepadConsole';
 import { toggleQuickTheme, useTheme } from '@/composables/useTheme';
+
+// 重型弹窗与独立视图全部按需懒加载，显著缩减首屏 JS 体积与冷启动解析耗时
+const PrivacyShieldModal = defineAsyncComponent(() => import('@/components/PrivacyShieldModal.vue'));
+const AiHubModal = defineAsyncComponent(() => import('@/components/AiHubModal.vue'));
+const CinemaDoctorModal = defineAsyncComponent(() => import('@/components/CinemaDoctorModal.vue'));
+const EcosystemHubModal = defineAsyncComponent(() => import('@/components/EcosystemHubModal.vue'));
+const SettingsCenterModal = defineAsyncComponent(() => import('@/components/SettingsCenterModal.vue'));
+const CommandPaletteModal = defineAsyncComponent(() => import('@/components/CommandPaletteModal.vue'));
+const DownloadHubModal = defineAsyncComponent(() => import('@/components/DownloadHubModal.vue'));
+const FilmDetailModal = defineAsyncComponent(() => import('@/components/FilmDetailModal.vue'));
+const LibraryManageModal = defineAsyncComponent(() => import('@/components/LibraryManageModal.vue'));
+const FolderBrowserView = defineAsyncComponent(() => import('@/components/FolderBrowserView.vue'));
+const ConsoleStageApp = defineAsyncComponent(() => import('@/components/ConsoleStageApp.vue'));
 
 const { resolvedTheme } = useTheme();
 
@@ -86,6 +88,29 @@ const paletteModalOpen = ref(false);
 const manageModalOpen = ref(false);
 const detailModalItem = ref<ItemView | null>(null);
 const viewMode = ref<'wall' | 'folder'>('wall');
+
+// 记录首次打开过的懒加载弹窗，既避免首屏挂载，又保留关闭时的离场过渡动效
+const everMounted = reactive({
+  download: false,
+  settings: false,
+  console: false,
+  palette: false,
+  privacy: false,
+  ai: false,
+  manage: false,
+  doctor: false,
+  eco: false,
+});
+
+watch(downloadModalOpen, (v) => { if (v) everMounted.download = true; });
+watch(settingsModalOpen, (v) => { if (v) everMounted.settings = true; });
+watch(consoleModeActive, (v) => { if (v) everMounted.console = true; });
+watch(paletteModalOpen, (v) => { if (v) everMounted.palette = true; });
+watch(privacyModalOpen, (v) => { if (v) everMounted.privacy = true; });
+watch(aiHubModalOpen, (v) => { if (v) everMounted.ai = true; });
+watch(manageModalOpen, (v) => { if (v) everMounted.manage = true; });
+watch(doctorModalOpen, (v) => { if (v) everMounted.doctor = true; });
+watch(ecosystemModalOpen, (v) => { if (v) everMounted.eco = true; });
 
 const viewModeOptions = [
   { value: 'wall', label: '海报', title: '极简海报画廊视图' },
@@ -904,6 +929,7 @@ onBeforeUnmount(() => {
 
   <!-- Nior 全协议下载中心（原生 librqbit BT/磁链/种子边下边播 + HTTP + ED2K/Alist） -->
   <DownloadHubModal
+    v-if="everMounted.download || downloadModalOpen"
     :visible="downloadModalOpen"
     @close="switchDockView('library')"
     @play-stream="handleBtStreamPlay"
@@ -914,6 +940,7 @@ onBeforeUnmount(() => {
 
   <!-- 统一偏好设置与治理中心 -->
   <SettingsCenterModal
+    v-if="everMounted.settings || settingsModalOpen"
     :visible="settingsModalOpen"
     :preview-enabled="previewEnabled"
     :sidebar-collapsed="!sourcePopoverOpen"
@@ -929,6 +956,7 @@ onBeforeUnmount(() => {
 
   <!-- Nior 主机模式 2.0（F10 10-Foot 电影巨幕大屏） -->
   <ConsoleStageApp
+    v-if="everMounted.console || consoleModeActive"
     :visible="consoleModeActive"
     @play="handleConsolePlay"
     @exit="handleConsoleExit"
@@ -944,6 +972,7 @@ onBeforeUnmount(() => {
 
   <!-- 全局 Ctrl+K 极简命令面板 -->
   <CommandPaletteModal
+    v-if="everMounted.palette || paletteModalOpen"
     :visible="paletteModalOpen"
     @close="paletteModalOpen = false"
     @execute="handleCommandAction"
@@ -951,6 +980,7 @@ onBeforeUnmount(() => {
 
   <!-- 安全与硬件解码模态框 -->
   <PrivacyShieldModal
+    v-if="everMounted.privacy || privacyModalOpen"
     :visible="privacyModalOpen"
     :status="privacyStatus"
     @close="privacyModalOpen = false"
@@ -960,6 +990,7 @@ onBeforeUnmount(() => {
 
   <!-- AI 影院大脑控制中心 -->
   <AiHubModal
+    v-if="everMounted.ai || aiHubModalOpen"
     :visible="aiHubModalOpen"
     @close="switchDockView('library')"
     @apply-search-results="onApplyAiSearch"
@@ -969,6 +1000,7 @@ onBeforeUnmount(() => {
 
   <!-- Vue 3 统一片库管理模态框（彻底取代遗留 DOM #manage-modal） -->
   <LibraryManageModal
+    v-if="everMounted.manage || manageModalOpen"
     :visible="manageModalOpen"
     @close="manageModalOpen = false"
     @add-folder="handleCommandAction('add-folder')"
@@ -979,6 +1011,7 @@ onBeforeUnmount(() => {
 
   <!-- 影院体检面板（Cinema Doctor） -->
   <CinemaDoctorModal
+    v-if="everMounted.doctor || doctorModalOpen"
     :visible="doctorModalOpen"
     @close="doctorModalOpen = false"
     @open-ai="switchDockView('ai')"
@@ -988,6 +1021,7 @@ onBeforeUnmount(() => {
 
   <!-- 生态与资产治理中心 -->
   <EcosystemHubModal
+    v-if="everMounted.eco || ecosystemModalOpen"
     :visible="ecosystemModalOpen"
     @close="switchDockView('library')"
     @library-changed="onEcoLibraryChanged"

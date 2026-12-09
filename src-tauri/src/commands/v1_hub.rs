@@ -142,7 +142,7 @@ pub(crate) fn ai_multimodal_status(state: State<'_, AppState>) -> Result<Multimo
     })
 }
 
-/// 为全库生成/刷新 128 维本地语义向量（毫秒级单事务写入，万级片库约 1 秒完成）。
+/// 为全库生成/刷新 128 维本地语义向量（锁外多核并行计算 + 单事务批量写入，万级片库毫秒级不卡 UI）。
 #[tauri::command]
 pub(crate) async fn ai_build_semantic_index(
     state: State<'_, AppState>,
@@ -150,37 +150,68 @@ pub(crate) async fn ai_build_semantic_index(
     let db_arc = Arc::clone(&state.db);
     tauri::async_runtime::spawn_blocking(move || {
         let start = std::time::Instant::now();
-        let db = db_arc.lock().map_err(|_| "数据库锁不可用".to_string())?;
-        let items = MediaItemRepo::list(db.conn(), None).map_err(|e| e.to_string())?;
-        let all_tags = ItemTagRepo::all(db.conn()).unwrap_or_default();
+        let (items, all_tags) = {
+            let db = db_arc.lock().map_err(|_| "数据库锁不可用".to_string())?;
+            let items = MediaItemRepo::list(db.conn(), None).map_err(|e| e.to_string())?;
+            let all_tags = ItemTagRepo::all(db.conn()).unwrap_or_default();
+            (items, all_tags)
+        };
         let total = items.len();
 
-        let _ = db.conn().execute_batch("BEGIN IMMEDIATE;");
-        let mut indexed = 0usize;
-        for it in &items {
-            let tag_map = all_tags.get(it.id.as_str());
-            let mut pairs: Vec<(&str, &str)> = Vec::new();
-            if let Some(m) = tag_map {
-                for (dim, vals) in m {
-                    for v in vals {
-                        pairs.push((dim.as_str(), v.as_str()));
+        let workers = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(4)
+            .clamp(1, 8);
+        let chunk_size = (total.max(1) + workers - 1) / workers;
+        let computed: Vec<(String, Vec<f32>)> = std::thread::scope(|scope| {
+            let mut handles = Vec::new();
+            for chunk in items.chunks(chunk_size) {
+                let tags_ref = &all_tags;
+                handles.push(scope.spawn(move || {
+                    let mut local = Vec::with_capacity(chunk.len());
+                    for it in chunk {
+                        let mut pairs: Vec<(&str, &str)> = Vec::new();
+                        if let Some(m) = tags_ref.get(it.id.as_str()) {
+                            for (dim, vals) in m {
+                                for v in vals {
+                                    pairs.push((dim.as_str(), v.as_str()));
+                                }
+                            }
+                        }
+                        let vec = compute_local_text_embedding(&SemanticItemInput {
+                            title: &it.title,
+                            original_title: it.title_origin.as_deref(),
+                            external_code: it.external_code.as_deref(),
+                            overview: it.overview.as_deref(),
+                            year: it.year,
+                            duration_ms: it.duration_ms,
+                            tags: pairs,
+                        });
+                        local.push((it.id.as_str().to_string(), vec));
                     }
+                    local
+                }));
+            }
+            let mut merged = Vec::with_capacity(total);
+            for h in handles {
+                if let Ok(part) = h.join() {
+                    merged.extend(part);
                 }
             }
-            let vec = compute_local_text_embedding(&SemanticItemInput {
-                title: &it.title,
-                original_title: it.title_origin.as_deref(),
-                external_code: it.external_code.as_deref(),
-                overview: it.overview.as_deref(),
-                year: it.year,
-                duration_ms: it.duration_ms,
-                tags: pairs,
-            });
-            if EmbeddingRepo::upsert(db.conn(), it.id.as_str(), "text", &vec, "local-hash-128").is_ok() {
-                indexed += 1;
+            merged
+        });
+
+        let mut indexed = 0usize;
+        if !computed.is_empty() {
+            let db = db_arc.lock().map_err(|_| "数据库锁不可用".to_string())?;
+            let _ = db.conn().execute_batch("BEGIN IMMEDIATE;");
+            for (id, vec) in &computed {
+                if EmbeddingRepo::upsert(db.conn(), id, "text", vec, "local-hash-128").is_ok() {
+                    indexed += 1;
+                }
             }
+            let _ = db.conn().execute_batch("COMMIT;");
         }
-        let _ = db.conn().execute_batch("COMMIT;");
 
         Ok(IndexBuildReport {
             indexed,
@@ -284,19 +315,15 @@ pub(crate) async fn ai_find_similar_items(
             .collect();
         let hits = find_top_similar(&query_vec, &corpus, item_id.as_deref(), k);
 
-        let all_items = MediaItemRepo::list(db.conn(), None).unwrap_or_default();
-        let item_map: HashMap<String, _> = all_items
-            .into_iter()
-            .map(|it| (it.id.as_str().to_string(), it))
-            .collect();
-        let prog_map = PlaybackRepo::list_all(db.conn()).unwrap_or_default();
+        let hit_ids: Vec<&str> = hits.iter().map(|h| h.item_id.as_str()).collect();
+        let prog_map = PlaybackRepo::progress_for_ids(db.conn(), &hit_ids).unwrap_or_default();
 
         let mut out = Vec::with_capacity(hits.len());
         for h in hits {
-            if let Some(it) = item_map.get(&h.item_id) {
+            if let Ok(Some(it)) = MediaItemRepo::get(db.conn(), &ItemId(h.item_id.clone())) {
                 out.push(SimilarItemView {
                     score: (h.score * 100.0).round() / 100.0,
-                    item: to_item_view(it, &prog_map),
+                    item: to_item_view(&it, &prog_map),
                 });
             }
         }
@@ -331,7 +358,7 @@ pub(crate) async fn ai_build_visual_index(
             (items, existing)
         };
         let total = items.len();
-        let mut computed: Vec<(String, Vec<f32>)> = Vec::new();
+        let mut candidates: Vec<(String, PathBuf)> = Vec::new();
         let mut skipped = 0usize;
 
         for it in &items {
@@ -339,7 +366,7 @@ pub(crate) async fn ai_build_visual_index(
                 skipped += 1;
                 continue;
             }
-            if computed.len() >= limit {
+            if candidates.len() >= limit {
                 break;
             }
             // 优先解码轻量 WebP 缩略图，其次原始海报
@@ -367,10 +394,40 @@ pub(crate) async fn ai_build_visual_index(
                 skipped += 1;
                 continue;
             };
-            if let Ok(vec) = compute_visual_embedding_from_file(&path) {
-                computed.push((it.id.as_str().to_string(), vec));
-            }
+            candidates.push((it.id.as_str().to_string(), path));
         }
+
+        // 多核并行解码图片并提取 64 维 HSV/梯度视觉指纹（完全在 DB 锁外执行）
+        let workers = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(4)
+            .clamp(1, 8);
+        let chunk_size = (candidates.len().max(1) + workers - 1) / workers;
+        let computed: Vec<(String, Vec<f32>)> = if candidates.is_empty() {
+            Vec::new()
+        } else {
+            std::thread::scope(|scope| {
+                let mut handles = Vec::new();
+                for chunk in candidates.chunks(chunk_size) {
+                    handles.push(scope.spawn(move || {
+                        let mut local = Vec::with_capacity(chunk.len());
+                        for (id, path) in chunk {
+                            if let Ok(vec) = compute_visual_embedding_from_file(path) {
+                                local.push((id.clone(), vec));
+                            }
+                        }
+                        local
+                    }));
+                }
+                let mut merged = Vec::with_capacity(candidates.len());
+                for h in handles {
+                    if let Ok(part) = h.join() {
+                        merged.extend(part);
+                    }
+                }
+                merged
+            })
+        };
 
         let indexed = computed.len();
         if !computed.is_empty() {
@@ -451,19 +508,15 @@ pub(crate) async fn ai_search_by_image(
             .collect();
         let hits = find_top_similar(&query_vec, &corpus, None, k);
 
-        let all_items = MediaItemRepo::list(db.conn(), None).unwrap_or_default();
-        let item_map: HashMap<String, _> = all_items
-            .into_iter()
-            .map(|it| (it.id.as_str().to_string(), it))
-            .collect();
-        let prog_map = PlaybackRepo::list_all(db.conn()).unwrap_or_default();
+        let hit_ids: Vec<&str> = hits.iter().map(|h| h.item_id.as_str()).collect();
+        let prog_map = PlaybackRepo::progress_for_ids(db.conn(), &hit_ids).unwrap_or_default();
 
         let mut out = Vec::with_capacity(hits.len());
         for h in hits {
-            if let Some(it) = item_map.get(&h.item_id) {
+            if let Ok(Some(it)) = MediaItemRepo::get(db.conn(), &ItemId(h.item_id.clone())) {
                 out.push(SimilarItemView {
                     score: (h.score * 100.0).round() / 100.0,
-                    item: to_item_view(it, &prog_map),
+                    item: to_item_view(&it, &prog_map),
                 });
             }
         }

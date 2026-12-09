@@ -391,8 +391,20 @@ pub(crate) struct CinemaDoctorReportView {
 }
 
 #[tauri::command]
-pub(crate) fn cinema_doctor_report(
-    state: State<'_, AppState>,
+pub(crate) async fn cinema_doctor_report(
+    app: AppHandle,
+) -> std::result::Result<CinemaDoctorReportView, String> {
+    use tauri::Manager;
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        cinema_doctor_report_sync(&state)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+fn cinema_doctor_report_sync(
+    state: &AppState,
 ) -> std::result::Result<CinemaDoctorReportView, String> {
     let root = data_dir()?;
     let mut checks = Vec::new();
@@ -540,22 +552,26 @@ pub(crate) fn cinema_doctor_report(
     })
 }
 
-/// 安全清理 360px WebP 缩略图缓存（不影响原图，访问时按需自动重建）。
+/// 安全清理 360px WebP 缩略图缓存（不影响原图，访问时按需自动重建；后台线程执行不卡 UI）。
 #[tauri::command]
-pub(crate) fn cinema_doctor_clear_thumbs() -> std::result::Result<usize, String> {
-    let dir = data_dir()?.join("thumbs");
-    if !dir.is_dir() {
-        return Ok(0);
-    }
-    let mut removed = 0usize;
-    if let Ok(entries) = std::fs::read_dir(&dir) {
-        for entry in entries.flatten() {
-            if entry.path().is_file() && std::fs::remove_file(entry.path()).is_ok() {
-                removed += 1;
+pub(crate) async fn cinema_doctor_clear_thumbs() -> std::result::Result<usize, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let dir = data_dir()?.join("thumbs");
+        if !dir.is_dir() {
+            return Ok(0);
+        }
+        let mut removed = 0usize;
+        if let Ok(entries) = std::fs::read_dir(&dir) {
+            for entry in entries.flatten() {
+                if entry.path().is_file() && std::fs::remove_file(entry.path()).is_ok() {
+                    removed += 1;
+                }
             }
         }
-    }
-    Ok(removed)
+        Ok(removed)
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 fn count_files(dir: &Path) -> usize {

@@ -123,6 +123,7 @@ watch(
       void loadMpvConf();
     }
   },
+  { immediate: true },
 );
 </script>
 

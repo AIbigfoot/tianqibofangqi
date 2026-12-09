@@ -7874,15 +7874,16 @@ async function bindNativeEvents() {
   // 悬浮控制条：条上操作一律转发回本页执行，状态由本页统一推送
   await listen('player-bar-action', (event) => handlePlayerBarAction(event && event.payload));
   await listen('float-panel-action', (event) => handleFloatAction(event && event.payload));
-  // 封面后台下载完成增量推送（取代每卡片 60×3s 轮询风暴）
-  await listen('cinema://covers-ready', () => retryMissingCovers());
-  // 老板键恢复时同步应用锁状态
-  await listen('cinema://boss-state', (event) => {
-    const hidden = !!(event && event.payload);
-    if (!hidden) {
-      void syncPrivacyLockOverlay();
-    }
-  });
+  // Vue 3 壳已统一接管 covers-ready 与 boss-state 事件，避免双引擎重复监听与重复 IPC
+  if (!window.__CINEMA_VUE__) {
+    await listen('cinema://covers-ready', () => retryMissingCovers());
+    await listen('cinema://boss-state', (event) => {
+      const hidden = !!(event && event.payload);
+      if (!hidden) {
+        void syncPrivacyLockOverlay();
+      }
+    });
+  }
   // 窗口尺寸变化后悬浮层要重新贴到右下角（位置由后端按主窗口换算）
   window.addEventListener('resize', () => {
     if (rateOverlayOpen) invoke('open_rate_overlay').catch(() => {});

@@ -90,11 +90,16 @@ pub(crate) fn multi_layouts() -> Vec<MultiLayoutView> {
         .collect()
 }
 
-/// 多屏整体状态（前端按固定节奏轮询）。
+/// 多屏整体状态（前端按固定节奏轮询；放阻塞线程池避免网络流卡住主线程）。
 #[tauri::command]
-pub(crate) fn multi_status(state: State<'_, AppState>) -> std::result::Result<MultiScreenView, String> {
-    poll_screens(&state);
-    Ok(multi_view(&state))
+pub(crate) async fn multi_status(app: AppHandle) -> std::result::Result<MultiScreenView, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        poll_screens(&state);
+        Ok(multi_view(&state))
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 /// 切换布局。格位数不足以容纳已开启窗口时拒绝，由用户先移除窗口。

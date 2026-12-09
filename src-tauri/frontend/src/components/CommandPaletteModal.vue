@@ -165,6 +165,7 @@ watch(
       void nextTick(() => inputRef.value?.focus());
     }
   },
+  { immediate: true },
 );
 
 function onKeyDown(ev: KeyboardEvent) {

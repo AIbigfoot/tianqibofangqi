@@ -40,6 +40,7 @@ watch(
       emit('toast', String(err));
     }
   },
+  { immediate: true },
 );
 
 async function saveHwdec() {

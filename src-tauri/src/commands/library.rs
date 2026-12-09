@@ -728,49 +728,59 @@ pub(crate) fn delete_dimension_tag(
 // ---------------------------------------------------------------------------
 
 #[tauri::command]
-pub(crate) fn export_library(
-    state: State<'_, AppState>,
+pub(crate) async fn export_library(
+    app: AppHandle,
     dest: String,
 ) -> std::result::Result<PortabilityReportView, String> {
     let dest = dest.trim().to_string();
     if dest.is_empty() {
         return Err("请填写导出目录".into());
     }
-    let outcome = PortabilityService::export(state.store.as_ref(), &dest)
-        .map_err(|e| e.reason().to_string())?;
-    Ok(PortabilityReportView {
-        sources: outcome.sources,
-        items: outcome.items,
-        items_missing: 0,
-        user_tags: outcome.user_tags,
-        collections: outcome.collections,
-        settings: outcome.settings,
-        subtitle_tracks: outcome.subtitle_tracks,
-        restored_progress: 0,
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        let outcome = PortabilityService::export(state.store.as_ref(), &dest)
+            .map_err(|e| e.reason().to_string())?;
+        Ok(PortabilityReportView {
+            sources: outcome.sources,
+            items: outcome.items,
+            items_missing: 0,
+            user_tags: outcome.user_tags,
+            collections: outcome.collections,
+            settings: outcome.settings,
+            subtitle_tracks: outcome.subtitle_tracks,
+            restored_progress: 0,
+        })
     })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
-pub(crate) fn import_library(
-    state: State<'_, AppState>,
+pub(crate) async fn import_library(
+    app: AppHandle,
     src: String,
 ) -> std::result::Result<PortabilityReportView, String> {
     let src = src.trim().to_string();
     if src.is_empty() {
         return Err("请填写导出包目录".into());
     }
-    let outcome = PortabilityService::import(state.store.as_ref(), &src)
-        .map_err(|e| e.reason().to_string())?;
-    Ok(PortabilityReportView {
-        sources: outcome.sources,
-        items: outcome.items,
-        items_missing: outcome.items_missing,
-        user_tags: outcome.user_tags,
-        collections: outcome.collections,
-        settings: outcome.settings,
-        subtitle_tracks: outcome.subtitle_tracks,
-        restored_progress: outcome.restored_progress.len(),
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        let outcome = PortabilityService::import(state.store.as_ref(), &src)
+            .map_err(|e| e.reason().to_string())?;
+        Ok(PortabilityReportView {
+            sources: outcome.sources,
+            items: outcome.items,
+            items_missing: outcome.items_missing,
+            user_tags: outcome.user_tags,
+            collections: outcome.collections,
+            settings: outcome.settings,
+            subtitle_tracks: outcome.subtitle_tracks,
+            restored_progress: outcome.restored_progress.len(),
+        })
     })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 // ---------------------------------------------------------------------------

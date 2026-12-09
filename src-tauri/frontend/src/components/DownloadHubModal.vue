@@ -451,6 +451,7 @@ watch(
       filePickerTaskId.value = null;
     }
   },
+  { immediate: true },
 );
 
 onBeforeUnmount(() => {
