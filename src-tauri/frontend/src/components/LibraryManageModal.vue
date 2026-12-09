@@ -178,6 +178,7 @@ watch(
     if (open) void refreshAll();
     else confirmClearId.value = null;
   },
+  { immediate: true },
 );
 </script>
 

@@ -33,6 +33,7 @@ watch(
   (open) => {
     if (open) void runDoctor();
   },
+  { immediate: true },
 );
 
 async function clearThumbs() {

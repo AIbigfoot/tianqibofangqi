@@ -252,6 +252,7 @@ watch(
   (open) => {
     if (open) void refreshAll();
   },
+  { immediate: true },
 );
 
 async function startDownload(id: string) {

@@ -984,36 +984,42 @@ pub(crate) struct EpisodeView {
 
 /// 读取一部剧的公开选集，并把可播放的各集登记成隐藏条目，方便按集记进度。
 ///
-/// 单集可播放页返回空列表，海报墙和播放保持原样。
+/// 联网解析放阻塞线程池，避免断网或慢站点冻结主窗口。
 #[tauri::command]
-pub(crate) fn series_outline(
-    state: State<'_, AppState>,
+pub(crate) async fn series_outline(
+    app: AppHandle,
     item_id: String,
 ) -> std::result::Result<Vec<EpisodeView>, String> {
-    let (item, src) = load_item(&state, &item_id)?;
-    if src.kind != SourceKind::OnlineSite {
-        return Ok(Vec::new());
-    }
-    let page = item.url.clone().or(item.detail_url.clone()).unwrap_or_default();
-    if page.is_empty() {
-        return Ok(Vec::new());
-    }
-    let (Ok(ytdlp), Ok(covers), Ok(streams)) = (ytdlp_path(), poster_dir(), streams_dir()) else {
-        return Ok(Vec::new());
-    };
-    let provider = OnlineSiteProvider::new(ytdlp, covers, streams, Arc::clone(&state.downloads));
-    let episodes = provider
-        .series_episodes(&page)
-        .map_err(|err| err.reason().to_string())?;
-    if episodes.is_empty() {
-        return Ok(Vec::new());
-    }
-    let mut out = Vec::with_capacity(episodes.len());
-    let db = state.db.lock().map_err(|_| "数据库锁不可用".to_string())?;
-    for episode in episodes {
-        out.push(episode_view(&db, &item, &src, &episode)?);
-    }
-    Ok(out)
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        let (item, src) = load_item(&state, &item_id)?;
+        if src.kind != SourceKind::OnlineSite {
+            return Ok(Vec::new());
+        }
+        let page = item.url.clone().or(item.detail_url.clone()).unwrap_or_default();
+        if page.is_empty() {
+            return Ok(Vec::new());
+        }
+        let (Ok(ytdlp), Ok(covers), Ok(streams)) = (ytdlp_path(), poster_dir(), streams_dir())
+        else {
+            return Ok(Vec::new());
+        };
+        let provider = OnlineSiteProvider::new(ytdlp, covers, streams, Arc::clone(&state.downloads));
+        let episodes = provider
+            .series_episodes(&page)
+            .map_err(|err| err.reason().to_string())?;
+        if episodes.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut out = Vec::with_capacity(episodes.len());
+        let db = state.db.lock().map_err(|_| "数据库锁不可用".to_string())?;
+        for episode in episodes {
+            out.push(episode_view(&db, &item, &src, &episode)?);
+        }
+        Ok(out)
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 pub(crate) fn episode_view(

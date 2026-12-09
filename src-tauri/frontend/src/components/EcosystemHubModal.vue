@@ -113,6 +113,7 @@ watch(
   (open) => {
     if (open) void loadOverview();
   },
+  { immediate: true },
 );
 
 async function connectMediaServer() {
